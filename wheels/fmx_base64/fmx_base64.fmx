@@ -177,7 +177,8 @@ export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
     if st.bits == 2 {
         // 1 trailing byte (8 bits -> 6 emitted, 2 left): emit 1 char + optional "=="
         let sextet: i64 = (st.acc << 4) & 63;
-        let rc1: i64 = emit_out(inout st, encode_sextet(sextet, st.url_safe));
+        let ch1: i64 = encode_sextet(sextet, st.url_safe);
+        let rc1: i64 = emit_out(inout st, ch1);
         if rc1 != OK {
             return rc1;
         }
@@ -194,7 +195,8 @@ export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
     } else if st.bits == 4 {
         // 2 trailing bytes (16 bits -> 12 emitted, 4 left): emit 1 char + optional "="
         let sextet: i64 = (st.acc << 2) & 63;
-        let rc1: i64 = emit_out(inout st, encode_sextet(sextet, st.url_safe));
+        let ch1: i64 = encode_sextet(sextet, st.url_safe);
+        let rc1: i64 = emit_out(inout st, ch1);
         if rc1 != OK {
             return rc1;
         }
