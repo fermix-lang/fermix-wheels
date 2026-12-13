@@ -22,7 +22,7 @@ export "C" fn crc32_state_align() -> u64 {
 }
 
 export "C" fn crc32_init_ieee(inout st: Crc32State) {
-    st = Crc32State {
+    st = Crc32State.{
         crc: MASK32,
         poly: POLY_IEEE,
         bytes: 0,
@@ -30,7 +30,7 @@ export "C" fn crc32_init_ieee(inout st: Crc32State) {
 }
 
 export "C" fn crc32_init_castagnoli(inout st: Crc32State) {
-    st = Crc32State {
+    st = Crc32State.{
         crc: MASK32,
         poly: POLY_CASTAGNOLI,
         bytes: 0,

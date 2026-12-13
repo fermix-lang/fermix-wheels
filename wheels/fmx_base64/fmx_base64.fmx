@@ -102,7 +102,7 @@ export "C" fn b64_state_align() -> u64 {
 }
 
 export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) {
-    st = Base64State {
+    st = Base64State.{
         url_safe: url_safe,
         padding_flag: emit_padding,
         acc: 0,
@@ -117,7 +117,7 @@ export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding
 }
 
 export "C" fn b64_init_decode(inout st: Base64State, url_safe: i64, require_padding: i64) {
-    st = Base64State {
+    st = Base64State.{
         url_safe: url_safe,
         padding_flag: require_padding,
         acc: 0,

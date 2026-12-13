@@ -1,0 +1,455 @@
+module fmx_resp;
+
+// Pure Fermix Redis RESP (RESP2) Protocol Parser
+//
+// Supports all 5 core RESP2 frame types plus nested arrays and null values:
+//   +SimpleString\r\n
+//   -Error\r\n
+//   :Integer\r\n
+//   $BulkString ($<len>\r\n<bytes>\r\n and $-1\r\n Null Bulk String)
+//   *Array      (*<count>\r\n... including nested arrays and *-1\r\n Null Array)
+//
+// Zero `raw(FFI)` blocks, zero `extern "C"` declarations, zero `using(FFI)`.
+// Note: Once Subagent 1/2 unify `import` resolution and fix `std/collections.fmx`
+// (`E1006` raw-block tail expression bug + `bindgen-rust` non-exported fn filter +
+// resilient VWT field Drop), the internal buffers can also swap to `VecI64`/`SafeString`
+// without changing the resilient ABI.
+
+enum ParseErr {
+    Incomplete(i64),
+    InvalidPrefix(i64),
+    InvalidLength(i64),
+    InvalidInteger(i64),
+    MissingCrlf(i64),
+    NestingTooDeep(i64),
+}
+
+enum RespToken {
+    SimpleString(i64, i64),
+    Error(i64, i64),
+    Integer(i64),
+    BulkString(i64, i64),
+    NullBulk,
+    Array(i64),
+    NullArray,
+}
+
+// Frozen ABI descriptor returned to C23 and Rust hosts.
+// kind: 0=Err, 1=SimpleString, 2=Error, 3=Integer, 4=BulkString, 5=NullBulk, 6=Array, 7=NullArray
+// err_code: 0=Ok, 1=Incomplete, 2=InvalidPrefix, 3=InvalidLength, 4=InvalidInteger, 5=MissingCrlf, 6=NestingTooDeep
+pub frozen struct RespTokenInfo {
+    kind: i64,
+    offset: i64,
+    len: i64,
+    int_val: i64,
+    depth: i64,
+    err_code: i64,
+    err_pos: i64,
+}
+
+pub resilient struct RespParser {
+    buf: [i64; 4096],
+    buf_len: i64,
+    cursor: i64,
+    depth: i64,
+    frames_parsed: i64,
+    last_token_kind: i64,
+    token_count: i64,
+    tok_kind: [i64; 256],
+    tok_offset: [i64; 256],
+    tok_len: [i64; 256],
+    tok_int: [i64; 256],
+    tok_depth: [i64; 256],
+}
+
+fn token_kind(tok: RespToken) -> i64 {
+    return match tok {
+        RespToken.SimpleString(off, slen) => 1 + (off - off) + (slen - slen),
+        RespToken.Error(off, slen) => 2 + (off - off) + (slen - slen),
+        RespToken.Integer(v) => 3 + (v - v),
+        RespToken.BulkString(off, slen) => 4 + (off - off) + (slen - slen),
+        RespToken.NullBulk => 5,
+        RespToken.Array(cnt) => 6 + (cnt - cnt),
+        RespToken.NullArray => 7,
+    };
+}
+
+fn record_token(inout p: RespParser, kind: i64, offset: i64, len: i64, int_val: i64, depth: i64) {
+    if p.token_count >= 0 && p.token_count < 256 {
+        let idx: i64 = p.token_count;
+        p.tok_kind[idx] = kind;
+        p.tok_offset[idx] = offset;
+        p.tok_len[idx] = len;
+        p.tok_int[idx] = int_val;
+        p.tok_depth[idx] = depth;
+        p.token_count = idx + 1;
+    }
+}
+
+fn find_crlf(inout p: RespParser, start: i64) -> i64 ! ParseErr {
+    var i: i64 = start;
+    while i < p.buf_len {
+        let ch: i64 = p.buf[i];
+        if ch == 13 {
+            if i + 1 >= p.buf_len {
+                fail ParseErr.Incomplete(i);
+            }
+            if p.buf[i + 1] == 10 {
+                return i;
+            }
+            fail ParseErr.MissingCrlf(i);
+        }
+        if ch == 10 {
+            fail ParseErr.MissingCrlf(i);
+        }
+        i = i + 1;
+    }
+    fail ParseErr.Incomplete(p.buf_len);
+}
+
+fn parse_signed_i64(inout p: RespParser, start: i64, end: i64, is_length: bool) -> i64 ! ParseErr {
+    if start >= end {
+        if is_length {
+            fail ParseErr.InvalidLength(start);
+        }
+        fail ParseErr.InvalidInteger(start);
+    }
+
+    var idx: i64 = start;
+    var neg: bool = false;
+    if p.buf[idx] == 45 {
+        neg = true;
+        idx = idx + 1;
+        if idx >= end {
+            if is_length {
+                fail ParseErr.InvalidLength(start);
+            }
+            fail ParseErr.InvalidInteger(start);
+        }
+    }
+
+    var acc: i64 = 0;
+    while idx < end {
+        let ch: i64 = p.buf[idx];
+        if ch < 48 || ch > 57 {
+            if is_length {
+                fail ParseErr.InvalidLength(idx);
+            }
+            fail ParseErr.InvalidInteger(idx);
+        }
+        let digit: i64 = ch - 48;
+        if acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7) {
+            if is_length {
+                fail ParseErr.InvalidLength(idx);
+            }
+            fail ParseErr.InvalidInteger(idx);
+        }
+        acc = acc * 10 + digit;
+        idx = idx + 1;
+    }
+
+    if neg {
+        return 0 - acc;
+    }
+    return acc;
+}
+
+fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
+    if cur_depth > 16 {
+        fail ParseErr.NestingTooDeep(p.cursor);
+    }
+    if p.cursor >= p.buf_len {
+        fail ParseErr.Incomplete(p.cursor);
+    }
+
+    p.depth = cur_depth;
+    let prefix: i64 = p.buf[p.cursor];
+
+    // '+' SimpleString
+    if prefix == 43 {
+        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
+        let off: i64 = p.cursor + 1;
+        let slen: i64 = crlf - off;
+        p.cursor = crlf + 2;
+        record_token(inout p, 1, off, slen, 0, cur_depth);
+        return RespToken.SimpleString(off, slen);
+    }
+
+    // '-' Error
+    if prefix == 45 {
+        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
+        let off: i64 = p.cursor + 1;
+        let slen: i64 = crlf - off;
+        p.cursor = crlf + 2;
+        record_token(inout p, 2, off, slen, 0, cur_depth);
+        return RespToken.Error(off, slen);
+    }
+
+    // ':' Integer
+    if prefix == 58 {
+        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
+        let val: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, false)?;
+        p.cursor = crlf + 2;
+        record_token(inout p, 3, 0, 0, val, cur_depth);
+        return RespToken.Integer(val);
+    }
+
+    // '$' BulkString / NullBulk
+    if prefix == 36 {
+        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
+        let blen: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, true)?;
+        if blen == -1 {
+            p.cursor = crlf + 2;
+            record_token(inout p, 5, 0, 0, -1, cur_depth);
+            return RespToken.NullBulk;
+        }
+        if blen < -1 {
+            fail ParseErr.InvalidLength(p.cursor + 1);
+        }
+        let data_start: i64 = crlf + 2;
+        if blen > p.buf_len - data_start {
+            fail ParseErr.Incomplete(p.buf_len);
+        }
+        let end_pos: i64 = data_start + blen;
+        if end_pos + 2 > p.buf_len {
+            fail ParseErr.Incomplete(p.buf_len);
+        }
+        if p.buf[end_pos] != 13 || p.buf[end_pos + 1] != 10 {
+            fail ParseErr.MissingCrlf(end_pos);
+        }
+        p.cursor = end_pos + 2;
+        record_token(inout p, 4, data_start, blen, 0, cur_depth);
+        return RespToken.BulkString(data_start, blen);
+    }
+
+    // '*' Array / NullArray
+    if prefix == 42 {
+        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
+        let count: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, true)?;
+        if count == -1 {
+            p.cursor = crlf + 2;
+            record_token(inout p, 7, 0, 0, -1, cur_depth);
+            return RespToken.NullArray;
+        }
+        if count < -1 {
+            fail ParseErr.InvalidLength(p.cursor + 1);
+        }
+        p.cursor = crlf + 2;
+        record_token(inout p, 6, 0, 0, count, cur_depth);
+        var idx: i64 = 0;
+        while idx < count {
+            let elem: RespToken = parse_frame_at(inout p, cur_depth + 1)?;
+            p.last_token_kind = token_kind(elem);
+            idx = idx + 1;
+        }
+        return RespToken.Array(count);
+    }
+
+    fail ParseErr.InvalidPrefix(p.cursor);
+}
+
+fn token_to_info(tok: RespToken) -> RespTokenInfo {
+    return match tok {
+        RespToken.SimpleString(off, slen) => RespTokenInfo.{
+            kind: 1,
+            offset: off,
+            len: slen,
+            int_val: 0,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.Error(off, slen) => RespTokenInfo.{
+            kind: 2,
+            offset: off,
+            len: slen,
+            int_val: 0,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.Integer(v) => RespTokenInfo.{
+            kind: 3,
+            offset: 0,
+            len: 0,
+            int_val: v,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.BulkString(off, slen) => RespTokenInfo.{
+            kind: 4,
+            offset: off,
+            len: slen,
+            int_val: 0,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.NullBulk => RespTokenInfo.{
+            kind: 5,
+            offset: 0,
+            len: 0,
+            int_val: -1,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.Array(cnt) => RespTokenInfo.{
+            kind: 6,
+            offset: 0,
+            len: 0,
+            int_val: cnt,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+        RespToken.NullArray => RespTokenInfo.{
+            kind: 7,
+            offset: 0,
+            len: 0,
+            int_val: -1,
+            depth: 0,
+            err_code: 0,
+            err_pos: 0,
+        },
+    };
+}
+
+fn err_to_info(e: ParseErr) -> RespTokenInfo {
+    return match e {
+        ParseErr.Incomplete(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 1,
+            err_pos: pos,
+        },
+        ParseErr.InvalidPrefix(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 2,
+            err_pos: pos,
+        },
+        ParseErr.InvalidLength(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 3,
+            err_pos: pos,
+        },
+        ParseErr.InvalidInteger(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 4,
+            err_pos: pos,
+        },
+        ParseErr.MissingCrlf(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 5,
+            err_pos: pos,
+        },
+        ParseErr.NestingTooDeep(pos) => RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 6,
+            err_pos: pos,
+        },
+    };
+}
+
+fn parse_top_level(inout p: RespParser) -> RespTokenInfo ! ParseErr {
+    let tok: RespToken = parse_frame_at(inout p, 0)?;
+    p.frames_parsed = p.frames_parsed + 1;
+    p.depth = 0;
+    return token_to_info(tok);
+}
+
+export "C" fn resp_parser_reset(inout p: RespParser) {
+    p.buf_len = 0;
+    p.cursor = 0;
+    p.depth = 0;
+    p.frames_parsed = 0;
+    p.token_count = 0;
+}
+
+export "C" fn resp_parser_feed_byte(inout p: RespParser, byte_val: i64) -> i64 {
+    if p.buf_len < 0 || p.buf_len >= 4096 {
+        return 0;
+    }
+    let idx: i64 = p.buf_len;
+    p.buf[idx] = byte_val & 255;
+    p.buf_len = idx + 1;
+    return 1;
+}
+
+export "C" fn resp_parser_parse_frame(inout p: RespParser) -> RespTokenInfo {
+    let saved_cursor: i64 = p.cursor;
+    let saved_tokens: i64 = p.token_count;
+    let res: RespTokenInfo = parse_top_level(inout p) catch e => err_to_info(e);
+    if res.err_code != 0 {
+        p.cursor = saved_cursor;
+        p.token_count = saved_tokens;
+        p.depth = 0;
+    }
+    return res;
+}
+
+export "C" fn resp_parser_token_count(inout p: RespParser) -> i64 {
+    return p.token_count;
+}
+
+export "C" fn resp_parser_get_token(inout p: RespParser, index: i64) -> RespTokenInfo {
+    if index < 0 || index >= p.token_count || index >= 256 {
+        return RespTokenInfo.{
+            kind: 0,
+            offset: 0,
+            len: 0,
+            int_val: 0,
+            depth: 0,
+            err_code: 3,
+            err_pos: index,
+        };
+    }
+    return RespTokenInfo.{
+        kind: p.tok_kind[index],
+        offset: p.tok_offset[index],
+        len: p.tok_len[index],
+        int_val: p.tok_int[index],
+        depth: p.tok_depth[index],
+        err_code: 0,
+        err_pos: 0,
+    };
+}
+
+export "C" fn resp_parser_get_byte(inout p: RespParser, offset: i64) -> i64 {
+    if offset < 0 || offset >= p.buf_len || offset >= 4096 {
+        return -1;
+    }
+    return p.buf[offset];
+}
+
+export "C" fn resp_parser_cursor(inout p: RespParser) -> i64 {
+    return p.cursor;
+}
+
+export "C" fn resp_parser_frames_parsed(inout p: RespParser) -> i64 {
+    return p.frames_parsed;
+}

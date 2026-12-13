@@ -38,7 +38,7 @@ export "C" fn utf8_state_align() -> u64 {
 }
 
 export "C" fn utf8_init(inout dec: Utf8Decoder) {
-    dec = Utf8Decoder {
+    dec = Utf8Decoder.{
         expected_cont: 0,
         codepoint: 0,
         min_cp: 0,
