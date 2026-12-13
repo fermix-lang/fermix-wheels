@@ -1,0 +1,48 @@
+<h3><a href="README.md">English</a> | 简体中文</h3>
+
+# Fermix 真实系统基建轮子库（`fermix-lang/fermix-wheels`）
+
+[![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
+[![License: Apache-2.0 OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
+
+使用 **100% 纯 Fermix** 编写的真实系统级基础设施轮子库——通过版本化工具链契约（[`TOOLCHAIN.toml`](TOOLCHAIN.toml)）与编译器本体仓库（[`fermix-lang/fermix`](https://github.com/fermix-lang/fermix)）严格隔离，专职承担「**以造真实基建检验编译器（Wheel-Driven Dogfooding）**」的端到端狗粮压测与生态孵化。
+
+## 为什么要独立拆出轮子仓库？
+
+1. **零跨仓胶水脚本**：本仓仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位 Commit SHA，直接拉取可审计 ISO C23 引导种子构建零 Rust 依赖的 Stage-1 `fermix1` 编译器。
+2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
+3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
+
+## 轮子目录
+
+| 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
+| --- | --- | --- | --- |
+| [`wheels/fmx_crc32`](wheels/fmx_crc32/) | 校验和 / 数据完整性 | 纯 Fermix IEEE 802.3 CRC-32 与 RFC 3720 Castagnoli CRC-32C 流式引擎（`resilient` 状态 + `frozen` 摘要，零 `raw(FFI)`） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan 校验官方 IEEE/RFC 测试向量与分片流式一致性 |
+
+## 快速开始
+
+仅需 Python 3.11+ 与支持 ISO C23 的宿主机编译器（`gcc`、`clang` 或 `zig cc`），**无需安装 Rust** 即可引导 `fermix1` 并跑完全部轮子验证：
+
+```bash
+# 1. 运行治理门禁与脚手架单测
+python3 scripts/verify_governance.py
+python3 -m unittest discover -s tests -v
+
+# 2. 按 TOOLCHAIN.toml 零 Rust 引导 Stage-1 fermix1 并压测全部轮子
+python3 scripts/verify_wheels.py
+
+# 若正在本地联调尚未合入的编译器分支，可直接指定本地 fermix 仓库路径：
+python3 scripts/verify_wheels.py --fermix-dir ../fermix
+```
+
+## 协作与治理
+
+- 工程红线与 Agent 协作手册：[AGENTS.md](AGENTS.md)
+- 组织治理与社区默认规范：[`fermix-lang/.github`](https://github.com/fermix-lang/.github)
+
+## 开源协议
+
+本项目采用双协议发布，使用者可任选其一遵守：
+
+- Apache License, Version 2.0（[LICENSE](LICENSE)）
+- 木兰宽松许可证第 2 版（[LICENSE-MULAN](LICENSE-MULAN)）

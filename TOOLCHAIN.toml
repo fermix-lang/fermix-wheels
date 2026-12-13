@@ -1,0 +1,8 @@
+# Versioned compiler contract decoupling fermix-wheels from fermix-lang/fermix.
+# Update `ref` to a 40-char commit SHA from `fermix-lang/fermix` whenever adopting
+# a new compiler fix or Stage-1 seed refresh.
+
+[compiler]
+repo = "fermix-lang/fermix"
+ref = "5a3a86aba502e3ff70ecc3d31a7c94a2fe79d158"
+bootstrap = "seed"

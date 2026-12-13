@@ -1,0 +1,58 @@
+name: CI · Build & Verify Wheels
+run-name: CI · ${{ github.ref_name }} · ${{ github.event_name }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  governance-and-harness:
+    name: Governance, Lint & Harness Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+
+      - name: Ruff lint
+        run: uv run --with ruff ruff check scripts tests wheels
+
+      - name: Mypy strict typecheck
+        run: uv run --with mypy mypy scripts tests
+
+      - name: Repository governance gate
+        run: python3 scripts/verify_governance.py
+
+      - name: Harness unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  verify-wheels:
+    name: Verify Wheels (Zero-Rust Stage-1 + C23 ASan/UBSan)
+    needs: governance-and-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Verify C23 compiler
+        run: gcc --version
+
+      - name: Bootstrap pinned fermix1 & verify all wheels
+        run: python3 scripts/verify_wheels.py

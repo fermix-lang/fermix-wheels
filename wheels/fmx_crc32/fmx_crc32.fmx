@@ -1,0 +1,67 @@
+module fmx_crc32;
+
+// Pure-Fermix IEEE 802.3 CRC-32 & RFC 3720 Castagnoli CRC-32C streaming checksum engine.
+// Zero raw(FFI), zero extern "C", resilient opaque state with runtime size/align queries.
+
+const POLY_IEEE: i64 = 3988292384;       // 0xEDB88320 (reflected IEEE 802.3)
+const POLY_CASTAGNOLI: i64 = 2197175160; // 0x82F63B78 (reflected RFC 3720 CRC-32C)
+const MASK32: i64 = 4294967295;          // 0xFFFFFFFF
+
+pub resilient struct Crc32State {
+    crc: i64,
+    poly: i64,
+    bytes: i64,
+}
+
+export "C" fn crc32_state_size() -> u64 {
+    return sizeof(Crc32State);
+}
+
+export "C" fn crc32_state_align() -> u64 {
+    return alignof(Crc32State);
+}
+
+export "C" fn crc32_init_ieee(inout st: Crc32State) {
+    st = Crc32State {
+        crc: MASK32,
+        poly: POLY_IEEE,
+        bytes: 0,
+    };
+}
+
+export "C" fn crc32_init_castagnoli(inout st: Crc32State) {
+    st = Crc32State {
+        crc: MASK32,
+        poly: POLY_CASTAGNOLI,
+        bytes: 0,
+    };
+}
+
+export "C" fn crc32_update_byte(inout st: Crc32State, byte_val: i64) {
+    var c: i64 = (st.crc ^ (byte_val & 255)) & MASK32;
+    let poly: i64 = st.poly;
+    var bit: i64 = 0;
+    while bit < 8 {
+        if (c & 1) != 0 {
+            c = ((c >> 1) ^ poly) & MASK32;
+        } else {
+            c = (c >> 1) & MASK32;
+        }
+        bit = bit + 1;
+    }
+    st.crc = c;
+    st.bytes = st.bytes + 1;
+}
+
+export "C" fn crc32_finalize(inout st: Crc32State) -> i64 {
+    return (st.crc ^ MASK32) & MASK32;
+}
+
+export "C" fn crc32_bytes_processed(inout st: Crc32State) -> i64 {
+    return st.bytes;
+}
+
+export "C" fn crc32_reset(inout st: Crc32State) {
+    st.crc = MASK32;
+    st.bytes = 0;
+}

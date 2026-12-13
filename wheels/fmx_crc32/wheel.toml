@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_crc32"
+category = "checksums"
+entry = "fmx_crc32.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix IEEE 802.3 CRC-32 & RFC 3720 Castagnoli CRC-32C streaming engine"
