@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_elf64"
+category = "binary-formats"
+entry = "fmx_elf64.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix ELF64 header and PT_LOAD program header parser/validator with strict overflow and W^X checks"

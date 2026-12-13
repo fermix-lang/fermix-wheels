@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_base64"
+category = "encoding"
+entry = "fmx_base64.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc RFC 4648 standard and URL-safe Base64 streaming encoder/decoder"

@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_spsc"
+category = "queues"
+entry = "fmx_spsc.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix heapless fixed-capacity SPSC ring queue with power-of-2 bitmask indexing"

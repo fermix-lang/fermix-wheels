@@ -22,6 +22,10 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
 | [`wheels/fmx_crc32`](wheels/fmx_crc32/) | Checksums / Integrity | Pure-Fermix IEEE 802.3 CRC-32 & RFC 3720 Castagnoli CRC-32C streaming engine (`resilient` state + `frozen` digest, zero `raw(FFI)`) | `fermix1 check`, `fermix1 emit --lib`, C23 `-Werror` + ASan + UBSan against official IEEE/RFC vectors & multi-chunk streaming |
+| [`wheels/fmx_spsc`](wheels/fmx_spsc/) | Queues / Kernel Primitives | Heapless fixed-capacity SPSC ring queue (`CAP = 64`) with power-of-2 bitmask indexing `idx & (CAP - 1)`, monotonic `u64` cursors, and drop accounting for `fermix-os` VirtIO/log buffering | `fermix1 check`, `fermix1 emit --lib`, C23 `-Werror` + ASan + UBSan (22 adversarial cases, 5,450+ multi-wrap items, `UINT64_MAX` cursor wraparound) |
+| [`wheels/fmx_elf64`](wheels/fmx_elf64/) | Binary Formats / Kernel | Pure-Fermix ELF64 header & `PT_LOAD` program header parser/validator with strict overflow, alignment congruence, overlap, entry-point, and W^X enforcement for `fermix-os` K8 | `fermix1 check`, `fermix1 emit --lib`, C23 `-Werror` + ASan + UBSan (29 adversarial cases across x86_64/AArch64/RISC-V & malformed ELF rejections) |
+| [`wheels/fmx_utf8`](wheels/fmx_utf8/) | Text / Encoding | Strict RFC 3629 UTF-8 streaming validator & Unicode scalar codepoint decoder with immediate error-position reporting | `fermix1 check`, `fermix1 emit --lib`, C23 `-Werror` + ASan + UBSan (38 adversarial cases: overlong encodings, surrogates `U+D800..U+DFFF`, `>U+10FFFF`, truncated sequences) |
+| [`wheels/fmx_base64`](wheels/fmx_base64/) | Encoding / Wire Formats | Zero-alloc RFC 4648 Standard (`+/`) & URL-safe (`-_`) Base64 streaming codec with strict padding and canonical trailing-bit verification | `fermix1 check`, `fermix1 emit --lib`, C23 `-Werror` + ASan + UBSan (30 adversarial cases: RFC 4648 §10 vectors, full 256-byte round-trips, non-canonical & padding attacks) |
 
 ## Quick Start
 
