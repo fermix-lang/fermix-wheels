@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-Rust bootstrapper for the pinned Fermix Stage-1 compiler (`fermix1`).
 
-Reads `TOOLCHAIN.toml` (40-char commit SHA from `fermix-lang/fermix`), fetches
+Reads `TOOLCHAIN.toml` (40-char SHA-1 or 64-char SHA-256 commit SHA from `fermix-lang/fermix`),
 the auditable ISO C23 seed (`bootstrap/seed/fermix1.c`) and C23 runtime
 (`crates/fermix-std/runtime/fermix_std.{h,c}`) — or loads them from a local
 checkout when `--fermix-dir` / `FERMIX_REPO_DIR` is supplied — and compiles
@@ -23,7 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLCHAIN_TOML = ROOT / "TOOLCHAIN.toml"
-SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+SHA40_RE = COMMIT_SHA_RE
 
 
 @dataclass(frozen=True)
@@ -51,8 +52,11 @@ def load_toolchain_contract(path: Path = TOOLCHAIN_TOML) -> ToolchainContract:
     bootstrap = str(compiler.get("bootstrap", "seed")).strip()
     if not repo or "/" not in repo:
         raise ValueError(f"{path}: compiler.repo must be '<owner>/<repo>'")
-    if not SHA40_RE.match(ref):
-        raise ValueError(f"{path}: compiler.ref must be a 40-char commit SHA, got '{ref}'")
+    if not COMMIT_SHA_RE.match(ref):
+        raise ValueError(
+            f"{path}: compiler.ref must be a 40-char (SHA-1) or 64-char (SHA-256) "
+            f"commit SHA, got '{ref}'"
+        )
     if bootstrap != "seed":
         raise ValueError(f"{path}: unsupported bootstrap mode '{bootstrap}' (expected 'seed')")
     return ToolchainContract(repo=repo, ref=ref, bootstrap=bootstrap)
