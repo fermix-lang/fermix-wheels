@@ -1,0 +1,329 @@
+module fmx_base64;
+
+// Pure-Fermix zero-alloc RFC 4648 Standard & URL-safe Base64 streaming codec.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+// Enforces strict alphabet separation (+/ vs -_), strict padding validation,
+// and RFC 4648 §3.5 canonical zero-trailing-bit verification.
+
+const OUT_CAP: i64 = 1024;
+
+const OK: i64 = 0;
+const ERR_OUT_FULL: i64 = -1;
+const ERR_INVALID_CHAR: i64 = -2;
+const ERR_MISPLACED_PAD: i64 = -3;
+const ERR_DATA_AFTER_PAD: i64 = -4;
+const ERR_NON_CANONICAL: i64 = -5;
+const ERR_TRUNCATED: i64 = -6;
+const ERR_MISSING_PAD: i64 = -7;
+const ERR_BYTE_RANGE: i64 = -8;
+const ERR_FINISHED: i64 = -9;
+
+pub resilient struct Base64State {
+    url_safe: i64,
+    padding_flag: i64,
+    acc: i64,
+    bits: i64,
+    quad_pos: i64,
+    pad_seen: i64,
+    finished: i64,
+    err_code: i64,
+    out_buf: [u8; 1024],
+    out_len: i64,
+}
+
+fn encode_sextet(v: i64, url_safe: i64) -> i64 {
+    let s: i64 = v & 63;
+    if s < 26 {
+        return 65 + s; // 'A'..'Z'
+    }
+    if s < 52 {
+        return 97 + (s - 26); // 'a'..'z'
+    }
+    if s < 62 {
+        return 48 + (s - 52); // '0'..'9'
+    }
+    if s == 62 {
+        if url_safe != 0 {
+            return 45; // '-'
+        }
+        return 43; // '+'
+    }
+    if url_safe != 0 {
+        return 95; // '_'
+    }
+    return 47; // '/'
+}
+
+fn decode_char(ch: i64, url_safe: i64) -> i64 {
+    if ch >= 65 && ch <= 90 {
+        return ch - 65; // 'A'..'Z' => 0..25
+    }
+    if ch >= 97 && ch <= 122 {
+        return 26 + (ch - 97); // 'a'..'z' => 26..51
+    }
+    if ch >= 48 && ch <= 57 {
+        return 52 + (ch - 48); // '0'..'9' => 52..61
+    }
+    if url_safe != 0 {
+        if ch == 45 {
+            return 62; // '-'
+        }
+        if ch == 95 {
+            return 63; // '_'
+        }
+        return -1;
+    }
+    if ch == 43 {
+        return 62; // '+'
+    }
+    if ch == 47 {
+        return 63; // '/'
+    }
+    return -1;
+}
+
+fn emit_out(inout st: Base64State, b: i64) -> i64 {
+    if st.out_len < 0 || st.out_len >= OUT_CAP {
+        st.err_code = ERR_OUT_FULL;
+        return ERR_OUT_FULL;
+    }
+    let idx: i64 = st.out_len;
+    st.out_buf[idx] = (b & 255) as u8;
+    st.out_len = idx + 1;
+    return OK;
+}
+
+export "C" fn b64_state_size() -> u64 {
+    return sizeof(Base64State);
+}
+
+export "C" fn b64_state_align() -> u64 {
+    return alignof(Base64State);
+}
+
+export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) {
+    st = Base64State {
+        url_safe: url_safe,
+        padding_flag: emit_padding,
+        acc: 0,
+        bits: 0,
+        quad_pos: 0,
+        pad_seen: 0,
+        finished: 0,
+        err_code: 0,
+        out_buf: @zeroed(),
+        out_len: 0,
+    };
+}
+
+export "C" fn b64_init_decode(inout st: Base64State, url_safe: i64, require_padding: i64) {
+    st = Base64State {
+        url_safe: url_safe,
+        padding_flag: require_padding,
+        acc: 0,
+        bits: 0,
+        quad_pos: 0,
+        pad_seen: 0,
+        finished: 0,
+        err_code: 0,
+        out_buf: @zeroed(),
+        out_len: 0,
+    };
+}
+
+export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 {
+    if st.err_code != 0 {
+        return st.err_code;
+    }
+    if st.finished != 0 {
+        st.err_code = ERR_FINISHED;
+        return ERR_FINISHED;
+    }
+    if byte_val < 0 || byte_val > 255 {
+        st.err_code = ERR_BYTE_RANGE;
+        return ERR_BYTE_RANGE;
+    }
+
+    st.acc = (st.acc << 8) | byte_val;
+    st.bits = st.bits + 8;
+
+    while st.bits >= 6 {
+        st.bits = st.bits - 6;
+        let sextet: i64 = (st.acc >> st.bits) & 63;
+        let ch: i64 = encode_sextet(sextet, st.url_safe);
+        let rc: i64 = emit_out(inout st, ch);
+        if rc != OK {
+            return rc;
+        }
+    }
+    // Keep only remaining low bits in acc
+    if st.bits == 0 {
+        st.acc = 0;
+    } else {
+        st.acc = st.acc & ((1 << st.bits) - 1);
+    }
+    return OK;
+}
+
+export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
+    if st.err_code != 0 {
+        return st.err_code;
+    }
+    if st.finished != 0 {
+        return OK;
+    }
+    st.finished = 1;
+
+    if st.bits == 2 {
+        // 1 trailing byte (8 bits -> 6 emitted, 2 left): emit 1 char + optional "=="
+        let sextet: i64 = (st.acc << 4) & 63;
+        let rc1: i64 = emit_out(inout st, encode_sextet(sextet, st.url_safe));
+        if rc1 != OK {
+            return rc1;
+        }
+        if st.padding_flag != 0 {
+            let rc2: i64 = emit_out(inout st, 61); // '='
+            if rc2 != OK {
+                return rc2;
+            }
+            let rc3: i64 = emit_out(inout st, 61); // '='
+            if rc3 != OK {
+                return rc3;
+            }
+        }
+    } else if st.bits == 4 {
+        // 2 trailing bytes (16 bits -> 12 emitted, 4 left): emit 1 char + optional "="
+        let sextet: i64 = (st.acc << 2) & 63;
+        let rc1: i64 = emit_out(inout st, encode_sextet(sextet, st.url_safe));
+        if rc1 != OK {
+            return rc1;
+        }
+        if st.padding_flag != 0 {
+            let rc2: i64 = emit_out(inout st, 61); // '='
+            if rc2 != OK {
+                return rc2;
+            }
+        }
+    }
+    st.acc = 0;
+    st.bits = 0;
+    return OK;
+}
+
+export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 {
+    if st.err_code != 0 {
+        return st.err_code;
+    }
+    if st.finished != 0 {
+        st.err_code = ERR_FINISHED;
+        return ERR_FINISHED;
+    }
+    if ch < 0 || ch > 255 {
+        st.err_code = ERR_BYTE_RANGE;
+        return ERR_BYTE_RANGE;
+    }
+
+    if ch == 61 {
+        // '=' padding character
+        if st.pad_seen == 0 {
+            if st.quad_pos == 0 || st.quad_pos == 1 {
+                st.err_code = ERR_MISPLACED_PAD;
+                return ERR_MISPLACED_PAD;
+            }
+            // RFC 4648 §3.5 canonical check: remaining low bits must be zero
+            if st.bits > 0 && st.acc != 0 {
+                st.err_code = ERR_NON_CANONICAL;
+                return ERR_NON_CANONICAL;
+            }
+            st.pad_seen = 1;
+            st.quad_pos = (st.quad_pos + 1) & 3;
+            return OK;
+        }
+        // Second '=' is only legal if first '=' was at quad_pos == 2 (so now quad_pos == 3)
+        if st.pad_seen == 1 && st.quad_pos == 3 {
+            st.pad_seen = 2;
+            st.quad_pos = 0;
+            return OK;
+        }
+        st.err_code = ERR_DATA_AFTER_PAD;
+        return ERR_DATA_AFTER_PAD;
+    }
+
+    // Any non-'=' character after padding has started is invalid
+    if st.pad_seen != 0 {
+        st.err_code = ERR_DATA_AFTER_PAD;
+        return ERR_DATA_AFTER_PAD;
+    }
+
+    let val: i64 = decode_char(ch, st.url_safe);
+    if val < 0 {
+        st.err_code = ERR_INVALID_CHAR;
+        return ERR_INVALID_CHAR;
+    }
+
+    st.acc = (st.acc << 6) | val;
+    st.bits = st.bits + 6;
+    st.quad_pos = (st.quad_pos + 1) & 3;
+
+    if st.bits >= 8 {
+        st.bits = st.bits - 8;
+        let out_b: i64 = (st.acc >> st.bits) & 255;
+        let rc: i64 = emit_out(inout st, out_b);
+        if rc != OK {
+            return rc;
+        }
+        if st.bits == 0 {
+            st.acc = 0;
+        } else {
+            st.acc = st.acc & ((1 << st.bits) - 1);
+        }
+    }
+    return OK;
+}
+
+export "C" fn b64_decode_finish(inout st: Base64State) -> i64 {
+    if st.err_code != 0 {
+        return st.err_code;
+    }
+    if st.finished != 0 {
+        return OK;
+    }
+    st.finished = 1;
+
+    // 1-char dangling quantum is always invalid
+    if st.quad_pos == 1 {
+        st.err_code = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    // If padding was started, the 4-char quantum must be complete (quad_pos == 0)
+    if st.pad_seen > 0 && st.quad_pos != 0 {
+        st.err_code = ERR_TRUNCATED;
+        return ERR_TRUNCATED;
+    }
+    // If strict padding is required and no padding was seen, quad_pos must be 0
+    if st.padding_flag != 0 && st.quad_pos != 0 {
+        st.err_code = ERR_MISSING_PAD;
+        return ERR_MISSING_PAD;
+    }
+    // Unpadded trailing quantum (quad_pos == 2 or 3): verify canonical zero bits
+    if st.bits > 0 && st.acc != 0 {
+        st.err_code = ERR_NON_CANONICAL;
+        return ERR_NON_CANONICAL;
+    }
+    return OK;
+}
+
+export "C" fn b64_out_len(inout st: Base64State) -> i64 {
+    return st.out_len;
+}
+
+export "C" fn b64_out_byte(inout st: Base64State, idx: i64) -> i64 {
+    if idx < 0 || idx >= st.out_len || idx >= OUT_CAP {
+        return -1;
+    }
+    return st.out_buf[idx] as i64;
+}
+
+export "C" fn b64_out_clear(inout st: Base64State) {
+    st.out_len = 0;
+}

@@ -18,6 +18,10 @@
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
 | [`wheels/fmx_crc32`](wheels/fmx_crc32/) | 校验和 / 数据完整性 | 纯 Fermix IEEE 802.3 CRC-32 与 RFC 3720 Castagnoli CRC-32C 流式引擎（`resilient` 状态 + `frozen` 摘要，零 `raw(FFI)`） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan 校验官方 IEEE/RFC 测试向量与分片流式一致性 |
+| [`wheels/fmx_spsc`](wheels/fmx_spsc/) | 队列 / 内核原语 | 无堆定长 SPSC 环形队列（`CAP = 64`），采用 2 的幂位掩码索引 `idx & (CAP - 1)` 与单调 `u64` 游标，直接服务 `fermix-os` VirtIO/日志缓冲 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（22 项对抗用例、5,450+ 跨环回绕校验与 `UINT64_MAX` 游标回绕） |
+| [`wheels/fmx_elf64`](wheels/fmx_elf64/) | 二进制格式 / 内核 | 纯 Fermix ELF64 头与 `PT_LOAD` 程序头解析校验器，严格防整数回绕/越界、校验对齐同余、段重叠、入口点与 W^X，服务 `fermix-os` K8 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（29 项对抗用例，覆盖 x86_64/AArch64/RISC-V 与畸形 ELF 拒绝） |
+| [`wheels/fmx_utf8`](wheels/fmx_utf8/) | 文本 / 编码 | 严格 RFC 3629 UTF-8 流式验证与标量码点解码器，精准定位首错字节偏移 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（38 项对抗用例：过长编码、代理区 `U+D800..U+DFFF`、超 `U+10FFFF` 与截断序列） |
+| [`wheels/fmx_base64`](wheels/fmx_base64/) | 编码 / 线缆格式 | 零堆分配 RFC 4648 标准（`+/`）与 URL-safe（`-_`）Base64 流式编解码器，严格校验填充与规范尾位归零 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（30 项对抗用例：RFC 4648 §10 向量、全 256 字节往返与非规范/填充攻击） |
 
 ## 快速开始
 

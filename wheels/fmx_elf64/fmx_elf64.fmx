@@ -1,0 +1,383 @@
+module fmx_elf64;
+
+// Pure-Fermix ELF64 Header & PT_LOAD Program Header Parser / Validator.
+// Designed for fermix-os (#2 K8) user-space ELF64 loader.
+// Zero raw(FFI), zero extern "C", zero heap allocation, strict overflow/bounds/W^X checks.
+
+const MAX_IMAGE_BYTES: i64 = 4096;
+const MAX_LOAD_SEGS: i64 = 16;
+const MAX_PHNUM: u64 = 64;
+const ELF64_EHDR_SIZE: u64 = 64;
+const ELF64_PHDR_SIZE: u64 = 56;
+
+const EI_CLASS_64: u64 = 2;
+const EI_DATA_LSB: u64 = 1;
+const EV_CURRENT: u64 = 1;
+
+const ET_EXEC: u64 = 2;
+const ET_DYN: u64 = 3;
+
+const EM_X86_64: u64 = 62;
+const EM_AARCH64: u64 = 183;
+const EM_RISCV: u64 = 243;
+
+const PT_LOAD: u64 = 1;
+const PF_X: u64 = 1;
+const PF_W: u64 = 2;
+
+const U64_MAX: u64 = 18446744073709551615;
+
+const OK: i64 = 0;
+const ERR_BUF_FULL: i64 = -1;
+const ERR_TOO_SHORT: i64 = -2;
+const ERR_BAD_MAGIC: i64 = -3;
+const ERR_BAD_CLASS: i64 = -4;
+const ERR_BAD_ENDIAN: i64 = -5;
+const ERR_BAD_VERSION: i64 = -6;
+const ERR_BAD_TYPE: i64 = -7;
+const ERR_BAD_MACHINE: i64 = -8;
+const ERR_BAD_EHSIZE: i64 = -9;
+const ERR_BAD_PHENTSIZE: i64 = -10;
+const ERR_BAD_PHNUM: i64 = -11;
+const ERR_PHDR_BOUNDS: i64 = -12;
+const ERR_FILESZ_GT_MEMSZ: i64 = -13;
+const ERR_SEG_FILE_BOUNDS: i64 = -14;
+const ERR_SEG_VADDR_OVERFLOW: i64 = -15;
+const ERR_SEG_BAD_ALIGN: i64 = -16;
+const ERR_SEG_ALIGN_CONGRUENCE: i64 = -17;
+const ERR_SEG_OVERLAP: i64 = -18;
+const ERR_TOO_MANY_LOAD: i64 = -19;
+const ERR_WX_VIOLATION: i64 = -20;
+const ERR_ENTRY_OUT_OF_RANGE: i64 = -21;
+const ERR_NO_LOAD_SEGS: i64 = -22;
+
+pub resilient struct Elf64Parser {
+    buf: [u8; 4096],
+    img_len: i64,
+    valid: i64,
+    e_type: u64,
+    e_machine: u64,
+    e_entry: u64,
+    e_phoff: u64,
+    e_phnum: u64,
+    load_count: i64,
+    seg_vaddr: [u64; 16],
+    seg_offset: [u64; 16],
+    seg_filesz: [u64; 16],
+    seg_memsz: [u64; 16],
+    seg_flags: [u64; 16],
+    seg_align: [u64; 16],
+}
+
+fn read_u8(p: Elf64Parser, off: i64) -> u64 {
+    if off < 0 || off >= p.img_len || off >= MAX_IMAGE_BYTES {
+        return 0;
+    }
+    return p.buf[off] as u64;
+}
+
+fn read_u16_le(p: Elf64Parser, off: i64) -> u64 {
+    let b0: u64 = read_u8(p, off);
+    let b1: u64 = read_u8(p, off + 1);
+    return b0 | (b1 << 8);
+}
+
+fn read_u32_le(p: Elf64Parser, off: i64) -> u64 {
+    let b0: u64 = read_u8(p, off);
+    let b1: u64 = read_u8(p, off + 1);
+    let b2: u64 = read_u8(p, off + 2);
+    let b3: u64 = read_u8(p, off + 3);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn read_u64_le(p: Elf64Parser, off: i64) -> u64 {
+    let lo: u64 = read_u32_le(p, off);
+    let hi: u64 = read_u32_le(p, off + 4);
+    return lo | (hi << 32);
+}
+
+fn is_power_of_two(v: u64) -> bool {
+    if v == 0 {
+        return false;
+    }
+    return (v & (v - 1)) == 0;
+}
+
+fn is_supported_machine(m: u64) -> bool {
+    return m == EM_X86_64 || m == EM_AARCH64 || m == EM_RISCV;
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    // Caller has already verified a_start + a_len <= U64_MAX and b_start + b_len <= U64_MAX.
+    let a_end_incl: u64 = a_start + (a_len - 1);
+    let b_end_incl: u64 = b_start + (b_len - 1);
+    if a_end_incl < b_start {
+        return false;
+    }
+    if b_end_incl < a_start {
+        return false;
+    }
+    return true;
+}
+
+export "C" fn elf64_state_size() -> u64 {
+    return sizeof(Elf64Parser);
+}
+
+export "C" fn elf64_state_align() -> u64 {
+    return alignof(Elf64Parser);
+}
+
+export "C" fn elf64_init(inout p: Elf64Parser) {
+    p = Elf64Parser {
+        buf: @zeroed(),
+        img_len: 0,
+        valid: 0,
+        e_type: 0,
+        e_machine: 0,
+        e_entry: 0,
+        e_phoff: 0,
+        e_phnum: 0,
+        load_count: 0,
+        seg_vaddr: @zeroed(),
+        seg_offset: @zeroed(),
+        seg_filesz: @zeroed(),
+        seg_memsz: @zeroed(),
+        seg_flags: @zeroed(),
+        seg_align: @zeroed(),
+    };
+}
+
+export "C" fn elf64_reset(inout p: Elf64Parser) {
+    p.img_len = 0;
+    p.valid = 0;
+    p.e_type = 0;
+    p.e_machine = 0;
+    p.e_entry = 0;
+    p.e_phoff = 0;
+    p.e_phnum = 0;
+    p.load_count = 0;
+}
+
+export "C" fn elf64_push_byte(inout p: Elf64Parser, b: i64) -> i64 {
+    if p.img_len < 0 || p.img_len >= MAX_IMAGE_BYTES {
+        return ERR_BUF_FULL;
+    }
+    let idx: i64 = p.img_len;
+    p.buf[idx] = (b & 255) as u8;
+    p.img_len = idx + 1;
+    p.valid = 0;
+    return OK;
+}
+
+export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
+    p.valid = 0;
+    p.load_count = 0;
+
+    if p.img_len < 64 {
+        return ERR_TOO_SHORT;
+    }
+    let img_len_u64: u64 = p.img_len as u64;
+
+    // 1. Validate ELF identification magic \x7fELF
+    if read_u8(p, 0) != 127 || read_u8(p, 1) != 69 || read_u8(p, 2) != 76 || read_u8(p, 3) != 70 {
+        return ERR_BAD_MAGIC;
+    }
+    if read_u8(p, 4) != EI_CLASS_64 {
+        return ERR_BAD_CLASS;
+    }
+    if read_u8(p, 5) != EI_DATA_LSB {
+        return ERR_BAD_ENDIAN;
+    }
+    if read_u8(p, 6) != EV_CURRENT {
+        return ERR_BAD_VERSION;
+    }
+
+    // 2. Validate Elf64_Ehdr core fields
+    let hdr_type: u64 = read_u16_le(p, 16);
+    if hdr_type != ET_EXEC && hdr_type != ET_DYN {
+        return ERR_BAD_TYPE;
+    }
+    let hdr_machine: u64 = read_u16_le(p, 18);
+    if !is_supported_machine(hdr_machine) {
+        return ERR_BAD_MACHINE;
+    }
+    let e_version: u64 = read_u32_le(p, 20);
+    if e_version != EV_CURRENT {
+        return ERR_BAD_VERSION;
+    }
+    let hdr_entry: u64 = read_u64_le(p, 24);
+    let hdr_phoff: u64 = read_u64_le(p, 32);
+    let e_ehsize: u64 = read_u16_le(p, 52);
+    if e_ehsize != ELF64_EHDR_SIZE {
+        return ERR_BAD_EHSIZE;
+    }
+    let e_phentsize: u64 = read_u16_le(p, 54);
+    if e_phentsize != ELF64_PHDR_SIZE {
+        return ERR_BAD_PHENTSIZE;
+    }
+    let hdr_phnum: u64 = read_u16_le(p, 56);
+    if hdr_phnum == 0 || hdr_phnum > MAX_PHNUM {
+        return ERR_BAD_PHNUM;
+    }
+
+    // 3. Overflow-safe program header table bounds check
+    let ph_table_bytes: u64 = hdr_phnum * ELF64_PHDR_SIZE;
+    if hdr_phoff < ELF64_EHDR_SIZE || hdr_phoff > img_len_u64 {
+        return ERR_PHDR_BOUNDS;
+    }
+    if ph_table_bytes > (img_len_u64 - hdr_phoff) {
+        return ERR_PHDR_BOUNDS;
+    }
+
+    p.e_type = hdr_type;
+    p.e_machine = hdr_machine;
+    p.e_entry = hdr_entry;
+    p.e_phoff = hdr_phoff;
+    p.e_phnum = hdr_phnum;
+
+    // 4. Parse & strictly validate all program headers (extracting PT_LOAD segments)
+    var entry_in_exec: bool = false;
+    var i: u64 = 0;
+    while i < hdr_phnum {
+        let ph_off: i64 = (hdr_phoff + i * ELF64_PHDR_SIZE) as i64;
+        let p_type: u64 = read_u32_le(p, ph_off);
+        let p_flags: u64 = read_u32_le(p, ph_off + 4);
+        let p_offset: u64 = read_u64_le(p, ph_off + 8);
+        let p_vaddr: u64 = read_u64_le(p, ph_off + 16);
+        let p_filesz: u64 = read_u64_le(p, ph_off + 32);
+        let p_memsz: u64 = read_u64_le(p, ph_off + 40);
+        let p_align: u64 = read_u64_le(p, ph_off + 48);
+
+        if p_type == PT_LOAD {
+            if p.load_count >= MAX_LOAD_SEGS {
+                return ERR_TOO_MANY_LOAD;
+            }
+            if p_filesz > p_memsz {
+                return ERR_FILESZ_GT_MEMSZ;
+            }
+            // Overflow-safe file bounds check
+            if p_offset > img_len_u64 || p_filesz > (img_len_u64 - p_offset) {
+                return ERR_SEG_FILE_BOUNDS;
+            }
+            // Overflow-safe virtual address space check
+            if p_memsz > (U64_MAX - p_vaddr) {
+                return ERR_SEG_VADDR_OVERFLOW;
+            }
+            // Alignment power-of-2 & congruence check
+            if p_align != 0 {
+                if !is_power_of_two(p_align) {
+                    return ERR_SEG_BAD_ALIGN;
+                }
+                let align_mask: u64 = p_align - 1;
+                if (p_offset & align_mask) != (p_vaddr & align_mask) {
+                    return ERR_SEG_ALIGN_CONGRUENCE;
+                }
+            }
+            // Strict W^X enforcement (disallow simultaneously writable and executable)
+            if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+                return ERR_WX_VIOLATION;
+            }
+            // Reject overlapping PT_LOAD virtual address ranges
+            var j: i64 = 0;
+            while j < p.load_count {
+                if ranges_overlap(p_vaddr, p_memsz, p.seg_vaddr[j], p.seg_memsz[j]) {
+                    return ERR_SEG_OVERLAP;
+                }
+                j = j + 1;
+            }
+
+            let slot: i64 = p.load_count;
+            p.seg_vaddr[slot] = p_vaddr;
+            p.seg_offset[slot] = p_offset;
+            p.seg_filesz[slot] = p_filesz;
+            p.seg_memsz[slot] = p_memsz;
+            p.seg_flags[slot] = p_flags;
+            p.seg_align[slot] = p_align;
+            p.load_count = slot + 1;
+
+            // Check if entry point lies inside this executable PT_LOAD segment
+            if (p_flags & PF_X) != 0 && p_memsz > 0 {
+                if hdr_entry >= p_vaddr && (hdr_entry - p_vaddr) < p_memsz {
+                    entry_in_exec = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if p.load_count == 0 {
+        return ERR_NO_LOAD_SEGS;
+    }
+    if !entry_in_exec {
+        return ERR_ENTRY_OUT_OF_RANGE;
+    }
+
+    p.valid = 1;
+    return OK;
+}
+
+export "C" fn elf64_is_valid(inout p: Elf64Parser) -> i64 {
+    return p.valid;
+}
+
+export "C" fn elf64_entry(inout p: Elf64Parser) -> u64 {
+    return p.e_entry;
+}
+
+export "C" fn elf64_machine(inout p: Elf64Parser) -> u64 {
+    return p.e_machine;
+}
+
+export "C" fn elf64_type(inout p: Elf64Parser) -> u64 {
+    return p.e_type;
+}
+
+export "C" fn elf64_load_count(inout p: Elf64Parser) -> i64 {
+    return p.load_count;
+}
+
+export "C" fn elf64_seg_vaddr(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_vaddr[idx];
+}
+
+export "C" fn elf64_seg_offset(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_offset[idx];
+}
+
+export "C" fn elf64_seg_filesz(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_filesz[idx];
+}
+
+export "C" fn elf64_seg_memsz(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_memsz[idx];
+}
+
+export "C" fn elf64_seg_flags(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_flags[idx];
+}
+
+export "C" fn elf64_seg_align(inout p: Elf64Parser, idx: i64) -> u64 {
+    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+        return 0;
+    }
+    return p.seg_align[idx];
+}

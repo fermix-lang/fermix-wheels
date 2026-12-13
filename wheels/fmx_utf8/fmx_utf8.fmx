@@ -1,0 +1,205 @@
+module fmx_utf8;
+
+// Pure-Fermix strict RFC 3629 UTF-8 streaming validator and Unicode scalar decoder.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
+// unexpected continuation bytes, and truncated multibyte sequences.
+
+const STATUS_NEED_MORE: i64 = 0;
+const STATUS_CODEPOINT: i64 = 1;
+
+const ERR_UNEXPECTED_CONT: i64 = -1;
+const ERR_OVERLONG_LEAD: i64 = -2;
+const ERR_INVALID_LEAD: i64 = -3;
+const ERR_MISSING_CONT: i64 = -4;
+const ERR_OVERLONG_SEQ: i64 = -5;
+const ERR_SURROGATE: i64 = -6;
+const ERR_OUT_OF_RANGE: i64 = -7;
+const ERR_TRUNCATED: i64 = -8;
+const ERR_BYTE_RANGE: i64 = -9;
+
+pub resilient struct Utf8Decoder {
+    expected_cont: i64,
+    codepoint: i64,
+    min_cp: i64,
+    last_cp: i64,
+    cp_count: i64,
+    bytes_seen: i64,
+    err_code: i64,
+    err_pos: i64,
+}
+
+export "C" fn utf8_state_size() -> u64 {
+    return sizeof(Utf8Decoder);
+}
+
+export "C" fn utf8_state_align() -> u64 {
+    return alignof(Utf8Decoder);
+}
+
+export "C" fn utf8_init(inout dec: Utf8Decoder) {
+    dec = Utf8Decoder {
+        expected_cont: 0,
+        codepoint: 0,
+        min_cp: 0,
+        last_cp: -1,
+        cp_count: 0,
+        bytes_seen: 0,
+        err_code: 0,
+        err_pos: -1,
+    };
+}
+
+export "C" fn utf8_reset(inout dec: Utf8Decoder) {
+    dec.expected_cont = 0;
+    dec.codepoint = 0;
+    dec.min_cp = 0;
+    dec.last_cp = -1;
+    dec.cp_count = 0;
+    dec.bytes_seen = 0;
+    dec.err_code = 0;
+    dec.err_pos = -1;
+}
+
+fn record_error(inout dec: Utf8Decoder, code: i64) -> i64 {
+    dec.err_code = code;
+    dec.err_pos = dec.bytes_seen;
+    dec.expected_cont = 0;
+    return code;
+}
+
+export "C" fn utf8_feed_byte(inout dec: Utf8Decoder, byte_val: i64) -> i64 {
+    if dec.err_code != 0 {
+        return dec.err_code;
+    }
+    if byte_val < 0 || byte_val > 255 {
+        return record_error(inout dec, ERR_BYTE_RANGE);
+    }
+
+    if dec.expected_cont == 0 {
+        // Start of a new UTF-8 sequence
+        if byte_val <= 127 {
+            // 1-byte ASCII: 0x00..0x7F
+            dec.last_cp = byte_val;
+            dec.cp_count = dec.cp_count + 1;
+            dec.bytes_seen = dec.bytes_seen + 1;
+            return STATUS_CODEPOINT;
+        }
+        if byte_val >= 128 && byte_val <= 191 {
+            // 0x80..0xBF: unexpected continuation byte
+            return record_error(inout dec, ERR_UNEXPECTED_CONT);
+        }
+        if byte_val == 192 || byte_val == 193 {
+            // 0xC0..0xC1: overlong 2-byte lead
+            return record_error(inout dec, ERR_OVERLONG_LEAD);
+        }
+        if byte_val >= 194 && byte_val <= 223 {
+            // 0xC2..0xDF: 2-byte sequence (U+0080..U+07FF)
+            dec.codepoint = byte_val & 31;
+            dec.expected_cont = 1;
+            dec.min_cp = 128;
+            dec.bytes_seen = dec.bytes_seen + 1;
+            return STATUS_NEED_MORE;
+        }
+        if byte_val >= 224 && byte_val <= 239 {
+            // 0xE0..0xEF: 3-byte sequence (U+0800..U+FFFF, excluding surrogates)
+            dec.codepoint = byte_val & 15;
+            dec.expected_cont = 2;
+            dec.min_cp = 2048;
+            dec.bytes_seen = dec.bytes_seen + 1;
+            return STATUS_NEED_MORE;
+        }
+        if byte_val >= 240 && byte_val <= 244 {
+            // 0xF0..0xF4: 4-byte sequence (U+10000..U+10FFFF)
+            dec.codepoint = byte_val & 7;
+            dec.expected_cont = 3;
+            dec.min_cp = 65536;
+            dec.bytes_seen = dec.bytes_seen + 1;
+            return STATUS_NEED_MORE;
+        }
+        // 0xF5..0xFF: invalid RFC 3629 lead byte
+        return record_error(inout dec, ERR_INVALID_LEAD);
+    }
+
+    // Continuation byte expected: must be 0x80..0xBF
+    if byte_val < 128 || byte_val > 191 {
+        return record_error(inout dec, ERR_MISSING_CONT);
+    }
+
+    let next_cp: i64 = (dec.codepoint << 6) | (byte_val & 63);
+    let rem: i64 = dec.expected_cont - 1;
+
+    // Early validation on first continuation byte for 3-byte and 4-byte sequences
+    // so malformed sequences fail immediately at the offending byte.
+    if dec.min_cp == 2048 && rem == 1 {
+        // After 2nd byte of 3-byte seq: next_cp holds top 10 bits (cp >> 6).
+        // Overlong: cp < 0x0800 => (cp >> 6) < 0x20 (32)
+        if next_cp < 32 {
+            return record_error(inout dec, ERR_OVERLONG_SEQ);
+        }
+        // Surrogates: U+D800..U+DFFF => (cp >> 6) in 0x360..0x37F (864..895)
+        if next_cp >= 864 && next_cp <= 895 {
+            return record_error(inout dec, ERR_SURROGATE);
+        }
+    }
+    if dec.min_cp == 65536 && rem == 2 {
+        // After 2nd byte of 4-byte seq: next_cp holds top 9 bits (cp >> 12).
+        // Overlong: cp < 0x10000 => (cp >> 12) < 0x10 (16)
+        if next_cp < 16 {
+            return record_error(inout dec, ERR_OVERLONG_SEQ);
+        }
+        // Out of range: cp > 0x10FFFF => (cp >> 12) > 0x10F (271)
+        if next_cp > 271 {
+            return record_error(inout dec, ERR_OUT_OF_RANGE);
+        }
+    }
+
+    dec.codepoint = next_cp;
+    dec.expected_cont = rem;
+    dec.bytes_seen = dec.bytes_seen + 1;
+
+    if rem > 0 {
+        return STATUS_NEED_MORE;
+    }
+
+    // Final sequence boundary checks (defense-in-depth)
+    if next_cp < dec.min_cp {
+        return record_error(inout dec, ERR_OVERLONG_SEQ);
+    }
+    if next_cp >= 55296 && next_cp <= 57343 {
+        return record_error(inout dec, ERR_SURROGATE);
+    }
+    if next_cp > 1114111 {
+        return record_error(inout dec, ERR_OUT_OF_RANGE);
+    }
+
+    dec.last_cp = next_cp;
+    dec.cp_count = dec.cp_count + 1;
+    return STATUS_CODEPOINT;
+}
+
+export "C" fn utf8_finish(inout dec: Utf8Decoder) -> i64 {
+    if dec.err_code != 0 {
+        return dec.err_code;
+    }
+    if dec.expected_cont != 0 {
+        return record_error(inout dec, ERR_TRUNCATED);
+    }
+    return 0;
+}
+
+export "C" fn utf8_last_codepoint(inout dec: Utf8Decoder) -> i64 {
+    return dec.last_cp;
+}
+
+export "C" fn utf8_codepoint_count(inout dec: Utf8Decoder) -> i64 {
+    return dec.cp_count;
+}
+
+export "C" fn utf8_bytes_processed(inout dec: Utf8Decoder) -> i64 {
+    return dec.bytes_seen;
+}
+
+export "C" fn utf8_error_pos(inout dec: Utf8Decoder) -> i64 {
+    return dec.err_pos;
+}

@@ -22,10 +22,11 @@ class WheelsHarnessTests(unittest.TestCase):
         self.assertEqual(len(contract.ref), 40)
         self.assertEqual(contract.bootstrap, "seed")
 
-    def test_discover_wheels_finds_fmx_crc32(self) -> None:
+    def test_discover_wheels_finds_all_registered_wheels(self) -> None:
         wheels = vw.discover_wheels(ROOT)
-        names = [w.name for w in wheels]
-        self.assertIn("fmx_crc32", names)
+        names = {w.name for w in wheels}
+        expected = {"fmx_crc32", "fmx_spsc", "fmx_elf64", "fmx_utf8", "fmx_base64"}
+        self.assertTrue(expected.issubset(names), f"Missing wheels: {expected - names}")
 
     def test_pure_fermix_hygiene_rejects_raw_ffi(self) -> None:
         with tempfile.TemporaryDirectory() as td:
