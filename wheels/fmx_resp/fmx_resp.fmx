@@ -167,8 +167,8 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
 
     // '+' SimpleString
     if prefix == 43 {
-        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
         let off: i64 = p.cursor + 1;
+        let crlf: i64 = find_crlf(inout p, off)?;
         let slen: i64 = crlf - off;
         p.cursor = crlf + 2;
         record_token(inout p, 1, off, slen, 0, cur_depth);
@@ -177,8 +177,8 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
 
     // '-' Error
     if prefix == 45 {
-        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
         let off: i64 = p.cursor + 1;
+        let crlf: i64 = find_crlf(inout p, off)?;
         let slen: i64 = crlf - off;
         p.cursor = crlf + 2;
         record_token(inout p, 2, off, slen, 0, cur_depth);
@@ -187,8 +187,9 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
 
     // ':' Integer
     if prefix == 58 {
-        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
-        let val: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, false)?;
+        let start_off: i64 = p.cursor + 1;
+        let crlf: i64 = find_crlf(inout p, start_off)?;
+        let val: i64 = parse_signed_i64(inout p, start_off, crlf, false)?;
         p.cursor = crlf + 2;
         record_token(inout p, 3, 0, 0, val, cur_depth);
         return RespToken.Integer(val);
@@ -196,8 +197,9 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
 
     // '$' BulkString / NullBulk
     if prefix == 36 {
-        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
-        let blen: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, true)?;
+        let start_off: i64 = p.cursor + 1;
+        let crlf: i64 = find_crlf(inout p, start_off)?;
+        let blen: i64 = parse_signed_i64(inout p, start_off, crlf, true)?;
         if blen == -1 {
             p.cursor = crlf + 2;
             record_token(inout p, 5, 0, 0, -1, cur_depth);
@@ -224,8 +226,9 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
 
     // '*' Array / NullArray
     if prefix == 42 {
-        let crlf: i64 = find_crlf(inout p, p.cursor + 1)?;
-        let count: i64 = parse_signed_i64(inout p, p.cursor + 1, crlf, true)?;
+        let start_off: i64 = p.cursor + 1;
+        let crlf: i64 = find_crlf(inout p, start_off)?;
+        let count: i64 = parse_signed_i64(inout p, start_off, crlf, true)?;
         if count == -1 {
             p.cursor = crlf + 2;
             record_token(inout p, 7, 0, 0, -1, cur_depth);
