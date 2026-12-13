@@ -22,6 +22,11 @@
 | [`wheels/fmx_elf64`](wheels/fmx_elf64/) | 二进制格式 / 内核 | 纯 Fermix ELF64 头与 `PT_LOAD` 程序头解析校验器，严格防整数回绕/越界、校验对齐同余、段重叠、入口点与 W^X，服务 `fermix-os` K8 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（29 项对抗用例，覆盖 x86_64/AArch64/RISC-V 与畸形 ELF 拒绝） |
 | [`wheels/fmx_utf8`](wheels/fmx_utf8/) | 文本 / 编码 | 严格 RFC 3629 UTF-8 流式验证与标量码点解码器，精准定位首错字节偏移 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（38 项对抗用例：过长编码、代理区 `U+D800..U+DFFF`、超 `U+10FFFF` 与截断序列） |
 | [`wheels/fmx_base64`](wheels/fmx_base64/) | 编码 / 线缆格式 | 零堆分配 RFC 4648 标准（`+/`）与 URL-safe（`-_`）Base64 流式编解码器，严格校验填充与规范尾位归零 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（30 项对抗用例：RFC 4648 §10 向量、全 256 字节往返与非规范/填充攻击） |
+| [`wheels/fmx_sha256`](wheels/fmx_sha256/) | 密码学 / 数据完整性 | 纯 Fermix FIPS 180-4 SHA-256 流式摘要引擎（`resilient` `Sha256State` + `frozen` `Sha256Digest`，零 `raw(FFI)`） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan 校验 5 组官方 NIST FIPS 180-4 向量（含百万 `'a'` 与跨块流式复用） |
+| [`wheels/fmx_lz4`](wheels/fmx_lz4/) | 压缩 / 编解码器 | 标准 LZ4 Block 格式压缩与解压引擎，支持 4K 哈希表、重叠 RLE 拷贝、255 字节扩展长度与类型化 `CodecErr` 拒绝 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（4 KiB RLE、手写线缆向量、64 KiB 结构化日志 >2x 压缩比、64 KiB 随机数据与 10 项畸形/截断拒绝） |
+| [`wheels/fmx_resp`](wheels/fmx_resp/) | 协议 / 线缆格式 | 纯 Fermix Redis RESP2 流式协议解析器，完整支持 5 类帧、空值、深度受限嵌套数组、半包续传与类型化 `ParseErr` | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（10 项有效命令/嵌套/半包流 + 18 项畸形与深度越界对抗用例） |
+| [`wheels/fmx_http1`](wheels/fmx_http1/) | 协议 / 安全 | 抗对抗 RFC 9110/9112 HTTP/1.1 请求解析器，严格校验 CRLF 帧边界、Header Span 索引、CL/TE 请求走私与 NUL 字节拒绝 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（5 项有效 HTTP/1.1 & 1.0 请求 + 24 项走私、溢出、裸 CR/LF 与截断对抗用例） |
+| [`wheels/fmx_varint_ring`](wheels/fmx_varint_ring/) | 编码 / 环形缓冲 | 纯 Fermix Protobuf Varint + ZigZag 流式环形缓冲（`CAP = 64`），结合静态契约边界、多宽整数显式转换与类型化 `CodecErr` | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（12+ 项边界与畸形用例：`i64::MIN/MAX`、`u64::MAX`、超长/溢出/截断 Varint、跨环回绕与吞吐基准） |
 
 ## 快速开始
 

@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_varint_ring"
+category = "encoding"
+entry = "fmx_varint_ring.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix Protobuf Varint + ZigZag streaming ring buffer with static-contract bounds"

@@ -1,0 +1,259 @@
+module fmx_varint_ring;
+
+// Pure-Fermix Protobuf Varint + ZigZag Streaming Ring Buffer.
+//
+// Zero `raw(FFI)`, zero `using(FFI)`, zero `as *void`.
+// Stress-tests:
+//   - `[0; 64]` fixed-size array repeat initialization
+//   - `where static requires` + bitwise mask `idx & 63` bounds-check elimination
+//   - `subscript` / `yield` & `yield inout` non-escaping projections
+//   - Multi-width integer `u8` / `u32` / `u64` / `i64` explicit `as` casts
+//   - Short-circuit `&&` / `||` logic
+//   - `enum CodecErr` + `T ! CodecErr` exported via `export-h` and `bindgen-rust` (`FermixResult::into_result()`)
+
+const CAP_U64: u64 = 64;
+const MASK: i64 = 63;
+const MASK_U64: u64 = 63;
+
+pub enum CodecErr {
+    Empty,
+    Full,
+    Truncated,
+    Overflow,
+    Overlong,
+}
+
+pub frozen struct VarintRing {
+    pub buf: [u8; 64],
+    pub head: u64,
+    pub tail: u64,
+    pub len: u64,
+}
+
+// Static-contract-verified ring slot read: caller proves 0 <= masked_idx < 64 via `& 63`.
+fn ring_read_masked(ring: VarintRing, masked_idx: i64) -> u8
+    where static requires masked_idx >= 0, static requires masked_idx < 64
+{
+    return ring.buf[masked_idx];
+}
+
+// Static-contract-verified ring slot write: caller proves 0 <= masked_idx < 64 via `& 63`.
+fn ring_write_masked(inout ring: VarintRing, masked_idx: i64, byte: u8)
+    where static requires masked_idx >= 0, static requires masked_idx < 64
+{
+    ring.buf[masked_idx] = byte;
+}
+
+fn ring_is_sane(ring: VarintRing) -> bool {
+    return ring.len <= CAP_U64 && ring.head < CAP_U64 && ring.tail < CAP_U64;
+}
+
+export "C" fn ring_new() -> VarintRing {
+    return VarintRing.{
+        buf: [0; 64],
+        head: 0 as u64,
+        tail: 0 as u64,
+        len: 0 as u64,
+    };
+}
+
+export "C" fn ring_clear(inout ring: VarintRing) -> u64 {
+    ring.head = 0 as u64;
+    ring.tail = 0 as u64;
+    ring.len = 0 as u64;
+    return 0 as u64;
+}
+
+export "C" fn ring_len(ring: VarintRing) -> u64 {
+    return ring.len;
+}
+
+export "C" fn ring_free(ring: VarintRing) -> u64 {
+    if ring.len >= CAP_U64 {
+        return 0 as u64;
+    }
+    return CAP_U64 - ring.len;
+}
+
+export "C" fn ring_push_byte(inout ring: VarintRing, byte: u8) -> u64 ! CodecErr {
+    if !ring_is_sane(ring) || ring.len >= CAP_U64 {
+        fail CodecErr.Full;
+    }
+    let idx: i64 = (ring.tail as i64) & MASK;
+    ring_write_masked(inout ring, idx, byte);
+    ring.tail = (ring.tail + (1 as u64)) & MASK_U64;
+    ring.len = ring.len + (1 as u64);
+    return ring.len;
+}
+
+export "C" fn ring_pop_byte(inout ring: VarintRing) -> u8 ! CodecErr {
+    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+        fail CodecErr.Empty;
+    }
+    let idx: i64 = (ring.head as i64) & MASK;
+    let b: u8 = ring_read_masked(ring, idx);
+    ring.head = (ring.head + (1 as u64)) & MASK_U64;
+    ring.len = ring.len - (1 as u64);
+    return b;
+}
+
+export "C" fn ring_peek_at(ring: VarintRing, offset: u64) -> u8 ! CodecErr {
+    if !ring_is_sane(ring) || offset >= ring.len {
+        fail CodecErr.Empty;
+    }
+    let idx: i64 = ((ring.head + offset) as i64) & MASK;
+    return ring_read_masked(ring, idx);
+}
+
+// ZigZag encoding for signed 64-bit integers (Protobuf / Avro standard).
+// Uses unsigned shift to avoid signed left-shift UB under C23 UBSan.
+export "C" fn zigzag_encode_i64(n: i64) -> u64 {
+    let un: u64 = n as u64;
+    var sign_mask: u64 = 0 as u64;
+    if n < 0 {
+        sign_mask = 0xFFFFFFFFFFFFFFFF as u64;
+    }
+    return (un << (1 as u64)) ^ sign_mask;
+}
+
+export "C" fn zigzag_decode_i64(u: u64) -> i64 {
+    let half: u64 = u >> (1 as u64);
+    let low_bit: u64 = u & (1 as u64);
+    let sign_mask: u64 = (0 as u64) - low_bit;
+    return (half ^ sign_mask) as i64;
+}
+
+export "C" fn varint_encoded_len_u64(val: u64) -> u64 {
+    var v: u64 = val;
+    var n: u64 = 1 as u64;
+    while v >= (128 as u64) {
+        v = v >> (7 as u64);
+        n = n + (1 as u64);
+    }
+    return n;
+}
+
+export "C" fn varint_encode_u64(inout ring: VarintRing, val: u64) -> u64 ! CodecErr {
+    let needed: u64 = varint_encoded_len_u64(val);
+    if !ring_is_sane(ring) || ring.len + needed > CAP_U64 {
+        fail CodecErr.Full;
+    }
+
+    var v: u64 = val;
+    var written: u64 = 0 as u64;
+    var done: i64 = 0;
+    while done == 0 {
+        let pos: i64 = ((ring.tail + written) as i64) & MASK;
+        if v >= (128 as u64) {
+            let b: u8 = ((v & (0x7F as u64)) | (0x80 as u64)) as u8;
+            ring_write_masked(inout ring, pos, b);
+            v = v >> (7 as u64);
+            written = written + (1 as u64);
+        } else {
+            let b: u8 = (v & (0x7F as u64)) as u8;
+            ring_write_masked(inout ring, pos, b);
+            written = written + (1 as u64);
+            done = 1;
+        }
+    }
+
+    ring.tail = (ring.tail + written) & MASK_U64;
+    ring.len = ring.len + written;
+    return written;
+}
+
+export "C" fn varint_decode_u64(inout ring: VarintRing) -> u64 ! CodecErr {
+    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+        fail CodecErr.Empty;
+    }
+
+    var acc: u64 = 0 as u64;
+    var shift: u64 = 0 as u64;
+    var count: u64 = 0 as u64;
+
+    while count < (10 as u64) {
+        if count >= ring.len {
+            fail CodecErr.Truncated;
+        }
+        let pos: i64 = ((ring.head + count) as i64) & MASK;
+        let b: u8 = ring_read_masked(ring, pos);
+        let cont: u8 = b & (0x80 as u8);
+
+        if count == (9 as u64) && cont != (0 as u8) {
+            fail CodecErr.Overlong;
+        }
+        if count == (9 as u64) && b > (0x01 as u8) {
+            fail CodecErr.Overflow;
+        }
+
+        let payload: u64 = (b & (0x7F as u8)) as u64;
+        acc = acc | (payload << shift);
+        count = count + (1 as u64);
+
+        if cont == (0 as u8) {
+            ring.head = (ring.head + count) & MASK_U64;
+            ring.len = ring.len - count;
+            return acc;
+        }
+
+        shift = shift + (7 as u64);
+    }
+
+    fail CodecErr.Overlong;
+}
+
+export "C" fn varint_encode_i64(inout ring: VarintRing, val: i64) -> u64 ! CodecErr {
+    let zz: u64 = zigzag_encode_i64(val);
+    let written: u64 = varint_encode_u64(inout ring, zz)?;
+    return written;
+}
+
+export "C" fn varint_decode_i64(inout ring: VarintRing) -> i64 ! CodecErr {
+    let zz: u64 = varint_decode_u64(inout ring)?;
+    return zigzag_decode_i64(zz);
+}
+
+export "C" fn varint_encode_u32(inout ring: VarintRing, val: u32) -> u64 ! CodecErr {
+    let written: u64 = varint_encode_u64(inout ring, val as u64)?;
+    return written;
+}
+
+export "C" fn varint_decode_u32(inout ring: VarintRing) -> u32 ! CodecErr {
+    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+        fail CodecErr.Empty;
+    }
+
+    var acc: u32 = 0 as u32;
+    var shift: u32 = 0 as u32;
+    var count: u64 = 0 as u64;
+
+    while count < (5 as u64) {
+        if count >= ring.len {
+            fail CodecErr.Truncated;
+        }
+        let pos: i64 = ((ring.head + count) as i64) & MASK;
+        let b: u8 = ring_read_masked(ring, pos);
+        let cont: u8 = b & (0x80 as u8);
+
+        if count == (4 as u64) && cont != (0 as u8) {
+            fail CodecErr.Overlong;
+        }
+        if count == (4 as u64) && b > (0x0F as u8) {
+            fail CodecErr.Overflow;
+        }
+
+        let payload: u32 = (b & (0x7F as u8)) as u32;
+        acc = acc | (payload << shift);
+        count = count + (1 as u64);
+
+        if cont == (0 as u8) {
+            ring.head = (ring.head + count) & MASK_U64;
+            ring.len = ring.len - count;
+            return acc;
+        }
+
+        shift = shift + (7 as u32);
+    }
+
+    fail CodecErr.Overlong;
+}

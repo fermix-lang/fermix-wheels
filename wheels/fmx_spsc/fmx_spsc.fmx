@@ -50,7 +50,7 @@ export "C" fn spsc_capacity() -> u64 {
 }
 
 export "C" fn spsc_init(inout q: SpscRing64) {
-    q = SpscRing64 {
+    q = SpscRing64.{
         buf: @zeroed(),
         head: 0,
         tail: 0,

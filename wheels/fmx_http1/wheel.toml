@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_http1"
+category = "protocols"
+entry = "fmx_http1.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix adversarial-hardened HTTP/1.1 request parser with smuggling and CRLF rejection"

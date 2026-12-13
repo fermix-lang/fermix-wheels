@@ -25,7 +25,18 @@ class WheelsHarnessTests(unittest.TestCase):
     def test_discover_wheels_finds_all_registered_wheels(self) -> None:
         wheels = vw.discover_wheels(ROOT)
         names = {w.name for w in wheels}
-        expected = {"fmx_crc32", "fmx_spsc", "fmx_elf64", "fmx_utf8", "fmx_base64"}
+        expected = {
+            "fmx_crc32",
+            "fmx_spsc",
+            "fmx_elf64",
+            "fmx_utf8",
+            "fmx_base64",
+            "fmx_sha256",
+            "fmx_lz4",
+            "fmx_resp",
+            "fmx_http1",
+            "fmx_varint_ring",
+        }
         self.assertTrue(expected.issubset(names), f"Missing wheels: {expected - names}")
 
     def test_pure_fermix_hygiene_rejects_raw_ffi(self) -> None:

@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_lz4"
+category = "compression"
+entry = "fmx_lz4.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix Standard LZ4 Block Format compressor and decompressor with adversarial rejection"

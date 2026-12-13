@@ -132,7 +132,7 @@ export "C" fn elf64_state_align() -> u64 {
 }
 
 export "C" fn elf64_init(inout p: Elf64Parser) {
-    p = Elf64Parser {
+    p = Elf64Parser.{
         buf: @zeroed(),
         img_len: 0,
         valid: 0,
