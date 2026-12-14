@@ -1,0 +1,180 @@
+"""Unit and integration tests for FMXPKG1 deterministic packing, manifest.json, and SHA256SUMS."""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import pack_registry as pr  # noqa: E402
+
+
+class FmxPkgBinaryFormatTests(unittest.TestCase):
+    def test_ieee_crc32_matches_fmx_crc32_standard_vector(self) -> None:
+        self.assertEqual(pr.ieee_crc32(b""), 0x00000000)
+        self.assertEqual(pr.ieee_crc32(b"123456789"), 0xCBF43926)
+        self.assertEqual(
+            pr.ieee_crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414FA339,
+        )
+
+    def test_fmxpkg1_header_alignment_sorted_toc_and_binary_search(self) -> None:
+        files = [
+            ("z_last.txt", b"hello"),
+            ("a_first.bin", b"\x01\x02\x03"),
+            ("m_mid/sub.fmx", b"module m_mid;\n"),
+        ]
+        image = pr.build_fmxpkg_bytes(files)
+
+        # Header layout: 8B magic "FMXPKG1\0" + version + flags + total_size + entry_count + crc32
+        magic, version, flags, total_size, entry_count, stored_crc = (
+            pr.FMXPKG_HEADER_STRUCT.unpack_from(image, 0)
+        )
+        self.assertEqual(magic, b"FMXPKG1\x00")
+        self.assertEqual(version, 1)
+        self.assertEqual(flags, 0)
+        self.assertEqual(total_size, len(image))
+        self.assertEqual(total_size % 8, 0)
+        self.assertEqual(entry_count, 3)
+
+        header, entries = pr.parse_fmxpkg_bytes(image)
+        self.assertEqual(header.crc32, stored_crc)
+        self.assertEqual([e.path for e in entries], ["a_first.bin", "m_mid/sub.fmx", "z_last.txt"])
+        for entry in entries:
+            self.assertEqual(entry.data_offset % 8, 0)
+
+        # O(log N) binary search lookup
+        self.assertEqual(pr.lookup_fmxpkg_entry(image, "a_first.bin"), b"\x01\x02\x03")
+        self.assertEqual(pr.lookup_fmxpkg_entry(image, "m_mid/sub.fmx"), b"module m_mid;\n")
+        self.assertEqual(pr.lookup_fmxpkg_entry(image, "z_last.txt"), b"hello")
+        self.assertIsNone(pr.lookup_fmxpkg_entry(image, "nonexistent.fmx"))
+
+    def test_fmxpkg1_detects_single_bit_corruption(self) -> None:
+        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"payload")]))
+        image[-1] ^= 0x01
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(image))
+
+    def test_fmxpkg1_rejects_bad_magic_and_unaligned_offset(self) -> None:
+        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"payload")]))
+        bad_magic = bytearray(image)
+        bad_magic[0:4] = b"NOPE"
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(bad_magic))
+
+        # Corrupt data_offset to be unaligned and recompute archive CRC to isolate alignment check
+        unaligned = bytearray(image)
+        name_off, name_len, data_off, data_size, data_crc, entry_flags = (
+            pr.FMXPKG_TOC_STRUCT.unpack_from(unaligned, 32)
+        )
+        pr.FMXPKG_TOC_STRUCT.pack_into(
+            unaligned, 32, name_off, name_len, data_off + 1, data_size - 1, data_crc, entry_flags
+        )
+        struct.pack_into("<I", unaligned, 28, 0)
+        struct.pack_into("<I", unaligned, 28, pr.ieee_crc32(bytes(unaligned)))
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(unaligned))
+
+
+class FmxPkgManifestAndPackerTests(unittest.TestCase):
+    def test_all_repo_wheels_have_valid_fmxpkg_manifests(self) -> None:
+        pkgs = pr.discover_fmxpkgs(ROOT)
+        names = {p.name for p in pkgs}
+        self.assertIn("fmx_crc32", names)
+        self.assertIn("fmx_baremetal_sync", names)
+        sync_pkg = next(p for p in pkgs if p.name == "fmx_baremetal_sync")
+        self.assertEqual(sync_pkg.using, ("Asm", "Mem"))
+        self.assertTrue(sync_pkg.forbid_raw_ffi)
+
+    def test_manifest_validation_rejects_bad_capabilities_and_semver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "fmx_demo"
+            pkg_dir.mkdir()
+            (pkg_dir / "fmx_demo.fmx").write_text("module fmx_demo;\n", encoding="utf-8")
+            (pkg_dir / "verify.py").write_text("pass\n", encoding="utf-8")
+
+            bad_ffi = pkg_dir / "fmxpkg.toml"
+            bad_ffi.write_text(
+                '[package]\nformat = "FMXPKG/1"\nname = "fmx_demo"\nversion = "0.1.0"\n'
+                'kind = "library"\ncategory = "test"\nlicense = "Apache-2.0"\n'
+                'description = "demo"\n[entrypoints]\nsource = "fmx_demo.fmx"\n'
+                'verifier = "verify.py"\nabi_header = "export-h"\n'
+                '[capabilities]\nusing = ["FFI"]\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c23"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pr.load_fmxpkg_manifest(bad_ffi)
+
+            bad_ver = pkg_dir / "fmxpkg.toml"
+            bad_ver.write_text(
+                '[package]\nformat = "FMXPKG/1"\nname = "fmx_demo"\nversion = "v1"\n'
+                'kind = "library"\ncategory = "test"\nlicense = "Apache-2.0"\n'
+                'description = "demo"\n[entrypoints]\nsource = "fmx_demo.fmx"\n'
+                'verifier = "verify.py"\nabi_header = "export-h"\n'
+                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c23"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pr.load_fmxpkg_manifest(bad_ver)
+
+    def test_pack_registry_is_byte_for_byte_deterministic_and_verifiable(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(prefix="fmx_dist_a_") as td_a,
+            tempfile.TemporaryDirectory(prefix="fmx_dist_b_") as td_b,
+        ):
+            dist_a = Path(td_a)
+            dist_b = Path(td_b)
+
+            manifest_a = pr.pack_registry(root=ROOT, out_dir=dist_a)
+            manifest_b = pr.pack_registry(root=ROOT, out_dir=dist_b)
+
+            self.assertEqual(manifest_a, manifest_b)
+            self.assertGreaterEqual(manifest_a["package_count"], 24)
+            self.assertEqual(manifest_a["container"]["magic"], "FMXPKG1\\0")
+            self.assertEqual(manifest_a["container"]["payload_alignment"], 8)
+            self.assertEqual(manifest_a["container"]["checksum"], "crc32-ieee")
+
+            self.assertEqual(
+                (dist_a / "manifest.json").read_bytes(),
+                (dist_b / "manifest.json").read_bytes(),
+            )
+            self.assertEqual(
+                (dist_a / "SHA256SUMS").read_bytes(),
+                (dist_b / "SHA256SUMS").read_bytes(),
+            )
+
+            pkgs_a = sorted((dist_a / "packages").glob("*.fmxpkg"))
+            pkgs_b = sorted((dist_b / "packages").glob("*.fmxpkg"))
+            self.assertEqual([p.name for p in pkgs_a], [p.name for p in pkgs_b])
+            for pa, pb in zip(pkgs_a, pkgs_b, strict=True):
+                self.assertEqual(pa.read_bytes(), pb.read_bytes())
+
+            # Clean verification passes
+            self.assertEqual(pr.verify_dist(dist_a), [])
+
+            # Tampering with an artifact must be caught by verify_dist
+            tampered = pkgs_a[0]
+            raw = bytearray(tampered.read_bytes())
+            raw[-1] ^= 0xFF
+            tampered.write_bytes(bytes(raw))
+            errs = pr.verify_dist(dist_a)
+            self.assertTrue(any("digest mismatch" in e for e in errs))
+
+            # Tampering with manifest.json must be caught by verify_dist
+            manifest_json = json.loads((dist_b / "manifest.json").read_text(encoding="utf-8"))
+            manifest_json["package_count"] = 999
+            (dist_b / "manifest.json").write_text(json.dumps(manifest_json), encoding="utf-8")
+            errs_b = pr.verify_dist(dist_b)
+            self.assertTrue(any("manifest.json" in e for e in errs_b))
+
+
+if __name__ == "__main__":
+    unittest.main()

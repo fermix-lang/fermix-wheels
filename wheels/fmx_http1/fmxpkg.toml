@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_http1"
+version = "0.1.0"
+kind = "library"
+category = "protocols"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix adversarial-hardened HTTP/1.1 request parser with smuggling and CRLF rejection"
+
+[entrypoints]
+source = "fmx_http1.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c23"]

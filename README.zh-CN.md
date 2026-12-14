@@ -41,6 +41,17 @@
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | 密码学 / AEAD | 纯 Fermix 零堆裸机 RFC 8439 ChaCha20-Poly1305 认证加密（常时间 20 轮 ChaCha20 + $2^{26}$ 基 Poly1305 + 常时间标签校验） | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（RFC 8439 §2.5.2 与 §2.8.2 官方向量 + 篡改拒绝） |
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix1 check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
 
+| [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、受审计 `@asm`（`pause`/`bswap32`/内存屏障）、显式内存序原子操作、`E4` 能力集别名（`BareMetal`/`SyncCaps`）与 `E2` 非逃逸栈闭包狗粮验证 | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（共享库 + E2 闭包可执行程序） |
+
+## FMXPKG 标准化打包与索引
+
+每个轮子均提供标准化 `FMXPKG/1` 元数据清单 `fmxpkg.toml`（声明 `name`、SemVer `version`、`entrypoints` 与 `capabilities.using` 边界）。运行 `scripts/pack_registry.py` 可生成字节级确定性的 `FMXPKG1` 二进制容器（8 字节魔数 `"FMXPKG1\0"`、IEEE CRC-32、8 字节对齐载荷、预排序 `O(log N)` TOC，直接兼容 `fermix-os`），并输出 `dist/manifest.json` 与 `dist/SHA256SUMS`：
+
+```bash
+python3 scripts/pack_registry.py
+python3 scripts/pack_registry.py --verify-dist
+```
+
 ## 快速开始
 
 仅需 Python 3.11+ 与支持 ISO C23 的宿主机编译器（`gcc`、`clang` 或 `zig cc`），**无需安装 Rust** 即可引导 `fermix1` 并跑完全部轮子验证：

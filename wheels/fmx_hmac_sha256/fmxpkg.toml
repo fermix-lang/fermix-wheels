@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_hmac_sha256"
+version = "0.1.0"
+kind = "library"
+category = "crypto"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix RFC 2104 / RFC 4231 HMAC-SHA256 streaming MAC engine with constant-time verify"
+
+[entrypoints]
+source = "fmx_hmac_sha256.fmx"
+verifier = "verify.py"
+abi_header = "export-h"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]
