@@ -13,7 +13,7 @@ Fermix follows **Wheel-Driven Dogfooding**: instead of relying on toy unit tests
 
 Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler repository gives three hard engineering boundaries:
 
-1. **Zero cross-repo glue**: `fermix-wheels` integrates with `fermix-lang/fermix` exclusively through the 40-char commit SHA pinned in [`TOOLCHAIN.toml`](TOOLCHAIN.toml) and builds the zero-Rust Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed.
+1. **Zero cross-repo glue**: `fermix-wheels` integrates with `fermix-lang/fermix` exclusively through the 40-char (SHA-1) or 64-char (SHA-256) commit SHA pinned in [`TOOLCHAIN.toml`](TOOLCHAIN.toml) and builds the zero-Rust Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed.
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 

@@ -56,6 +56,7 @@ class WheelsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_toolchain_contract(ROOT), [])
         self.assertEqual(gov.check_wheels_catalog(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
+        self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
     def test_pr_metadata_enforces_plain_zh_heading(self) -> None:
         ok_body = (
@@ -138,6 +139,28 @@ class WheelsHarnessTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(gov.check_actions_sha_pinning(root), [])
+
+
+    def test_doc_ssot_invariants_catches_wheel_and_link_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "wheels" / "fmx_demo").mkdir(parents=True)
+            (root / "TOOLCHAIN.toml").write_text(
+                "# pin a 40-char commit SHA\n", encoding="utf-8"
+            )
+            (root / "README.md").write_text(
+                "[ghost](wheels/fmx_ghost/)\n[broken](missing.md)\n", encoding="utf-8"
+            )
+            (root / "README.zh-CN.md").write_text("锁定 40 位 SHA\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("40-char SHA\n", encoding="utf-8")
+
+            errors = gov.check_doc_ssot_invariants(root)
+            self.assertTrue(any("wheels/fmx_demo" in e and "README.md" in e for e in errors))
+            self.assertTrue(any("wheels/fmx_ghost" in e and "README.md" in e for e in errors))
+            self.assertTrue(any("TOOLCHAIN.toml" in e for e in errors))
+            self.assertTrue(any("README.zh-CN.md" in e for e in errors))
+            self.assertTrue(any("AGENTS.md" in e for e in errors))
+            self.assertTrue(any("broken local markdown link" in e for e in errors))
 
 
 if __name__ == "__main__":
