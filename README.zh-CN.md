@@ -9,7 +9,7 @@
 
 ## 为什么要独立拆出轮子仓库？
 
-1. **零跨仓胶水脚本**：本仓仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位 Commit SHA，直接拉取可审计 ISO C23 引导种子构建零 Rust 依赖的 Stage-1 `fermix1` 编译器。
+1. **零跨仓胶水脚本**：本仓仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取可审计 ISO C23 引导种子构建零 Rust 依赖的 Stage-1 `fermix1` 编译器。
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 

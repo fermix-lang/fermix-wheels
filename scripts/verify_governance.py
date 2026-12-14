@@ -29,6 +29,12 @@ SHA_PIN_RE = re.compile(r"^[^@]+@(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 CONVENTIONAL_TITLE_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
 )
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+WHEEL_DOC_REF_RE = re.compile(r"wheels/([a-z0-9_]+)")
+STALE_SHA40_EN_RE = re.compile(r"40-char(?![^\n]*64-char)", re.IGNORECASE)
+STALE_SHA40_ZH_RE = re.compile(r"40\s*位(?![^\n]*64\s*位)")
 
 
 def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
@@ -94,6 +100,57 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
     return errors
 
 
+
+def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
+    """Verify bidirectional wheel README inventory, SHA wording, and local markdown links."""
+    errors: list[str] = []
+
+    wheels_dir = root / "wheels"
+    actual_wheels: set[str] = set()
+    if wheels_dir.is_dir():
+        actual_wheels = {p.name for p in wheels_dir.iterdir() if p.is_dir()}
+
+    for rel in ("README.md", "README.zh-CN.md"):
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        doc_wheels = set(WHEEL_DOC_REF_RE.findall(text))
+        for missing in sorted(actual_wheels - doc_wheels):
+            errors.append(f"{rel}: wheel directory `wheels/{missing}` is not documented")
+        for ghost in sorted(doc_wheels - actual_wheels):
+            errors.append(
+                f"{rel}: documented wheel `wheels/{ghost}` does not exist under wheels/"
+            )
+
+    for rel in ("TOOLCHAIN.toml", "AGENTS.md", "README.md", "README.zh-CN.md"):
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            if STALE_SHA40_EN_RE.search(line) or STALE_SHA40_ZH_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: stale 40-char-only SHA wording "
+                    "(must document both 40-char SHA-1 and 64-char SHA-256)"
+                )
+
+    for rel in ("README.md", "README.zh-CN.md", "AGENTS.md"):
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        stripped = INLINE_CODE_RE.sub("", FENCED_CODE_RE.sub("", doc.read_text(encoding="utf-8")))
+        for raw_target in LINK_RE.findall(stripped):
+            target = raw_target.strip().strip("<>").split()[0] if raw_target.strip() else ""
+            target = target.split("#", 1)[0]
+            if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            candidate = Path(target.lstrip("/"))
+            if not (root / candidate).exists() and not (doc.parent / candidate).exists():
+                errors.append(f"{rel}: broken local markdown link `{target}`")
+
+    return errors
+
+
 def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[str]:
     if pr_author.strip() == "dependabot[bot]":
         return []
@@ -133,6 +190,7 @@ def main() -> int:
     all_errors.extend(check_toolchain_contract())
     all_errors.extend(check_wheels_catalog())
     all_errors.extend(check_actions_sha_pinning())
+    all_errors.extend(check_doc_ssot_invariants())
     if "--check-pr" in sys.argv[1:]:
         all_errors.extend(
             check_pr_metadata(
