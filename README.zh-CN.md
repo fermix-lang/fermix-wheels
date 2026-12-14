@@ -27,6 +27,8 @@
 | [`wheels/fmx_resp`](wheels/fmx_resp/) | 协议 / 线缆格式 | 纯 Fermix Redis RESP2 流式协议解析器，完整支持 5 类帧、空值、深度受限嵌套数组、半包续传与类型化 `ParseErr` | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（10 项有效命令/嵌套/半包流 + 18 项畸形与深度越界对抗用例） |
 | [`wheels/fmx_http1`](wheels/fmx_http1/) | 协议 / 安全 | 抗对抗 RFC 9110/9112 HTTP/1.1 请求解析器，严格校验 CRLF 帧边界、Header Span 索引、CL/TE 请求走私与 NUL 字节拒绝 | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（5 项有效 HTTP/1.1 & 1.0 请求 + 24 项走私、溢出、裸 CR/LF 与截断对抗用例） |
 | [`wheels/fmx_varint_ring`](wheels/fmx_varint_ring/) | 编码 / 环形缓冲 | 纯 Fermix Protobuf Varint + ZigZag 流式环形缓冲（`CAP = 64`），结合静态契约边界、多宽整数显式转换与类型化 `CodecErr` | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（12+ 项边界与畸形用例：`i64::MIN/MAX`、`u64::MAX`、超长/溢出/截断 Varint、跨环回绕与吞吐基准） |
+| [`wheels/fmx_json`](wheels/fmx_json/) | 协议 / 线缆格式 | 零堆分配 RFC 8259 流式 JSON 词法与结构校验器（`JsonMode` 穷尽 `match`、64 层固定嵌套栈及零拷贝 `[u8]` 切片接口） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（12 项合法样例、深度 64/65 精确边界与 31 项畸形语法/转义/数字对抗用例） |
+| [`wheels/fmx_hmac_sha256`](wheels/fmx_hmac_sha256/) | 密码学 / 认证 | 纯 Fermix RFC 2104 / RFC 4231 HMAC-SHA256 流式消息认证码引擎（支持 >64 B 超长流式密钥自动散列与恒定时间标签校验） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan 校验全部 7 组官方 RFC 4231 向量、64/65 字节密钥边界与单比特篡改拦截 |
 
 ## 快速开始
 
