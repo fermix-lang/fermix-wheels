@@ -1,0 +1,146 @@
+name: Release · Pack & Publish Fermix Wheels Registry
+
+run-name: Release · ${{ github.ref_name }} · ${{ github.event_name }}
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-pack:
+    name: Verify Wheels & Pack FMXPKG1 Registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install multilib headers for ILP32 (-m32) ABI gate
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
+
+      - name: Verify C23 compiler
+        run: gcc --version
+
+      - name: Verify all pure-Fermix wheels
+        run: python3 scripts/verify_wheels.py
+
+      - name: Pack deterministic FMXPKG1 containers, manifest.json & SHA256SUMS
+        run: |
+          set -euo pipefail
+          python3 scripts/pack_registry.py
+          (
+            cd dist
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload packed wheels registry artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fermix-wheels-release-assets
+          path: dist
+          if-no-files-found: error
+
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [build-and-pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download packed wheels registry artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fermix-wheels-release-assets
+          path: dist
+
+      - name: Verify dist/SHA256SUMS integrity
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/packages/*.fmxpkg
+            dist/manifest.json
+            dist/SHA256SUMS
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pkg_assets=(dist/packages/*)
+          if [ "${#pkg_assets[@]}" -eq 0 ]; then
+            echo "::error::No FMXPKG1 package assets found in dist/packages/." >&2
+            exit 1
+          fi
+          assets=("${pkg_assets[@]}" dist/manifest.json dist/SHA256SUMS)
+
+          short_sha="${GH_SHA:0:7}"
+
+          if [ "${GH_REF_TYPE}" = "tag" ] && [[ "${GH_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            tag="${GH_REF_NAME}"
+            if gh release view -R "${GH_REPOSITORY}" "${tag}" >/dev/null 2>&1; then
+              echo "::error::SemVer release '${tag}' already exists and is immutable." >&2
+              exit 1
+            fi
+            gh release create -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" \
+              --title "Fermix Wheels ${tag}" \
+              --target "${GH_SHA}" \
+              --verify-tag \
+              --generate-notes
+          else
+            tag="nightly"
+            notes_file="$(mktemp)"
+            trap 'rm -f "${notes_file}"' EXIT
+            {
+              echo "## Fermix Wheels Nightly (${short_sha})"
+              echo ""
+              echo "Rolling deterministic \`FMXPKG1\` wheel registry packages, \`manifest.json\`, and \`SHA256SUMS\` built from commit \`${short_sha}\` (\`${GH_SHA}\`)."
+              echo ""
+              echo "- Workflow run: https://github.com/${GH_REPOSITORY}/actions/runs/${GH_RUN_ID}"
+              echo "- Checksums: \`SHA256SUMS\` (SHA-256)"
+            } > "${notes_file}"
+
+            if gh release view -R "${GH_REPOSITORY}" "${tag}" >/dev/null 2>&1; then
+              gh release upload -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" --clobber
+              gh release edit -R "${GH_REPOSITORY}" "${tag}" \
+                --title "Fermix Wheels Nightly (${short_sha})" \
+                --notes-file "${notes_file}" \
+                --prerelease \
+                --target "${GH_SHA}"
+            else
+              gh release create -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" \
+                --title "Fermix Wheels Nightly (${short_sha})" \
+                --notes-file "${notes_file}" \
+                --prerelease \
+                --target "${GH_SHA}"
+            fi
+          fi
