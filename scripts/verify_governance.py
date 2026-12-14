@@ -32,7 +32,7 @@ CONVENTIONAL_TITLE_RE = re.compile(
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-WHEEL_DOC_REF_RE = re.compile(r"wheels/([a-z0-9_]+)")
+WHEEL_DOC_REF_RE = re.compile(r"(?<![A-Za-z0-9_/-])wheels/([a-z0-9_]+)")
 STALE_SHA40_EN_RE = re.compile(r"40-char(?![^\n]*64-char)", re.IGNORECASE)
 STALE_SHA40_ZH_RE = re.compile(r"40\s*位(?![^\n]*64\s*位)")
 
