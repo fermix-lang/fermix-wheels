@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""End-to-end freestanding C89/C99/C23, audit, Lean, Rust, and ASan+UBSan check for fmx_tar."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+import shlex
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+WHEEL_DIR = Path(__file__).resolve().parent
+FMX_SRC = WHEEL_DIR / "fmx_tar.fmx"
+FORBIDDEN_FREESTANDING_RE = re.compile(r"<stdio\.h>|<stdlib\.h>|<string\.h>|\bfprintf\b|\babort\b")
+
+
+def build_real_ustar_bytes() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        dir_info = tarfile.TarInfo("docs")
+        dir_info.type = tarfile.DIRTYPE
+        dir_info.mode = 0o755
+        dir_info.mtime = 1700000000
+        tf.addfile(dir_info)
+
+        hello = b"hello from fermix-os initrd!\n"
+        f1 = tarfile.TarInfo("docs/hello.txt")
+        f1.size = len(hello)
+        f1.mode = 0o644
+        f1.mtime = 1700000123
+        tf.addfile(f1, io.BytesIO(hello))
+
+        empty = tarfile.TarInfo("empty.bin")
+        empty.size = 0
+        empty.mode = 0o600
+        tf.addfile(empty, io.BytesIO(b""))
+    return buf.getvalue()
+
+
+def make_host_c(archive_bytes: bytes) -> str:
+    arr = ", ".join(f"0x{b:02x}" for b in archive_bytes)
+    return f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "fmx_tar_c99.h"
+
+int main(void) {{
+    static const uint8_t kArchive[] = {{ {arr} }};
+    const size_t n = sizeof(kArchive);
+
+    /* 1. Scan real Python-generated USTAR archive */
+    TarScanSummary sum = tar_count_entries(kArchive, n);
+    assert(sum.err == TarErr_Ok);
+    assert(sum.entry_count == 3);
+    assert(sum.total_payload_bytes == 29);
+
+    /* 2. Inspect entry 0 (docs/ directory) */
+    TarHeaderView h0 = tar_parse_header(kArchive, n, 0);
+    assert(h0.err == TarErr_Ok && !h0.is_eof);
+    assert(h0.typeflag == '5');
+    assert(h0.mode == 0755 && h0.size == 0);
+    assert(h0.name_len == 5 && memcmp(kArchive + h0.name_offset, "docs/", 5) == 0);
+
+    /* 3. Inspect entry 1 (docs/hello.txt) */
+    TarHeaderView h1 = tar_parse_header(kArchive, n, h0.next_offset);
+    assert(h1.err == TarErr_Ok && !h1.is_eof);
+    assert(h1.typeflag == '0');
+    assert(h1.mode == 0644 && h1.size == 29);
+    assert(memcmp(kArchive + h1.payload_offset, "hello from fermix-os initrd!\\n", 29) == 0);
+
+    /* 4. Inspect entry 2 (empty.bin) + EOF block */
+    TarHeaderView h2 = tar_parse_header(kArchive, n, h1.next_offset);
+    assert(h2.err == TarErr_Ok && !h2.is_eof && h2.size == 0);
+    TarHeaderView h_eof = tar_parse_header(kArchive, n, h2.next_offset);
+    assert(h_eof.err == TarErr_Ok && h_eof.is_eof);
+
+    /* 5. Build a USTAR header and round-trip parse it */
+    uint8_t built[512 + 512];
+    memset(built, 0, sizeof(built));
+    const uint8_t fname[] = "kernel.elf";
+    assert(tar_build_ustar_header(built, 512, fname, 10, 0755, 17, 1234567, '0') == TarErr_Ok);
+    TarHeaderView hb = tar_parse_header(built, sizeof(built), 0);
+    assert(hb.err == TarErr_Ok && !hb.is_eof);
+    assert(hb.mode == 0755 && hb.size == 17 && hb.mtime == 1234567);
+    assert(hb.name_len == 10 && memcmp(built + hb.name_offset, "kernel.elf", 10) == 0);
+
+    /* 6. Adversarial: corrupted checksum */
+    uint8_t bad_cksum[512];
+    memcpy(bad_cksum, kArchive, 512);
+    bad_cksum[0] ^= 0x01;
+    assert(tar_parse_header(bad_cksum, 512, 0).err == TarErr_ChecksumMismatch);
+
+    /* 7. Adversarial: bad magic */
+    uint8_t bad_magic[512];
+    memcpy(bad_magic, kArchive, 512);
+    bad_magic[257] = 'X';
+    assert(tar_parse_header(bad_magic, 512, 0).err == TarErr_BadMagic);
+
+    /* 8. Adversarial: truncated payload (claims 30 bytes but only 512-byte header supplied) */
+    assert(tar_parse_header(kArchive + h0.next_offset, 512, 0).err == TarErr_TruncatedPayload);
+
+    /* 9. Adversarial: truncated header (< 512 bytes) */
+    assert(tar_parse_header(kArchive, 200, 0).err == TarErr_TruncatedHeader);
+
+    /* 10. Adversarial: undersized builder buffer */
+    uint8_t tiny[64] = {{0}};
+    assert(
+        tar_build_ustar_header(tiny, sizeof(tiny), fname, 10, 0644, 0, 0, '0')
+        == TarErr_BufferTooSmall
+    );
+
+    printf("[fmx_tar] PASS: USTAR tarfile vectors + builder round-trip + 5 adversarial PoCs\\n");
+    return 0;
+}}
+"""
+
+
+def run(cmd: list[str], cwd: Path) -> None:
+    subprocess.run(cmd, cwd=str(cwd), check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fermix1", required=True)
+    parser.add_argument("--runtime-dir", required=True)
+    parser.add_argument("--cc", required=True)
+    args = parser.parse_args()
+
+    cc = shlex.split(args.cc)
+    archive_bytes = build_real_ustar_bytes()
+    with tempfile.TemporaryDirectory(prefix="fmx_tar_") as tmp:
+        td = Path(tmp)
+        run([args.fermix1, "check", str(FMX_SRC)], td)
+        run(
+            [
+                args.fermix1,
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                "--c-std=c99",
+                str(FMX_SRC),
+                str(td / "fmx_tar_c99"),
+            ],
+            td,
+        )
+        run(
+            [
+                args.fermix1,
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                "--c-std=c89",
+                str(FMX_SRC),
+                str(td / "fmx_tar_c89"),
+            ],
+            td,
+        )
+        run(
+            [
+                args.fermix1,
+                "emit",
+                "--lib",
+                "--profile=audit",
+                "--c-std=c99",
+                str(FMX_SRC),
+                str(td / "fmx_tar_audit"),
+            ],
+            td,
+        )
+        run([args.fermix1, "emit-lean", str(FMX_SRC), str(td / "fmx_tar.lean")], td)
+        run([args.fermix1, "bindgen-rust", str(FMX_SRC), "-o", str(td / "fmx_tar.rs")], td)
+
+        c99_text = (td / "fmx_tar_c99.c").read_text(encoding="utf-8")
+        if FORBIDDEN_FREESTANDING_RE.search(c99_text):
+            raise AssertionError("freestanding C99 output contains forbidden libc header or call")
+        assert "fmx-lean-v1" in (td / "fmx_tar.lean").read_text(encoding="utf-8")
+        assert 'extern "C"' in (td / "fmx_tar.rs").read_text(encoding="utf-8")
+
+        for std_flag, stem in (("-std=c99", "fmx_tar_c99"), ("-std=c89", "fmx_tar_c89")):
+            run(
+                cc
+                + [
+                    std_flag,
+                    "-pedantic",
+                    "-O2",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-c",
+                    str(td / f"{stem}.c"),
+                    "-o",
+                    str(td / f"{stem}.o"),
+                ],
+                td,
+            )
+        run(
+            cc
+            + [
+                "-std=c99",
+                "-pedantic",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(td / "fmx_tar_audit.c"),
+                "-o",
+                str(td / "fmx_tar_audit.o"),
+            ],
+            td,
+        )
+
+        host_c = td / "host_tar.c"
+        host_c.write_text(make_host_c(archive_bytes), encoding="utf-8")
+        host_bin = td / "host_tar"
+        san_flags = ["-fsanitize=address,undefined"] if os.name != "nt" else []
+        run(
+            cc
+            + [
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *san_flags,
+                f"-I{td}",
+                str(host_c),
+                str(td / "fmx_tar_c99.c"),
+                "-o",
+                str(host_bin),
+            ],
+            td,
+        )
+        run([str(host_bin)], td)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

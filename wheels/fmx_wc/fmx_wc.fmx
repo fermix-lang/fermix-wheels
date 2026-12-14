@@ -1,0 +1,172 @@
+module fmx_wc;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 POSIX coreutils text engine:
+// - `wc`: streaming byte, line, word, UTF-8 scalar, and max-line-length counter
+// - `head`: zero-copy first-N-lines span locator (`head -n N`)
+// - `tail`: zero-copy last-N-lines span locator (`tail -n N`)
+// - `cut`: zero-copy delimiter-separated field locator (`cut -d <delim> -f <N>`)
+
+pub frozen struct WcState {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    chars: u64,
+    max_line_bytes: u64,
+    cur_line_bytes: u64,
+    in_word: bool,
+}
+
+pub frozen struct TextSpan {
+    offset: u32,
+    len: u32,
+    found: bool,
+}
+
+@no_recursion
+fn is_ascii_space(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C;
+}
+
+@no_recursion
+export "C" fn wc_init() -> WcState {
+    let st: WcState = @zeroed();
+    return st;
+}
+
+@no_recursion
+export "C" fn wc_feed(inout st: WcState, chunk: [u8]) {
+    var i: usize = 0;
+    while i < chunk.len {
+        let b: u8 = chunk[i];
+        st.bytes = st.bytes + 1;
+
+        // UTF-8 codepoint count: every byte except continuation bytes (10xxxxxx).
+        if (b & 0xC0) != 0x80 {
+            st.chars = st.chars + 1;
+        }
+
+        if b == 0x0A {
+            st.lines = st.lines + 1;
+            if st.cur_line_bytes > st.max_line_bytes {
+                st.max_line_bytes = st.cur_line_bytes;
+            }
+            st.cur_line_bytes = 0;
+        } else {
+            st.cur_line_bytes = st.cur_line_bytes + 1;
+        }
+
+        if is_ascii_space(b) {
+            st.in_word = false;
+        } else {
+            if !st.in_word {
+                st.words = st.words + 1;
+                st.in_word = true;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+@no_recursion
+export "C" fn wc_finish(inout st: WcState) {
+    if st.cur_line_bytes > st.max_line_bytes {
+        st.max_line_bytes = st.cur_line_bytes;
+    }
+}
+
+@no_recursion
+export "C" fn head_lines_span(buf: [u8], max_lines: u32) -> TextSpan {
+    var out: TextSpan = @zeroed();
+    out.found = true;
+    if max_lines == 0 || buf.len == 0 {
+        return out;
+    }
+    var seen_lines: u32 = 0;
+    var i: u32 = 0;
+    let total: u32 = buf.len as u32;
+    while i < total {
+        let b: u8 = buf[i];
+        i = i + 1;
+        if b == 0x0A {
+            seen_lines = seen_lines + 1;
+            if seen_lines >= max_lines {
+                out.len = i;
+                return out;
+            }
+        }
+    }
+    out.len = total;
+    return out;
+}
+
+@no_recursion
+export "C" fn tail_lines_span(buf: [u8], max_lines: u32) -> TextSpan {
+    var out: TextSpan = @zeroed();
+    out.found = true;
+    let total: u32 = buf.len as u32;
+    if max_lines == 0 || total == 0 {
+        out.offset = total;
+        out.len = 0;
+        return out;
+    }
+
+    // Match GNU tail semantics: ignore a single trailing '\n' when counting backward.
+    var pos: u32 = total;
+    if buf[pos - 1] == 0x0A {
+        pos = pos - 1;
+    }
+
+    var lines_seen: u32 = 0;
+    while pos > 0 {
+        pos = pos - 1;
+        if buf[pos] == 0x0A {
+            lines_seen = lines_seen + 1;
+            if lines_seen >= max_lines {
+                let start: u32 = pos + 1;
+                out.offset = start;
+                out.len = total - start;
+                return out;
+            }
+        }
+    }
+
+    out.offset = 0;
+    out.len = total;
+    return out;
+}
+
+@no_recursion
+export "C" fn cut_field_span(line: [u8], delim: u8, field_1based: u32) -> TextSpan {
+    var out: TextSpan = @zeroed();
+    if field_1based == 0 {
+        return out;
+    }
+
+    let total: u32 = line.len as u32;
+    var cur_field: u32 = 1;
+    var field_start: u32 = 0;
+    var i: u32 = 0;
+
+    while i < total {
+        if line[i] == delim {
+            if cur_field == field_1based {
+                out.offset = field_start;
+                out.len = i - field_start;
+                out.found = true;
+                return out;
+            }
+            cur_field = cur_field + 1;
+            field_start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    if cur_field == field_1based {
+        out.offset = field_start;
+        out.len = total - field_start;
+        out.found = true;
+        return out;
+    }
+
+    return out;
+}
