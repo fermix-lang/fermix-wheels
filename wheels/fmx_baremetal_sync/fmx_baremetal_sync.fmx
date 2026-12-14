@@ -1,0 +1,165 @@
+module fmx_baremetal_sync;
+
+// Pure-Fermix bare-metal synchronization & cache-line layout wheel for fermix-os.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+// Dogfoods fermix1 SPEC v0.2 features (#32 / #35):
+// - E4 capability set aliases (`type BareMetal = using(Mem, Asm);`, recursive `type SyncCaps = using(BareMetal);`)
+// - Audited `@asm(...)` under `raw(Asm)` + `using(BareMetal)` (`pause`, memory barrier, `bswap32`)
+// - Bare-metal `@align(64)` cache-line structs & `@section(".text.sync")`
+// - Explicit memory-order atomics (`@atomic_fence`, `@atomic_load`, `@atomic_store`, `@atomic_fetch_add`)
+// Note: E2 non-escaping stack closures (`fn(...) => ...`) and top-level `type` aliases are
+// verified alongside this wheel in `e2_closures_dogfood.fmx` via `fermix1 emit` (executable
+// mode), because `fermix1 emit --lib` at the pinned SHA does not yet lift `FmxClosure` or emit
+// `typedef` aliases into library headers.
+
+type BareMetal = using(Mem, Asm);
+type SyncCaps = using(BareMetal);
+
+const OK: i64 = 0;
+const ERR_BUSY: i64 = -1;
+const ERR_UNSTABLE: i64 = -2;
+
+@align(64)
+struct TicketLock {
+    next_ticket: u64,
+    serving_ticket: u64,
+    contention_spins: u64,
+    _pad: [u64; 5],
+}
+
+@align(64)
+struct SeqCounter {
+    seq: u64,
+    value: u64,
+    _pad: [u64; 6],
+}
+
+@section(".text.sync")
+fn cpu_relax() using (BareMetal) {
+    raw(Asm) {
+        @asm("pause");
+    }
+}
+
+fn compiler_barrier() using (BareMetal) {
+    raw(Asm) {
+        @asm("", clobber("memory"));
+    }
+}
+
+export "C" fn sync_ticket_lock_size() -> u64 {
+    return @sizeof.[TicketLock]();
+}
+
+export "C" fn sync_ticket_lock_align() -> u64 {
+    return 64;
+}
+
+export "C" fn sync_seq_counter_size() -> u64 {
+    return @sizeof.[SeqCounter]();
+}
+
+export "C" fn sync_ticket_lock_init(inout lock: TicketLock) {
+    @atomic_store(@ptr_mut(lock.next_ticket), 0, Relaxed);
+    @atomic_store(@ptr_mut(lock.serving_ticket), 0, Relaxed);
+    @atomic_store(@ptr_mut(lock.contention_spins), 0, Relaxed);
+    @atomic_fence(SeqCst);
+}
+
+export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> u64 using (SyncCaps) {
+    let my_ticket: u64 = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    while @atomic_load(@ptr_of(lock.serving_ticket), Acquire) != my_ticket {
+        let prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+        if prev_spins == 1000000000 as u64 {
+            break;
+        }
+        cpu_relax();
+    }
+    compiler_barrier();
+    return my_ticket;
+}
+
+export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u64) -> i64 using (SyncCaps) {
+    let cur_serving: u64 = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+    let cur_next: u64 = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
+    if cur_serving != cur_next {
+        var s: u64 = 0;
+        while s < max_spins {
+            let prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+            if prev_spins == 1000000000 as u64 {
+                break;
+            }
+            cpu_relax();
+            if @atomic_load(@ptr_of(lock.serving_ticket), Acquire) == cur_next {
+                break;
+            }
+            s += 1;
+        }
+        if @atomic_load(@ptr_of(lock.serving_ticket), Acquire) != cur_next {
+            return ERR_BUSY;
+        }
+    }
+    let ticket: u64 = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    if ticket == 1000000000 as u64 {
+        return ERR_BUSY;
+    }
+    compiler_barrier();
+    return OK;
+}
+
+export "C" fn sync_ticket_lock_release(inout lock: TicketLock) using (SyncCaps) {
+    compiler_barrier();
+    let cur: u64 = @atomic_load(@ptr_of(lock.serving_ticket), Relaxed);
+    @atomic_store(@ptr_mut(lock.serving_ticket), cur + 1, Release);
+}
+
+export "C" fn sync_ticket_lock_spins(inout lock: TicketLock) -> u64 {
+    return @atomic_load(@ptr_of(lock.contention_spins), Acquire);
+}
+
+export "C" fn sync_ticket_lock_serving(inout lock: TicketLock) -> u64 {
+    return @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+}
+
+export "C" fn sync_seq_init(inout sc: SeqCounter, initial: u64) {
+    @atomic_store(@ptr_mut(sc.seq), 0, Relaxed);
+    @atomic_store(@ptr_mut(sc.value), initial, Relaxed);
+    @atomic_fence(Release);
+}
+
+export "C" fn sync_seq_publish(inout sc: SeqCounter, next_val: u64) using (SyncCaps) {
+    let s0: u64 = @atomic_load(@ptr_of(sc.seq), Relaxed);
+    @atomic_store(@ptr_mut(sc.seq), s0 + 1, Release);
+    @atomic_fence(AcqRel);
+    @atomic_store(@ptr_mut(sc.value), next_val, Relaxed);
+    compiler_barrier();
+    @atomic_store(@ptr_mut(sc.seq), s0 + 2, Release);
+}
+
+export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64 {
+    let s1: u64 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    if (s1 & 1) != 0 {
+        return ERR_UNSTABLE;
+    }
+    let v: u64 = @atomic_load(@ptr_of(sc.value), Relaxed);
+    @atomic_fence(Acquire);
+    let s2: u64 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    if s1 != s2 {
+        return ERR_UNSTABLE;
+    }
+    out_val = v;
+    return OK;
+}
+
+export "C" fn sync_seq_force_odd_for_test(inout sc: SeqCounter) {
+    let s0: u64 = @atomic_load(@ptr_of(sc.seq), Relaxed);
+    @atomic_store(@ptr_mut(sc.seq), s0 | 1, Release);
+}
+
+export "C" fn sync_asm_bswap32(v: u32) -> u32 using (BareMetal) {
+    var out_v: u32 = v;
+    raw(Asm) {
+        @asm("bswap %0", inout("+r", out_v));
+    }
+    return out_v;
+}

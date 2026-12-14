@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_varint_ring"
+version = "0.1.0"
+kind = "library"
+category = "encoding"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix Protobuf Varint + ZigZag streaming ring buffer with static-contract bounds"
+
+[entrypoints]
+source = "fmx_varint_ring.fmx"
+verifier = "verify.py"
+abi_header = "export-h"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c23"]

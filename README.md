@@ -45,6 +45,17 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | Cryptography / AEAD | Pure-Fermix zero-alloc freestanding RFC 8439 ChaCha20-Poly1305 AEAD (constant-time 20-round ChaCha20 + radix-$2^{26}$ Poly1305 + constant-time tag verify) | `fermix1 check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, ASan+UBSan (official RFC 8439 §2.5.2 & §2.8.2 test vectors + tamper rejection) |
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / Resilient | Flagship `"FMX1"` opaque-handle resilient KV store (`resilient struct KvStore` opaque forward decl + `fermix_vwt_t` VWT + fallible `-> i64 ! KvErr` C ABI) | `fermix1 check`, `export-h` zero private-field leak audit (`FERMIX_VWT_MAGIC`), freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, ASan+UBSan |
 
+| [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | Bare-Metal / Concurrency | Pure-Fermix `@align(64)` cache-line ticket lock, `SeqCounter`, audited `@asm` (`pause`/`bswap32`/barrier), explicit-order atomics, `E4` capability aliases (`BareMetal`/`SyncCaps`), and `E2` stack-closure dogfooding | `fermix1 check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (`lib` + E2 closure binary) |
+
+## FMXPKG Registry Packaging
+
+Every wheel declares standardized `FMXPKG/1` metadata in `fmxpkg.toml` (`name`, SemVer `version`, `entrypoints`, and `capabilities.using`). Run `scripts/pack_registry.py` to build byte-for-byte deterministic `FMXPKG1` binary containers (8-byte magic `"FMXPKG1\0"`, IEEE CRC-32, 8-byte-aligned payloads, and pre-sorted `O(log N)` TOC compatible with `fermix-os`) alongside `dist/manifest.json` and `dist/SHA256SUMS`:
+
+```bash
+python3 scripts/pack_registry.py
+python3 scripts/pack_registry.py --verify-dist
+```
+
 ## Quick Start
 
 Requires Python 3.11+ and a C23-capable compiler (`gcc`, `clang`, or `zig cc`) on `PATH` (or `CC`) — **zero Rust required** to bootstrap `fermix1` and run C23 wheel suites.

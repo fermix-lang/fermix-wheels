@@ -1,4 +1,5 @@
 .cache/
+dist/
 __pycache__/
 *.py[cod]
 .mypy_cache/

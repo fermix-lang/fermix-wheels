@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, load_toolchain_contract
+from pack_registry import load_fmxpkg_manifest
 from verify_wheels import check_pure_fermix_hygiene, discover_wheels
 
 REQUIRED_FILES: tuple[str, ...] = (
@@ -70,7 +71,51 @@ def check_wheels_catalog(root: Path = ROOT) -> list[str]:
         if not wheel.verifier.is_file():
             errors.append(f"Wheel `{wheel.name}` missing verifier: {wheel.verifier}")
         if wheel.forbid_raw_ffi:
-            errors.extend(check_pure_fermix_hygiene(wheel.entry))
+            for fmx_file in sorted(wheel.directory.glob("*.fmx")):
+                errors.extend(check_pure_fermix_hygiene(fmx_file))
+
+        fmxpkg_path = wheel.directory / "fmxpkg.toml"
+        if not fmxpkg_path.is_file():
+            errors.append(f"Wheel `{wheel.name}` missing standardized manifest: fmxpkg.toml")
+            continue
+        try:
+            pkg = load_fmxpkg_manifest(fmxpkg_path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"Wheel `{wheel.name}` invalid fmxpkg.toml: {exc}")
+            continue
+        if pkg.name != wheel.name:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml name mismatch: {pkg.name!r} != {wheel.name!r}"
+            )
+        if pkg.category != wheel.category:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml category mismatch: "
+                f"{pkg.category!r} != {wheel.category!r}"
+            )
+        if pkg.source != wheel.entry.name:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml entrypoints.source mismatch: "
+                f"{pkg.source!r} != {wheel.entry.name!r}"
+            )
+        if pkg.verifier != wheel.verifier.name:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml entrypoints.verifier mismatch: "
+                f"{pkg.verifier!r} != {wheel.verifier.name!r}"
+            )
+        if pkg.abi_header != wheel.abi_header:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml entrypoints.abi_header mismatch: "
+                f"{pkg.abi_header!r} != {wheel.abi_header!r}"
+            )
+        if pkg.forbid_raw_ffi != wheel.forbid_raw_ffi:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml capabilities.forbid_raw_ffi mismatch"
+            )
+        if pkg.c_stds != wheel.c_stds:
+            errors.append(
+                f"Wheel `{wheel.name}` fmxpkg.toml capabilities.c_stds mismatch: "
+                f"{pkg.c_stds!r} != {wheel.c_stds!r}"
+            )
     return errors
 
 
@@ -98,7 +143,6 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
                     "40-char (SHA-1) or 64-char (SHA-256) commit SHA"
                 )
     return errors
-
 
 
 def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
@@ -208,7 +252,7 @@ def main() -> int:
 
     print(
         "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
-        "pure-Fermix wheels, and SHA-pinned Actions."
+        "pure-Fermix wheels, FMXPKG manifests, and SHA-pinned Actions."
     )
     return 0
 

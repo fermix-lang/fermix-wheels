@@ -1,0 +1,111 @@
+module e2_closures_dogfood;
+
+// Companion dogfooding program for fmx_baremetal_sync exercising:
+// - Top-level type aliases (`type Ticket = u64;`, `type Epoch = u64;`)
+// - E4 capability set aliases (`type BareMetal = using(Mem, Asm);`, `type SyncCaps = using(BareMetal);`)
+// - E2 non-escaping stack closures (`fn(...) -> ... => ...` & block bodies with by-value capture)
+// - Audited `@asm(...)` under `raw(Asm)` + `using(BareMetal)` & explicit atomic orderings
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+type Ticket = u64;
+type Epoch = u64;
+type BareMetal = using(Mem, Asm);
+type SyncCaps = using(BareMetal);
+
+@align(64)
+struct DogfoodLock {
+    next_ticket: Ticket,
+    serving_ticket: Ticket,
+}
+
+@section(".text.sync")
+fn relax_cpu() using (BareMetal) {
+    raw(Asm) {
+        @asm("pause");
+        @asm("", clobber("memory"));
+    }
+}
+
+fn apply_u64(x: u64, f: fn(u64) -> u64) -> u64 {
+    return f(x);
+}
+
+fn fold_window(count: u64, init: u64, step: fn(u64, u64) -> u64) -> u64 {
+    var acc: u64 = init;
+    var i: u64 = 0;
+    while i < count {
+        acc = step(acc, i);
+        i += 1;
+    }
+    return acc;
+}
+
+fn call_thunk(f: fn() -> u64) -> u64 {
+    return f();
+}
+
+fn with_epoch_guard(seed: u64, body: fn(u64) -> u64) -> u64 using (SyncCaps) {
+    var epoch: Epoch = 0;
+    @atomic_store(@ptr_mut(epoch), 1, Release);
+    relax_cpu();
+    let res: u64 = apply_u64(seed, body);
+    @atomic_store(@ptr_mut(epoch), 2, Release);
+    let done: Epoch = @atomic_load(@ptr_of(epoch), Acquire);
+    if done != 2 {
+        return 0;
+    }
+    return res;
+}
+
+fn main() -> i32 using (SyncCaps) {
+    if @sizeof.[DogfoodLock]() < 64 {
+        return 1;
+    }
+
+    // 1. Expression-bodied capturing stack closure inside E4 capability-guarded section
+    let scale: u64 = 3;
+    let bias: u64 = 5;
+    let r1: u64 = with_epoch_guard(10, fn(v: u64) -> u64 => v * scale + bias);
+    if r1 != 35 {
+        return 2;
+    }
+
+    // 2. Block-bodied capturing stack closure with control flow
+    let cap_limit: u64 = 15;
+    let weight: u64 = 2;
+    let r2: u64 = fold_window(5, 0, fn(acc: u64, idx: u64) -> u64 {
+        let next: u64 = acc + (idx + 1) * weight;
+        if next > cap_limit {
+            return cap_limit;
+        }
+        return next;
+    });
+    if r2 != 15 {
+        return 3;
+    }
+
+    // 3. Unclamped fold_window: 2 + 4 + 6 + 8 + 10 = 30
+    let r3: u64 = fold_window(5, 0, fn(acc: u64, idx: u64) -> u64 => acc + (idx + 1) * weight);
+    if r3 != 30 {
+        return 4;
+    }
+
+    // 4. Zero-arg capturing thunk
+    let base: u64 = 40;
+    let r4: u64 = call_thunk(fn() -> u64 => base + 2);
+    if r4 != 42 {
+        return 5;
+    }
+
+    // 5. Audited @asm bswap32 under BareMetal capability alias
+    var swapped: u32 = 305419896;
+    raw(Asm) {
+        @asm("bswap %0", inout("+r", swapped));
+    }
+    if swapped != 2018915346 {
+        return 6;
+    }
+
+    @print("e2_closures_e4_caps_asm_dogfood_passed");
+    return 0;
+}
