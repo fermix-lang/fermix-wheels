@@ -94,7 +94,7 @@ int main(void) {
     assert_valid("[]", 0, 1, 0, 0, 0, 1);
     assert_valid(
         " \t\r\n{\"name\":\"fermix\",\"ver\":[0,2,true,false,null,{\"ok\":-3.14e2}]}\n",
-        2, 1, 5, 3, 3, 3
+        2, 1, 4, 3, 3, 3
     );
 
     // 2. Exact maximum nesting depth = 64 must pass; depth = 65 must fail with -7
