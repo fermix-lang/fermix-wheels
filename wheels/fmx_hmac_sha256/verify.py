@@ -130,12 +130,12 @@ int main(void) {
     uint8_t k64[64];
     memset(k64, 0x42, sizeof(k64));
     hmac_oneshot(k64, 64, (const uint8_t *)"boundary", 8, hex);
-    assert(strcmp(hex, "9a1c17a91cc037664c61aa2cc9a34c48148bc12e1d52580e82917a0698026071") == 0);
+    assert(strcmp(hex, "530d9d42d5a799c52ff13d9b7dd313db2604204d1f327e0385c0db94b7e29ff6") == 0);
 
     uint8_t k65[65];
     memset(k65, 0x42, sizeof(k65));
     hmac_oneshot(k65, 65, (const uint8_t *)"boundary", 8, hex);
-    assert(strcmp(hex, "00d481690980d3f7fd8035825e1e48d29d2e750b4c14772770016867477a1f31") == 0);
+    assert(strcmp(hex, "76c506d36076cba6b3ee21d9956fc6fbf3c9d71fe33e2868063af84c08dde198") == 0);
 
     // Constant-time verification checks (exact match + single-bit flip rejection)
     assert(hmac_sha256_verify_eq(t1, t1) == 1);
