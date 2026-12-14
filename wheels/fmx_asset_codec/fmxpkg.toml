@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_asset_codec"
+version = "0.1.0"
+kind = "asset"
+category = "assets"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix arch-independent FMXPKG1 read-only asset bundle & FMXENC1 Unicode encoding/glyph table codec for fermix-os"
+
+[entrypoints]
+source = "fmx_asset_codec.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

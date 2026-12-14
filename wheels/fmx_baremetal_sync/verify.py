@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification for fmx_baremetal_sync (@asm, atomics, E2 closures, E4 aliases)."""
+"""End-to-end verifier for fmx_baremetal_sync (P1 primitives + emit --lib headers)."""
 
 from __future__ import annotations
 
@@ -15,142 +15,112 @@ E2_DOGFOOD_SRC = WHEEL_DIR / "e2_closures_dogfood.fmx"
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
-#include <dlfcn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef uint64_t (*fn_u64_t)(void);
-typedef void (*fn_lock_init_t)(void *);
-typedef uint64_t (*fn_lock_u64_t)(void *);
-typedef int64_t (*fn_lock_try_t)(void *, uint64_t);
-typedef void (*fn_lock_rel_t)(void *);
-typedef void (*fn_seq_init_t)(void *, uint64_t);
-typedef void (*fn_seq_pub_t)(void *, uint64_t);
-typedef int64_t (*fn_seq_read_t)(void *, uint64_t *);
-typedef void (*fn_seq_odd_t)(void *);
-typedef uint32_t (*fn_bswap32_t)(uint32_t);
+#include "fmx_baremetal_sync_lib.h"
 
-static void *must_sym(void *handle, const char *name) {
-    void *sym = dlsym(handle, name);
-    if (sym == nullptr) {
-        fprintf(stderr, "dlsym(%s) failed: %s\n", name, dlerror());
-        exit(1);
-    }
-    return sym;
+_Static_assert(sizeof(HwRingDesc) == 11, "HwRingDesc must be 11 bytes packed");
+_Static_assert(_Alignof(HwRingDesc) == 1, "HwRingDesc must have alignment 1");
+_Static_assert(offsetof(HwRingDesc, tag) == 0, "HwRingDesc.tag offset");
+_Static_assert(offsetof(HwRingDesc, addr) == 1, "HwRingDesc.addr offset");
+_Static_assert(offsetof(HwRingDesc, flags) == 9, "HwRingDesc.flags offset");
+_Static_assert(sizeof(IdtGateDesc) == 16, "IdtGateDesc must be 16 bytes packed");
+_Static_assert(_Alignof(IdtGateDesc) == 1, "IdtGateDesc must have alignment 1");
+_Static_assert(offsetof(IdtGateDesc, offset_high) == 8, "IdtGateDesc.offset_high offset");
+_Static_assert(sizeof(TicketLock) == 64, "TicketLock must be 64-byte cache-line sized");
+_Static_assert(_Alignof(TicketLock) == 64, "TicketLock must be 64-byte aligned");
+_Static_assert(sizeof(SeqCounter) == 64, "SeqCounter must be 64-byte cache-line sized");
+
+typedef struct HostEnv {
+    uint64_t addend;
+} HostEnv;
+
+static uint64_t host_add_cb(void *env_raw, uint64_t v) {
+    const HostEnv *env = (const HostEnv *)env_raw;
+    return v + env->addend;
 }
 
-int main(int argc, char **argv) {
-    assert(argc == 2);
-    void *handle = dlopen(argv[1], RTLD_NOW);
-    if (handle == nullptr) {
-        fprintf(stderr, "dlopen(%s) failed: %s\n", argv[1], dlerror());
-        return 1;
-    }
-
-    fn_u64_t fn_lock_size = nullptr;
-    fn_u64_t fn_lock_align = nullptr;
-    fn_u64_t fn_seq_size = nullptr;
-    fn_lock_init_t fn_lock_init = nullptr;
-    fn_lock_u64_t fn_lock_acquire = nullptr;
-    fn_lock_try_t fn_lock_try = nullptr;
-    fn_lock_rel_t fn_lock_release = nullptr;
-    fn_lock_u64_t fn_lock_spins = nullptr;
-    fn_lock_u64_t fn_lock_serving = nullptr;
-    fn_seq_init_t fn_seq_init = nullptr;
-    fn_seq_pub_t fn_seq_pub = nullptr;
-    fn_seq_read_t fn_seq_read = nullptr;
-    fn_seq_odd_t fn_seq_odd = nullptr;
-    fn_bswap32_t fn_bswap32 = nullptr;
-
-    void *s_lsize = must_sym(handle, "sync_ticket_lock_size");
-    void *s_lalign = must_sym(handle, "sync_ticket_lock_align");
-    void *s_ssize = must_sym(handle, "sync_seq_counter_size");
-    void *s_linit = must_sym(handle, "sync_ticket_lock_init");
-    void *s_lacq = must_sym(handle, "sync_ticket_lock_acquire");
-    void *s_ltry = must_sym(handle, "sync_ticket_lock_try_acquire");
-    void *s_lrel = must_sym(handle, "sync_ticket_lock_release");
-    void *s_lspins = must_sym(handle, "sync_ticket_lock_spins");
-    void *s_lserv = must_sym(handle, "sync_ticket_lock_serving");
-    void *s_sinit = must_sym(handle, "sync_seq_init");
-    void *s_spub = must_sym(handle, "sync_seq_publish");
-    void *s_sread = must_sym(handle, "sync_seq_try_read");
-    void *s_sodd = must_sym(handle, "sync_seq_force_odd_for_test");
-    void *s_bswap = must_sym(handle, "sync_asm_bswap32");
-
-    memcpy(&fn_lock_size, &s_lsize, sizeof(fn_lock_size));
-    memcpy(&fn_lock_align, &s_lalign, sizeof(fn_lock_align));
-    memcpy(&fn_seq_size, &s_ssize, sizeof(fn_seq_size));
-    memcpy(&fn_lock_init, &s_linit, sizeof(fn_lock_init));
-    memcpy(&fn_lock_acquire, &s_lacq, sizeof(fn_lock_acquire));
-    memcpy(&fn_lock_try, &s_ltry, sizeof(fn_lock_try));
-    memcpy(&fn_lock_release, &s_lrel, sizeof(fn_lock_release));
-    memcpy(&fn_lock_spins, &s_lspins, sizeof(fn_lock_spins));
-    memcpy(&fn_lock_serving, &s_lserv, sizeof(fn_lock_serving));
-    memcpy(&fn_seq_init, &s_sinit, sizeof(fn_seq_init));
-    memcpy(&fn_seq_pub, &s_spub, sizeof(fn_seq_pub));
-    memcpy(&fn_seq_read, &s_sread, sizeof(fn_seq_read));
-    memcpy(&fn_seq_odd, &s_sodd, sizeof(fn_seq_odd));
-    memcpy(&fn_bswap32, &s_bswap, sizeof(fn_bswap32));
-
-    // 1. @align(64) cache-line layout verification
-    size_t lsz = (size_t)fn_lock_size();
-    size_t lal = (size_t)fn_lock_align();
-    size_t ssz = (size_t)fn_seq_size();
+int main(void) {
+    // 1. @align(64), @packed, @offset_of, @alignof layout verification
+    assert(sync_hw_layout_check() == 0);
+    size_t lsz = (size_t)sync_ticket_lock_size();
+    size_t lal = (size_t)sync_ticket_lock_align();
+    size_t ssz = (size_t)sync_seq_counter_size();
     assert(lal == 64);
-    assert(lsz >= 64 && (lsz % 64) == 0);
-    assert(ssz >= 64 && (ssz % 64) == 0);
+    assert(lsz == 64);
+    assert(ssz == 64);
 
-    void *lock = aligned_alloc(lal, lsz);
-    void *sc = aligned_alloc(lal, ssz);
+    // 2. Module-level `static var` under `raw(Mem)` + `@packed` descriptor ring
+    sync_global_stats_reset();
+    assert(sync_global_stats_record(7) == 7);
+    assert(sync_hw_ring_write(2, 0xAB, (PhysAddr)0x0000123456789ABCULL, 0x0F01) == 0);
+    assert(sync_hw_ring_write(4, 0xFF, 0, 0) == -3);
+    assert(sync_hw_ring_read_addr(2) == (PhysAddr)0x0000123456789ABCULL);
+    assert(sync_hw_ring_read_flags(2) == 0x0F01);
+    assert(sync_hw_ring_read_addr(0) == 0);
+    assert(sync_global_stats_record(0) == 8);
+
+    // 3. Ticket lock acquire / contention try-acquire / release
+    TicketLock *lock = (TicketLock *)aligned_alloc(lal, lsz);
+    SeqCounter *sc = (SeqCounter *)aligned_alloc(lal, ssz);
     assert(lock != nullptr && sc != nullptr);
     memset(lock, 0xA5, lsz);
     memset(sc, 0x5A, ssz);
 
-    // 2. Ticket lock acquire / contention try-acquire / release
-    fn_lock_init(lock);
-    assert(fn_lock_spins(lock) == 0);
-    assert(fn_lock_serving(lock) == 0);
-    uint64_t t0 = fn_lock_acquire(lock);
+    sync_ticket_lock_init(lock);
+    assert(sync_ticket_lock_spins(lock) == 0);
+    assert(sync_ticket_lock_serving(lock) == 0);
+    Ticket t0 = sync_ticket_lock_acquire(lock);
     assert(t0 == 0);
-    // Lock is currently held: bounded try-acquire must spin 5 times and return ERR_BUSY (-1)
-    assert(fn_lock_try(lock, 5) == -1);
-    assert(fn_lock_spins(lock) == 5);
-    fn_lock_release(lock);
-    assert(fn_lock_serving(lock) == 1);
+    assert(sync_ticket_lock_try_acquire(lock, 5) == -1);
+    assert(sync_ticket_lock_spins(lock) == 5);
+    sync_ticket_lock_release(lock);
+    assert(sync_ticket_lock_serving(lock) == 1);
 
-    // Uncontended try-acquire must succeed immediately
-    assert(fn_lock_try(lock, 4) == 0);
-    fn_lock_release(lock);
-    assert(fn_lock_serving(lock) == 2);
+    assert(sync_ticket_lock_try_acquire(lock, 4) == 0);
+    sync_ticket_lock_release(lock);
+    assert(sync_ticket_lock_serving(lock) == 2);
 
-    // 3. SeqCounter atomic acquire/release publication + odd-epoch instability rejection
-    fn_seq_init(sc, 12345ULL);
+    // 4. Direct `emit --lib` FmxClosure callback (from C) and lifted Fermix closure
+    HostEnv env = { .addend = 19 };
+    FmxClosure cb = { .fn = (FmxClosureFn)host_add_cb, .env = &env };
+    uint64_t c_cb_res = sync_with_ticket_lock(lock, 23, cb);
+    assert(c_cb_res == 42);
+    assert(sync_ticket_lock_serving(lock) == 3);
+
+    uint64_t fmx_lifted_res = sync_run_scaled_critical(lock, 10, 3, 5);
+    assert(fmx_lifted_res == 35);
+    assert(sync_ticket_lock_serving(lock) == 4);
+    assert(sync_global_stats_record(0) == 10);
+
+    // 5. SeqCounter atomic acquire/release publication + odd-epoch instability rejection
+    sync_seq_init(sc, 12345ULL);
     uint64_t val = 0;
-    assert(fn_seq_read(sc, &val) == 0);
+    assert(sync_seq_try_read(sc, &val) == 0);
     assert(val == 12345ULL);
-    fn_seq_pub(sc, 0xCAFEBABE12345678ULL);
-    assert(fn_seq_read(sc, &val) == 0);
+    sync_seq_publish(sc, 0xCAFEBABE12345678ULL);
+    assert(sync_seq_try_read(sc, &val) == 0);
     assert(val == 0xCAFEBABE12345678ULL);
-    fn_seq_odd(sc);
+    sync_seq_force_odd_for_test(sc);
     uint64_t sentinel = 0xDEADBEEFULL;
-    assert(fn_seq_read(sc, &sentinel) == -2);
+    assert(sync_seq_try_read(sc, &sentinel) == -2);
     assert(sentinel == 0xDEADBEEFULL);
 
-    // 4. Audited @asm("bswap %0", ...) under raw(Asm) + BareMetal alias
-    assert(fn_bswap32(0x12345678U) == 0x78563412U);
-    assert(fn_bswap32(0x00000000U) == 0x00000000U);
-    assert(fn_bswap32(0xFFFFFFFFU) == 0xFFFFFFFFU);
-    assert(fn_bswap32(0xDEADBEEFU) == 0xEFBEADDEU);
+    // 6. Audited @asm("bswap %0", ...) under raw(Asm) + BareMetal alias
+    assert(sync_asm_bswap32(0x12345678U) == 0x78563412U);
+    assert(sync_asm_bswap32(0x00000000U) == 0x00000000U);
+    assert(sync_asm_bswap32(0xFFFFFFFFU) == 0xFFFFFFFFU);
+    assert(sync_asm_bswap32(0xDEADBEEFU) == 0xEFBEADDEU);
 
     free(lock);
     free(sc);
-    dlclose(handle);
     printf(
-        "[fmx_baremetal_sync] PASS: @align(64) (lock=%zuB seq=%zuB) + @asm bswap/pause + "
-        "atomics + E4 BareMetal/SyncCaps aliases",
-        lsz, ssz
+        "[fmx_baremetal_sync] PASS: @align(64) + @packed (11B/16B) + @offset_of/@alignof + "
+        "static var + emit --lib FmxClosure/typedefs + @asm + atomics"
     );
     return 0;
 }
@@ -179,31 +149,26 @@ def main() -> int:
         work = Path(td)
         diag = work / "fmx_baremetal_sync.diag"
         emit_prefix = work / "fmx_baremetal_sync_lib"
-        so_path = work / "libfmx_baremetal_sync.so"
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
         emitted_c = emit_prefix.with_suffix(".c")
+        emitted_h = emit_prefix.with_suffix(".h")
+        header_text = emitted_h.read_text(encoding="utf-8")
 
-        run(
-            [
-                *cc,
-                "-shared",
-                "-fPIC",
-                "-std=c23",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                str(emitted_c),
-                f"-I{args.runtime_dir}",
-                "-o",
-                str(so_path),
-            ],
-            cwd=work,
-        )
+        for required_token in (
+            "FMX_CLOSURE_DEFINED",
+            "FmxClosure",
+            "FMX_PACKED",
+            "typedef uint64_t Ticket;",
+            "typedef uint64_t Epoch;",
+            "typedef uint64_t PhysAddr;",
+            "typedef FmxClosure CriticalSectionFn;",
+        ):
+            if required_token not in header_text:
+                raise RuntimeError(
+                    f"emit --lib header missing expected token `{required_token}`:\n{header_text}"
+                )
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
@@ -218,15 +183,17 @@ def main() -> int:
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
+                f"-I{work}",
+                f"-I{args.runtime_dir}",
                 str(host_c),
-                "-ldl",
+                str(emitted_c),
                 "-o",
                 str(host_bin),
             ],
             cwd=work,
         )
 
-        lib_out = run([str(host_bin), str(so_path)], cwd=work)
+        lib_out = run([str(host_bin)], cwd=work)
 
         # Also verify companion E2 stack closures + top-level type aliases + E4 + @asm program
         e2_diag = work / "e2_closures_dogfood.diag"
@@ -255,7 +222,7 @@ def main() -> int:
         e2_out = run([str(e2_bin)], cwd=work)
         if "e2_closures_e4_caps_asm_dogfood_passed" not in e2_out:
             raise RuntimeError(f"Unexpected E2 dogfood output: {e2_out!r}")
-        print(f"{lib_out} + E2 stack closures OK")
+        print(f"{lib_out} + E2 dogfood OK")
     return 0
 
 
