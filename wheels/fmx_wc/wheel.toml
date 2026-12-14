@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_wc"
+category = "coreutils"
+entry = "fmx_wc.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding C89/C99/C23 POSIX wc/head/tail/cut streaming text and line-span engine (zero-alloc)"

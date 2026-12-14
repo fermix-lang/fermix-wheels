@@ -1,0 +1,193 @@
+module fmx_grep;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 POSIX `grep` & `fnmatch` engine:
+// - `grep_find_first`: zero-copy fixed-string line locator (1-based line_num + span)
+// - `grep_count_lines`: `grep -c` / `grep -v -c` line counter with optional ASCII -i
+// - `glob_match`: non-recursive iterative two-pointer `*`/`?` glob matcher (immune to
+//   exponential backtracking ReDoS on pathological `a*a*a*...b` patterns)
+
+pub frozen struct GrepMatch {
+    found: bool,
+    line_num: u32,
+    line_offset: u32,
+    line_len: u32,
+    match_offset: u32,
+}
+
+@no_recursion
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5A {
+        return b + 32;
+    }
+    return b;
+}
+
+@no_recursion
+fn byte_eq(a: u8, b: u8, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    return ascii_lower(a) == ascii_lower(b);
+}
+
+@no_recursion
+fn slice_contains_at(
+    haystack: [u8],
+    start: u32,
+    end: u32,
+    needle: [u8],
+    case_insensitive: bool,
+) -> i64 {
+    let nlen: u32 = needle.len as u32;
+    if nlen == 0 {
+        return start as i64;
+    }
+    if end < start || (end - start) < nlen {
+        return -1;
+    }
+    let last_start: u32 = end - nlen;
+    var i: u32 = start;
+    while i <= last_start {
+        var j: u32 = 0;
+        var matched: bool = true;
+        while j < nlen {
+            if !byte_eq(haystack[i + j], needle[j], case_insensitive) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if matched {
+            return i as i64;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+@no_recursion
+export "C" fn grep_find_first(
+    haystack: [u8],
+    needle: [u8],
+    case_insensitive: bool,
+) -> GrepMatch {
+    var out: GrepMatch = @zeroed();
+    let total: u32 = haystack.len as u32;
+    if total == 0 {
+        return out;
+    }
+
+    var line_start: u32 = 0;
+    var line_num: u32 = 1;
+    var i: u32 = 0;
+
+    while i <= total {
+        let at_end: bool = i == total;
+        var is_nl: bool = false;
+        if !at_end && haystack[i] == 0x0A {
+            is_nl = true;
+        }
+
+        if at_end || is_nl {
+            // Skip trailing empty segment after final '\n'
+            if at_end && line_start == total {
+                break;
+            }
+            var line_end: u32 = i;
+            if line_end > line_start && haystack[line_end - 1] == 0x0D {
+                line_end = line_end - 1;
+            }
+            let mpos: i64 = slice_contains_at(haystack, line_start, line_end, needle, case_insensitive);
+            if mpos >= 0 {
+                out.found = true;
+                out.line_num = line_num;
+                out.line_offset = line_start;
+                out.line_len = line_end - line_start;
+                out.match_offset = mpos as u32;
+                return out;
+            }
+            line_start = i + 1;
+            line_num = line_num + 1;
+        }
+        i = i + 1;
+    }
+
+    return out;
+}
+
+@no_recursion
+export "C" fn grep_count_lines(
+    haystack: [u8],
+    needle: [u8],
+    case_insensitive: bool,
+    invert: bool,
+) -> u32 {
+    let total: u32 = haystack.len as u32;
+    if total == 0 {
+        return 0;
+    }
+
+    var count: u32 = 0;
+    var line_start: u32 = 0;
+    var i: u32 = 0;
+
+    while i <= total {
+        let at_end: bool = i == total;
+        var is_nl: bool = false;
+        if !at_end && haystack[i] == 0x0A {
+            is_nl = true;
+        }
+
+        if at_end || is_nl {
+            if at_end && line_start == total {
+                break;
+            }
+            var line_end: u32 = i;
+            if line_end > line_start && haystack[line_end - 1] == 0x0D {
+                line_end = line_end - 1;
+            }
+            let matched: bool = slice_contains_at(haystack, line_start, line_end, needle, case_insensitive) >= 0;
+            if matched != invert {
+                count = count + 1;
+            }
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    return count;
+}
+
+@no_recursion
+export "C" fn glob_match(pattern: [u8], text: [u8]) -> bool {
+    let plen: usize = pattern.len;
+    let tlen: usize = text.len;
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: usize = plen;
+    var star_ti: usize = 0;
+    var has_star: bool = false;
+
+    while ti < tlen {
+        if pi < plen && (pattern[pi] == 0x3F || pattern[pi] == text[ti]) {
+            pi = pi + 1;
+            ti = ti + 1;
+        } else if pi < plen && pattern[pi] == 0x2A {
+            has_star = true;
+            star_pi = pi;
+            star_ti = ti;
+            pi = pi + 1;
+        } else if has_star {
+            pi = star_pi + 1;
+            star_ti = star_ti + 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < plen && pattern[pi] == 0x2A {
+        pi = pi + 1;
+    }
+    return pi == plen;
+}

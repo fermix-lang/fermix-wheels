@@ -1,0 +1,165 @@
+module fmx_hexdump;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 canonical `hexdump -C` & `xxd` codec:
+// - `hexdump_line`: formats up to 16 bytes as `00000000  46 4d 58 31 ...  |FMX1....|\n`
+// - `hex_encode`: lowercase or uppercase hex byte-slice encoder
+// - `hex_decode`: strict hex decoder rejecting non-hex characters and odd lengths
+
+pub enum HexErr {
+    Ok,
+    BufferTooSmall,
+    InvalidHexChar,
+    OddHexLength,
+    ChunkTooLarge,
+}
+
+pub frozen struct HexResult {
+    written: u32,
+    err: HexErr,
+}
+
+@no_recursion
+fn hex_nibble(n: u8, uppercase: bool) -> u8 {
+    let v: u8 = n & 0x0F;
+    if v < 10 {
+        return 0x30 + v;
+    }
+    if uppercase {
+        return 0x41 + (v - 10);
+    }
+    return 0x61 + (v - 10);
+}
+
+@no_recursion
+fn parse_hex_nibble(b: u8) -> i32 {
+    if b >= 0x30 && b <= 0x39 {
+        return (b - 0x30) as i32;
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return (10 + (b - 0x61)) as i32;
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return (10 + (b - 0x41)) as i32;
+    }
+    return -1;
+}
+
+@no_recursion
+export "C" fn hex_encode(src: [u8], inout out: [u8], uppercase: bool) -> HexResult {
+    var res: HexResult = @zeroed();
+    let needed: usize = src.len * 2;
+    if out.len < needed {
+        res.err = HexErr.BufferTooSmall;
+        return res;
+    }
+    var i: usize = 0;
+    while i < src.len {
+        let b: u8 = src[i];
+        out[i * 2] = hex_nibble(b >> 4, uppercase);
+        out[i * 2 + 1] = hex_nibble(b & 0x0F, uppercase);
+        i = i + 1;
+    }
+    res.written = needed as u32;
+    res.err = HexErr.Ok;
+    return res;
+}
+
+@no_recursion
+export "C" fn hex_decode(src: [u8], inout out: [u8]) -> HexResult {
+    var res: HexResult = @zeroed();
+    if (src.len & 1) != 0 {
+        res.err = HexErr.OddHexLength;
+        return res;
+    }
+    let out_needed: usize = src.len / 2;
+    if out.len < out_needed {
+        res.err = HexErr.BufferTooSmall;
+        return res;
+    }
+    var i: usize = 0;
+    while i < out_needed {
+        let hi: i32 = parse_hex_nibble(src[i * 2]);
+        let lo: i32 = parse_hex_nibble(src[i * 2 + 1]);
+        if hi < 0 || lo < 0 {
+            res.err = HexErr.InvalidHexChar;
+            return res;
+        }
+        out[i] = (((hi as u8) << 4) | (lo as u8));
+        i = i + 1;
+    }
+    res.written = out_needed as u32;
+    res.err = HexErr.Ok;
+    return res;
+}
+
+@no_recursion
+export "C" fn hexdump_line(base_offset: u64, chunk: [u8], inout out: [u8]) -> HexResult {
+    var res: HexResult = @zeroed();
+    if chunk.len > 16 {
+        res.err = HexErr.ChunkTooLarge;
+        return res;
+    }
+    // Format: 8 hex offset + 2 spaces + 49 hex bytes/spaces + 1 space + '|' + up to 16 ascii + "|\n" <= 80 bytes
+    let total_needed: usize = 62 + chunk.len;
+    if out.len < total_needed {
+        res.err = HexErr.BufferTooSmall;
+        return res;
+    }
+
+    var p: usize = 0;
+    // 8-digit lowercase hex offset
+    var shift: i32 = 28;
+    while shift >= 0 {
+        let nib: u8 = ((base_offset >> (shift as u64)) & 0x0F) as u8;
+        out[p] = hex_nibble(nib, false);
+        p = p + 1;
+        shift = shift - 4;
+    }
+    out[p] = 0x20;
+    out[p + 1] = 0x20;
+    p = p + 2;
+
+    // 16 byte slots (`xx ` + extra space after byte 7)
+    var i: usize = 0;
+    while i < 16 {
+        if i < chunk.len {
+            let b: u8 = chunk[i];
+            out[p] = hex_nibble(b >> 4, false);
+            out[p + 1] = hex_nibble(b & 0x0F, false);
+        } else {
+            out[p] = 0x20;
+            out[p + 1] = 0x20;
+        }
+        out[p + 2] = 0x20;
+        p = p + 3;
+        if i == 7 {
+            out[p] = 0x20;
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+
+    out[p] = 0x20;
+    out[p + 1] = 0x7C; // '|'
+    p = p + 2;
+
+    i = 0;
+    while i < chunk.len {
+        let b: u8 = chunk[i];
+        if b >= 0x20 && b <= 0x7E {
+            out[p] = b;
+        } else {
+            out[p] = 0x2E; // '.'
+        }
+        p = p + 1;
+        i = i + 1;
+    }
+
+    out[p] = 0x7C; // '|'
+    out[p + 1] = 0x0A; // '\n'
+    p = p + 2;
+
+    res.written = p as u32;
+    res.err = HexErr.Ok;
+    return res;
+}

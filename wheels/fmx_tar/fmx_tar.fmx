@@ -1,0 +1,349 @@
+module fmx_tar;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 POSIX.1-1988 / GNU USTAR tar
+// archive reader and header builder.
+// Designed for zero-heap initrd/archive extraction in `fermix-os` and coreutils:
+// - 512-byte USTAR header checksum verification (unsigned byte sum)
+// - Strict octal parsing with @checked_mul.[u64] / @checked_add.[u64] overflow guards
+// - 512-byte sector alignment with @checked_add.[u32] payload bounds validation
+// - Zero `raw(FFI)`, zero `using(FFI)`, zero `extern "C"`, zero heap allocation
+
+pub enum TarErr {
+    Ok,
+    TruncatedHeader,
+    BadMagic,
+    ChecksumMismatch,
+    InvalidOctal,
+    SizeOverflow,
+    TruncatedPayload,
+    BufferTooSmall,
+}
+
+pub frozen struct TarHeaderView {
+    name_offset: u32,
+    name_len: u32,
+    prefix_offset: u32,
+    prefix_len: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+    payload_offset: u32,
+    next_offset: u32,
+    is_eof: bool,
+    err: TarErr,
+}
+
+pub frozen struct TarScanSummary {
+    entry_count: u32,
+    total_payload_bytes: u64,
+    end_offset: u32,
+    err: TarErr,
+}
+
+pub frozen struct TarOctalParse {
+    val: u64,
+    ok: bool,
+}
+
+@no_recursion
+fn cstr_len_bounded(buf: [u8], start: u32, max_len: u32) -> u32 {
+    var i: u32 = 0;
+    while i < max_len {
+        let pos: u32 = start + i;
+        if pos >= (buf.len as u32) {
+            return i;
+        }
+        if buf[pos] == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return max_len;
+}
+
+@no_recursion
+fn parse_octal_field(buf: [u8], start: u32, field_len: u32) -> TarOctalParse {
+    var out: TarOctalParse = @zeroed();
+    var i: u32 = 0;
+    let total: u32 = buf.len as u32;
+
+    // Skip leading spaces or NULs.
+    while i < field_len {
+        let pos: u32 = start + i;
+        if pos >= total {
+            return out;
+        }
+        let b: u8 = buf[pos];
+        if b != 0x20 && b != 0x00 {
+            break;
+        }
+        i = i + 1;
+    }
+
+    var acc: u64 = 0;
+    while i < field_len {
+        let pos: u32 = start + i;
+        if pos >= total {
+            return out;
+        }
+        let b: u8 = buf[pos];
+        if b == 0x00 || b == 0x20 {
+            break;
+        }
+        if b < 0x30 || b > 0x37 {
+            return out;
+        }
+        let digit: u64 = (b - 0x30) as u64;
+        var shifted: u64 = 0;
+        if !@checked_mul.[u64](acc, 8, inout shifted) {
+            return out;
+        }
+        var next_acc: u64 = 0;
+        if !@checked_add.[u64](shifted, digit, inout next_acc) {
+            return out;
+        }
+        acc = next_acc;
+        i = i + 1;
+    }
+
+    out.val = acc;
+    out.ok = true;
+    return out;
+}
+
+@no_recursion
+fn compute_header_checksum(buf: [u8], offset: u32) -> u32 {
+    var sum: u32 = 0;
+    var i: u32 = 0;
+    let total: u32 = buf.len as u32;
+    while i < 512 {
+        let pos: u32 = offset + i;
+        if pos >= total {
+            return 0;
+        }
+        if i >= 148 && i < 156 {
+            sum = sum + 0x20;
+        } else {
+            sum = sum + (buf[pos] as u32);
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+@no_recursion
+fn is_zero_block(buf: [u8], offset: u32) -> bool {
+    var i: u32 = 0;
+    let total: u32 = buf.len as u32;
+    while i < 512 {
+        let pos: u32 = offset + i;
+        if pos >= total {
+            return false;
+        }
+        if buf[pos] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+@no_recursion
+export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
+    var out: TarHeaderView = @zeroed();
+    let total: u32 = archive.len as u32;
+    var hdr_end: u32 = 0;
+    if !@checked_add.[u32](offset, 512, inout hdr_end) || hdr_end > total {
+        out.err = TarErr.TruncatedHeader;
+        return out;
+    }
+
+    if is_zero_block(archive, offset) {
+        out.is_eof = true;
+        out.payload_offset = hdr_end;
+        out.next_offset = hdr_end;
+        out.err = TarErr.Ok;
+        return out;
+    }
+
+    // Check POSIX USTAR magic "ustar" at offset + 257..262.
+    if archive[offset + 257] != 0x75 || archive[offset + 258] != 0x73 ||
+       archive[offset + 259] != 0x74 || archive[offset + 260] != 0x61 ||
+       archive[offset + 261] != 0x72 {
+        out.err = TarErr.BadMagic;
+        return out;
+    }
+
+    let stored_cksum: TarOctalParse = parse_octal_field(archive, offset + 148, 8);
+    if !stored_cksum.ok {
+        out.err = TarErr.InvalidOctal;
+        return out;
+    }
+    let calc_cksum: u32 = compute_header_checksum(archive, offset);
+    if stored_cksum.val != (calc_cksum as u64) {
+        out.err = TarErr.ChecksumMismatch;
+        return out;
+    }
+
+    let p_mode: TarOctalParse = parse_octal_field(archive, offset + 100, 8);
+    let p_uid: TarOctalParse = parse_octal_field(archive, offset + 108, 8);
+    let p_gid: TarOctalParse = parse_octal_field(archive, offset + 116, 8);
+    let p_size: TarOctalParse = parse_octal_field(archive, offset + 124, 12);
+    let p_mtime: TarOctalParse = parse_octal_field(archive, offset + 136, 12);
+    if !p_mode.ok || !p_uid.ok || !p_gid.ok || !p_size.ok || !p_mtime.ok {
+        out.err = TarErr.InvalidOctal;
+        return out;
+    }
+
+    if p_size.val > (0xFFFFFFFF as u64) {
+        out.err = TarErr.SizeOverflow;
+        return out;
+    }
+    let size_u32: u32 = p_size.val as u32;
+
+    var payload_end: u32 = 0;
+    if !@checked_add.[u32](hdr_end, size_u32, inout payload_end) || payload_end > total {
+        out.err = TarErr.TruncatedPayload;
+        return out;
+    }
+
+    let rem: u32 = size_u32 & 511;
+    var pad: u32 = 0;
+    if rem != 0 {
+        pad = 512 - rem;
+    }
+    var next_off: u32 = 0;
+    if !@checked_add.[u32](payload_end, pad, inout next_off) {
+        out.err = TarErr.SizeOverflow;
+        return out;
+    }
+
+    out.name_offset = offset;
+    out.name_len = cstr_len_bounded(archive, offset, 100);
+    out.prefix_offset = offset + 345;
+    out.prefix_len = cstr_len_bounded(archive, offset + 345, 155);
+    out.mode = p_mode.val as u32;
+    out.uid = p_uid.val as u32;
+    out.gid = p_gid.val as u32;
+    out.size = p_size.val;
+    out.mtime = p_mtime.val;
+    out.typeflag = archive[offset + 156];
+    out.payload_offset = hdr_end;
+    out.next_offset = next_off;
+    out.is_eof = false;
+    out.err = TarErr.Ok;
+    return out;
+}
+
+@no_recursion
+export "C" fn tar_count_entries(archive: [u8]) -> TarScanSummary {
+    var out: TarScanSummary = @zeroed();
+    var off: u32 = 0;
+    let total: u32 = archive.len as u32;
+
+    while off < total {
+        let hdr: TarHeaderView = tar_parse_header(archive, off);
+        if hdr.err != TarErr.Ok {
+            out.err = hdr.err;
+            return out;
+        }
+        if hdr.is_eof {
+            out.end_offset = off;
+            out.err = TarErr.Ok;
+            return out;
+        }
+        out.entry_count = out.entry_count + 1;
+        out.total_payload_bytes = out.total_payload_bytes + hdr.size;
+        off = hdr.next_offset;
+    }
+
+    out.end_offset = off;
+    out.err = TarErr.Ok;
+    return out;
+}
+
+@no_recursion
+fn write_octal_field(inout block: [u8], start: u32, width: u32, value: u64) {
+    if width == 0 {
+        return;
+    }
+    let total: u32 = block.len as u32;
+    if start + width > total {
+        return;
+    }
+    block[start + width - 1] = 0;
+    var v: u64 = value;
+    var idx: u32 = width - 1;
+    while idx > 0 {
+        idx = idx - 1;
+        block[start + idx] = (0x30 + ((v & 7) as u8));
+        v = v >> 3;
+    }
+}
+
+@no_recursion
+export "C" fn tar_build_ustar_header(
+    inout block: [u8],
+    name: [u8],
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> TarErr {
+    if block.len < 512 {
+        return TarErr.BufferTooSmall;
+    }
+    if name.len == 0 || name.len > 100 {
+        return TarErr.BufferTooSmall;
+    }
+
+    var i: usize = 0;
+    while i < 512 {
+        block[i] = 0;
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < name.len {
+        block[i] = name[i];
+        i = i + 1;
+    }
+
+    write_octal_field(inout block, 100, 8, mode as u64);
+    write_octal_field(inout block, 108, 8, 0);
+    write_octal_field(inout block, 116, 8, 0);
+    write_octal_field(inout block, 124, 12, size);
+    write_octal_field(inout block, 136, 12, mtime);
+
+    // Fill checksum field with spaces prior to checksum calculation.
+    var ci: usize = 148;
+    while ci < 156 {
+        block[ci] = 0x20;
+        ci = ci + 1;
+    }
+
+    block[156] = typeflag;
+
+    // USTAR magic "ustar\0" and version "00"
+    block[257] = 0x75;
+    block[258] = 0x73;
+    block[259] = 0x74;
+    block[260] = 0x61;
+    block[261] = 0x72;
+    block[262] = 0x00;
+    block[263] = 0x30;
+    block[264] = 0x30;
+
+    var cksum: u32 = 0;
+    i = 0;
+    while i < 512 {
+        cksum = cksum + (block[i] as u32);
+        i = i + 1;
+    }
+    write_octal_field(inout block, 148, 7, cksum as u64);
+    block[155] = 0x20;
+    return TarErr.Ok;
+}

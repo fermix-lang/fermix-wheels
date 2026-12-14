@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_tar"
+category = "archives"
+entry = "fmx_tar.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding C89/C99/C23 POSIX USTAR tar header parser and builder (zero-alloc, for fermix-os initrd/coreutils)"

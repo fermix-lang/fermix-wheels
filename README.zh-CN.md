@@ -33,6 +33,10 @@
 | [`wheels/fmx_dns`](wheels/fmx_dns/) | 协议 / 嵌入式 | 单文件裸机 C89/C99/C23 RFC 1035 微型 DNS 解析器（`@bf_get` 头部标志、`loop(max = 128)` 有界压缩指针防环、`@checked_*` RR 边界校验与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（合法 A 记录响应 + 5 项压缩环/越界 PoC） |
 | [`wheels/fmx_modbus`](wheels/fmx_modbus/) | 协议 / 工控 | 单文件裸机 C89/C99/C23 Modbus RTU 与 MBAP TCP 帧解析器（`loop(max = 256)` CRC-16、`@bf_get` 异常位、`@checked_*` 寄存器回绕防护与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（RTU CRC-16 + FC03/FC10/异常帧 + MBAP TCP + 5 项对抗 PoC） |
 | [`wheels/fmx_cbor`](wheels/fmx_cbor/) | 协议 / 嵌入式 | 单文件裸机 C89/C99/C23 RFC 8949 CBOR 解码器（`@bf_get` 主类型/附加位、`loop(max = 64)` 非递归 16 层嵌套上限、`@checked_*` 载荷防护与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（嵌套 Map/Array + u64 + 5 项深嵌套/长度溢出 PoC） |
+| [`wheels/fmx_tar`](wheels/fmx_tar/) | 归档 / 基础工具 | 纯 Fermix 裸机 C89/C99/C23 POSIX USTAR 512 字节归档解析与头构造器，带八进制溢出防护与校验和验证（可直接服务 `fermix-os` initrd） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（Python `tarfile` 向量 + 构造往返 + 5 项对抗 PoC） |
+| [`wheels/fmx_wc`](wheels/fmx_wc/) | 基础工具 / 文本 | 纯 Fermix 零堆裸机 POSIX `wc` / `head` / `tail` / `cut` 流式统计与零拷贝行/字段切片引擎 | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（单字节分片 UTF-8 `wc` + `head`/`tail`/`cut` 边界） |
+| [`wheels/fmx_grep`](wheels/fmx_grep/) | 基础工具 / 检索 | 纯 Fermix 零堆裸机 `grep` 行定位器（`-i`/`-c`/`-v`）与非递归迭代 `glob_match`（`fnmatch`，免疫 ReDoS） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（CRLF 行切片 + `-i`/`-v`/`-c` + 病态 `a*a*...b` 通配） |
+| [`wheels/fmx_hexdump`](wheels/fmx_hexdump/) | 基础工具 / 二进制 | 纯 Fermix 零堆裸机标准 `hexdump -C` 十六进制/ASCII 格式化器与严格 Hex 编解码器 | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（16B/残行 `hexdump -C` + Hex 往返 + 5 项对抗 PoC） |
 
 ## 快速开始
 
