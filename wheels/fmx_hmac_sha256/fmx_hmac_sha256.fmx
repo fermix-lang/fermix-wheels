@@ -1,0 +1,321 @@
+module fmx_hmac_sha256;
+
+// Pure-Fermix RFC 2104 / RFC 4231 HMAC-SHA256 streaming engine.
+// Zero raw(FFI), zero libc, zero heap allocation, arbitrary-length streaming keys & messages,
+// and constant-time tag comparison.
+
+pub frozen struct HmacSha256Tag {
+    h0: i64,
+    h1: i64,
+    h2: i64,
+    h3: i64,
+    h4: i64,
+    h5: i64,
+    h6: i64,
+    h7: i64,
+}
+
+pub resilient struct HmacSha256State {
+    // Active SHA-256 compression state (reused for long-key hash, inner hash, and outer hash).
+    h: [i64; 8],
+    buf: [i64; 64],
+    buf_len: i64,
+    total_bytes: i64,
+    // Normalized 64-byte HMAC key block K0.
+    key_block: [i64; 64],
+    key_len: i64,
+    key_hashed: i64,
+    // Phase: 0 = key ingestion, 1 = message ingestion, 2 = finalized.
+    phase: i64,
+}
+
+fn mask32(x: i64) -> i64 {
+    return x & 4294967295;
+}
+
+fn rotr32(x: i64, n: i64) -> i64 {
+    let v: i64 = x & 4294967295;
+    return ((v >> n) | (v << (32 - n))) & 4294967295;
+}
+
+fn sha_reset(inout st: HmacSha256State) {
+    st.h[0] = 1779033703;
+    st.h[1] = 3144134277;
+    st.h[2] = 1013904242;
+    st.h[3] = 2773480762;
+    st.h[4] = 1359893119;
+    st.h[5] = 2600822924;
+    st.h[6] =  528734635;
+    st.h[7] = 1541459225;
+    st.buf_len = 0;
+    st.total_bytes = 0;
+}
+
+fn sha_compress(inout st: HmacSha256State) {
+    var k: [i64; 64] = @zeroed();
+    k[0] = 1116352408;  k[1] = 1899447441;  k[2] = 3049323471;  k[3] = 3921009573;
+    k[4] = 961987163;   k[5] = 1508970993;  k[6] = 2453635748;  k[7] = 2870763221;
+    k[8] = 3624381080;  k[9] = 310598401;   k[10] = 607225278;  k[11] = 1426881987;
+    k[12] = 1925078388; k[13] = 2162078206; k[14] = 2614888103; k[15] = 3248222580;
+    k[16] = 3835390401; k[17] = 4022224774; k[18] = 264347078;  k[19] = 604807628;
+    k[20] = 770255983;  k[21] = 1249150122; k[22] = 1555081692; k[23] = 1996064986;
+    k[24] = 2554220882; k[25] = 2821834349; k[26] = 2952996808; k[27] = 3210313671;
+    k[28] = 3336571891; k[29] = 3584528711; k[30] = 113926993;  k[31] = 338241895;
+    k[32] = 666307205;  k[33] = 773529912;  k[34] = 1294757372; k[35] = 1396182291;
+    k[36] = 1695183700; k[37] = 1986661051; k[38] = 2177026350; k[39] = 2456956037;
+    k[40] = 2730485921; k[41] = 2820302411; k[42] = 3259730800; k[43] = 3345764771;
+    k[44] = 3516065817; k[45] = 3600352804; k[46] = 4094571909; k[47] = 275423344;
+    k[48] = 430227734;  k[49] = 506948616;  k[50] = 659060556;  k[51] = 883997877;
+    k[52] = 958139571;  k[53] = 1322822218; k[54] = 1537002063; k[55] = 1747873779;
+    k[56] = 1955562222; k[57] = 2024104815; k[58] = 2227730452; k[59] = 2361852424;
+    k[60] = 2428436474; k[61] = 2756734187; k[62] = 3204031479; k[63] = 3329325298;
+
+    var w: [i64; 64] = @zeroed();
+    for i in 0..16 {
+        let base: i64 = i * 4;
+        let b0: i64 = st.buf[base] & 255;
+        let b1: i64 = st.buf[base + 1] & 255;
+        let b2: i64 = st.buf[base + 2] & 255;
+        let b3: i64 = st.buf[base + 3] & 255;
+        w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+    }
+    for i in 16..64 {
+        let w15: i64 = w[i - 15];
+        let w2: i64 = w[i - 2];
+        let s0: i64 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3);
+        let s1: i64 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10);
+        w[i] = mask32(w[i - 16] + s0 + w[i - 7] + s1);
+    }
+
+    var a: i64 = st.h[0];
+    var b: i64 = st.h[1];
+    var c: i64 = st.h[2];
+    var d: i64 = st.h[3];
+    var e: i64 = st.h[4];
+    var f: i64 = st.h[5];
+    var g: i64 = st.h[6];
+    var h: i64 = st.h[7];
+
+    for i in 0..64 {
+        let s1: i64 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch: i64 = (e & f) ^ ((e ^ 4294967295) & g);
+        let temp1: i64 = mask32(h + s1 + ch + k[i] + w[i]);
+        let s0: i64 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj: i64 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: i64 = mask32(s0 + maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = mask32(d + temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = mask32(temp1 + temp2);
+    }
+
+    st.h[0] = mask32(st.h[0] + a);
+    st.h[1] = mask32(st.h[1] + b);
+    st.h[2] = mask32(st.h[2] + c);
+    st.h[3] = mask32(st.h[3] + d);
+    st.h[4] = mask32(st.h[4] + e);
+    st.h[5] = mask32(st.h[5] + f);
+    st.h[6] = mask32(st.h[6] + g);
+    st.h[7] = mask32(st.h[7] + h);
+}
+
+fn sha_feed_byte(inout st: HmacSha256State, byte_val: i64) {
+    let idx: i64 = st.buf_len & 63;
+    st.buf[idx] = byte_val & 255;
+    st.buf_len = idx + 1;
+    st.total_bytes = st.total_bytes + 1;
+    if st.buf_len == 64 {
+        sha_compress(inout st);
+        st.buf_len = 0;
+    }
+}
+
+fn sha_finish(inout st: HmacSha256State) -> HmacSha256Tag {
+    let total_bits: i64 = st.total_bytes * 8;
+    let idx0: i64 = st.buf_len & 63;
+    st.buf[idx0] = 128;
+    st.buf_len = idx0 + 1;
+    if st.buf_len > 56 {
+        while st.buf_len < 64 {
+            let p: i64 = st.buf_len & 63;
+            st.buf[p] = 0;
+            st.buf_len = p + 1;
+        }
+        sha_compress(inout st);
+        st.buf_len = 0;
+    }
+    while st.buf_len < 56 {
+        let p: i64 = st.buf_len & 63;
+        st.buf[p] = 0;
+        st.buf_len = p + 1;
+    }
+    st.buf[56] = (total_bits >> 56) & 255;
+    st.buf[57] = (total_bits >> 48) & 255;
+    st.buf[58] = (total_bits >> 40) & 255;
+    st.buf[59] = (total_bits >> 32) & 255;
+    st.buf[60] = (total_bits >> 24) & 255;
+    st.buf[61] = (total_bits >> 16) & 255;
+    st.buf[62] = (total_bits >> 8) & 255;
+    st.buf[63] = total_bits & 255;
+    sha_compress(inout st);
+
+    return HmacSha256Tag.{
+        h0: st.h[0],
+        h1: st.h[1],
+        h2: st.h[2],
+        h3: st.h[3],
+        h4: st.h[4],
+        h5: st.h[5],
+        h6: st.h[6],
+        h7: st.h[7],
+    };
+}
+
+fn feed_word_be(inout st: HmacSha256State, w: i64) {
+    sha_feed_byte(inout st, (w >> 24) & 255);
+    sha_feed_byte(inout st, (w >> 16) & 255);
+    sha_feed_byte(inout st, (w >> 8) & 255);
+    sha_feed_byte(inout st, w & 255);
+}
+
+export "C" fn hmac_sha256_init(inout st: HmacSha256State) {
+    sha_reset(inout st);
+    for i in 0..64 {
+        st.key_block[i] = 0;
+    }
+    st.key_len = 0;
+    st.key_hashed = 0;
+    st.phase = 0;
+}
+
+export "C" fn hmac_sha256_key_byte(inout st: HmacSha256State, byte_val: i64) -> i64 {
+    if st.phase != 0 {
+        return -1;
+    }
+    let b: i64 = byte_val & 255;
+    if st.key_hashed == 1 {
+        sha_feed_byte(inout st, b);
+        st.key_len = st.key_len + 1;
+        return 0;
+    }
+    if st.key_len < 64 {
+        let pos: i64 = st.key_len & 63;
+        st.key_block[pos] = b;
+        st.key_len = st.key_len + 1;
+        return 0;
+    }
+    // Key exceeds 64-byte block size: switch to SHA-256(K) per RFC 2104 §2.
+    sha_reset(inout st);
+    for i in 0..64 {
+        let kb: i64 = st.key_block[i];
+        sha_feed_byte(inout st, kb);
+    }
+    sha_feed_byte(inout st, b);
+    st.key_hashed = 1;
+    st.key_len = st.key_len + 1;
+    return 0;
+}
+
+export "C" fn hmac_sha256_key_finish(inout st: HmacSha256State) -> i64 {
+    if st.phase != 0 {
+        return -1;
+    }
+    if st.key_hashed == 1 {
+        let kd: HmacSha256Tag = sha_finish(inout st);
+        for i in 0..64 {
+            st.key_block[i] = 0;
+        }
+        st.key_block[0] = (kd.h0 >> 24) & 255;
+        st.key_block[1] = (kd.h0 >> 16) & 255;
+        st.key_block[2] = (kd.h0 >> 8) & 255;
+        st.key_block[3] = kd.h0 & 255;
+        st.key_block[4] = (kd.h1 >> 24) & 255;
+        st.key_block[5] = (kd.h1 >> 16) & 255;
+        st.key_block[6] = (kd.h1 >> 8) & 255;
+        st.key_block[7] = kd.h1 & 255;
+        st.key_block[8] = (kd.h2 >> 24) & 255;
+        st.key_block[9] = (kd.h2 >> 16) & 255;
+        st.key_block[10] = (kd.h2 >> 8) & 255;
+        st.key_block[11] = kd.h2 & 255;
+        st.key_block[12] = (kd.h3 >> 24) & 255;
+        st.key_block[13] = (kd.h3 >> 16) & 255;
+        st.key_block[14] = (kd.h3 >> 8) & 255;
+        st.key_block[15] = kd.h3 & 255;
+        st.key_block[16] = (kd.h4 >> 24) & 255;
+        st.key_block[17] = (kd.h4 >> 16) & 255;
+        st.key_block[18] = (kd.h4 >> 8) & 255;
+        st.key_block[19] = kd.h4 & 255;
+        st.key_block[20] = (kd.h5 >> 24) & 255;
+        st.key_block[21] = (kd.h5 >> 16) & 255;
+        st.key_block[22] = (kd.h5 >> 8) & 255;
+        st.key_block[23] = kd.h5 & 255;
+        st.key_block[24] = (kd.h6 >> 24) & 255;
+        st.key_block[25] = (kd.h6 >> 16) & 255;
+        st.key_block[26] = (kd.h6 >> 8) & 255;
+        st.key_block[27] = kd.h6 & 255;
+        st.key_block[28] = (kd.h7 >> 24) & 255;
+        st.key_block[29] = (kd.h7 >> 16) & 255;
+        st.key_block[30] = (kd.h7 >> 8) & 255;
+        st.key_block[31] = kd.h7 & 255;
+    }
+
+    // Begin inner hash: SHA-256((K0 ^ ipad) || message), ipad = 0x36.
+    sha_reset(inout st);
+    for i in 0..64 {
+        let ipad_b: i64 = (st.key_block[i] ^ 54) & 255;
+        sha_feed_byte(inout st, ipad_b);
+    }
+    st.phase = 1;
+    return 0;
+}
+
+export "C" fn hmac_sha256_update_byte(inout st: HmacSha256State, byte_val: i64) -> i64 {
+    if st.phase != 1 {
+        return -1;
+    }
+    sha_feed_byte(inout st, byte_val & 255);
+    return 0;
+}
+
+export "C" fn hmac_sha256_finalize(inout st: HmacSha256State) -> HmacSha256Tag {
+    let inner: HmacSha256Tag = sha_finish(inout st);
+
+    // Compute outer hash: SHA-256((K0 ^ opad) || inner_digest), opad = 0x5c.
+    sha_reset(inout st);
+    for i in 0..64 {
+        let opad_b: i64 = (st.key_block[i] ^ 92) & 255;
+        sha_feed_byte(inout st, opad_b);
+    }
+    feed_word_be(inout st, inner.h0);
+    feed_word_be(inout st, inner.h1);
+    feed_word_be(inout st, inner.h2);
+    feed_word_be(inout st, inner.h3);
+    feed_word_be(inout st, inner.h4);
+    feed_word_be(inout st, inner.h5);
+    feed_word_be(inout st, inner.h6);
+    feed_word_be(inout st, inner.h7);
+
+    st.phase = 2;
+    return sha_finish(inout st);
+}
+
+export "C" fn hmac_sha256_verify_eq(a: HmacSha256Tag, b: HmacSha256Tag) -> i64 {
+    let d0: i64 = (a.h0 ^ b.h0) & 4294967295;
+    let d1: i64 = (a.h1 ^ b.h1) & 4294967295;
+    let d2: i64 = (a.h2 ^ b.h2) & 4294967295;
+    let d3: i64 = (a.h3 ^ b.h3) & 4294967295;
+    let d4: i64 = (a.h4 ^ b.h4) & 4294967295;
+    let d5: i64 = (a.h5 ^ b.h5) & 4294967295;
+    let d6: i64 = (a.h6 ^ b.h6) & 4294967295;
+    let d7: i64 = (a.h7 ^ b.h7) & 4294967295;
+    let diff: i64 = d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7;
+    if diff == 0 {
+        return 1;
+    }
+    return 0;
+}

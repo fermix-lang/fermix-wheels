@@ -1,0 +1,571 @@
+module fmx_json;
+
+// Pure-Fermix RFC 8259 zero-copy streaming JSON lexer & structural validator.
+// Zero raw(FFI), zero libc, zero heap allocation, fixed 64-level nesting stack,
+// exhaustive enum/match state machine, and zero-copy [u8] slice scanning.
+
+enum JsonMode {
+    ExpectVal,
+    AfterVal,
+    ObjExpectKeyOrEnd,
+    ObjExpectKey,
+    ObjExpectColon,
+    ArrExpectValOrEnd,
+    InString,
+    InEscape,
+    InUnicodeHex,
+    InNumSign,
+    InNumZero,
+    InNumInt,
+    InNumDot,
+    InNumFrac,
+    InNumExpStart,
+    InNumExpSign,
+    InNumExpDigits,
+    InLitTrue,
+    InLitFalse,
+    InLitNull,
+    Failed,
+}
+
+pub frozen struct JsonSummary {
+    ok: i64,
+    err_code: i64,
+    err_pos: i64,
+    bytes: i64,
+    objects: i64,
+    arrays: i64,
+    strings: i64,
+    numbers: i64,
+    literals: i64,
+    max_depth: i64,
+}
+
+pub resilient struct JsonScanner {
+    mode: JsonMode,
+    // Fixed nesting stack: 0 = Array, 1 = Object (max depth 64).
+    frames: [i64; 64],
+    depth: i64,
+    max_depth: i64,
+    str_is_key: i64,
+    unicode_rem: i64,
+    lit_idx: i64,
+    bytes: i64,
+    objects: i64,
+    arrays: i64,
+    strings: i64,
+    numbers: i64,
+    literals: i64,
+    err_code: i64,
+    err_pos: i64,
+}
+
+fn is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_hex(b: i64) -> bool {
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    if b >= 65 && b <= 70 {
+        return true;
+    }
+    if b >= 97 && b <= 102 {
+        return true;
+    }
+    return false;
+}
+
+fn fail_at(inout st: JsonScanner, code: i64) -> i64 {
+    st.mode = JsonMode.Failed;
+    st.err_code = code;
+    st.err_pos = st.bytes;
+    return code;
+}
+
+fn push_frame(inout st: JsonScanner, kind: i64) -> i64 {
+    if st.depth >= 64 {
+        return fail_at(inout st, -7);
+    }
+    let d: i64 = st.depth & 63;
+    st.frames[d] = kind;
+    st.depth = st.depth + 1;
+    if st.depth > st.max_depth {
+        st.max_depth = st.depth;
+    }
+    return 0;
+}
+
+fn start_value(inout st: JsonScanner, b: i64) -> i64 {
+    if is_ws(b) {
+        return 0;
+    }
+    if b == 123 {
+        // '{'
+        let rc: i64 = push_frame(inout st, 1);
+        if rc < 0 {
+            return rc;
+        }
+        st.objects = st.objects + 1;
+        st.mode = JsonMode.ObjExpectKeyOrEnd;
+        return 0;
+    }
+    if b == 91 {
+        // '['
+        let rc: i64 = push_frame(inout st, 0);
+        if rc < 0 {
+            return rc;
+        }
+        st.arrays = st.arrays + 1;
+        st.mode = JsonMode.ArrExpectValOrEnd;
+        return 0;
+    }
+    if b == 34 {
+        // '"'
+        st.str_is_key = 0;
+        st.mode = JsonMode.InString;
+        return 0;
+    }
+    if b == 45 {
+        // '-'
+        st.mode = JsonMode.InNumSign;
+        return 0;
+    }
+    if b == 48 {
+        // '0'
+        st.mode = JsonMode.InNumZero;
+        return 0;
+    }
+    if b >= 49 && b <= 57 {
+        // '1'..'9'
+        st.mode = JsonMode.InNumInt;
+        return 0;
+    }
+    if b == 116 {
+        // 't' -> true
+        st.lit_idx = 1;
+        st.mode = JsonMode.InLitTrue;
+        return 0;
+    }
+    if b == 102 {
+        // 'f' -> false
+        st.lit_idx = 1;
+        st.mode = JsonMode.InLitFalse;
+        return 0;
+    }
+    if b == 110 {
+        // 'n' -> null
+        st.lit_idx = 1;
+        st.mode = JsonMode.InLitNull;
+        return 0;
+    }
+    return fail_at(inout st, -1);
+}
+
+fn handle_after_value(inout st: JsonScanner, b: i64) -> i64 {
+    if is_ws(b) {
+        return 0;
+    }
+    if st.depth == 0 {
+        // Trailing non-whitespace after root value.
+        return fail_at(inout st, -2);
+    }
+    let top_idx: i64 = (st.depth - 1) & 63;
+    let frame_kind: i64 = st.frames[top_idx];
+    if b == 44 {
+        // ','
+        if frame_kind == 1 {
+            st.mode = JsonMode.ObjExpectKey;
+        } else {
+            st.mode = JsonMode.ExpectVal;
+        }
+        return 0;
+    }
+    if b == 125 {
+        // '}'
+        if frame_kind != 1 {
+            return fail_at(inout st, -3);
+        }
+        st.depth = st.depth - 1;
+        st.mode = JsonMode.AfterVal;
+        return 0;
+    }
+    if b == 93 {
+        // ']'
+        if frame_kind != 0 {
+            return fail_at(inout st, -3);
+        }
+        st.depth = st.depth - 1;
+        st.mode = JsonMode.AfterVal;
+        return 0;
+    }
+    return fail_at(inout st, -2);
+}
+
+fn step_byte(inout st: JsonScanner, b: i64) -> i64 {
+    let cur: JsonMode = st.mode;
+    match cur {
+        JsonMode.Failed => {
+            return st.err_code;
+        },
+        JsonMode.ExpectVal => {
+            return start_value(inout st, b);
+        },
+        JsonMode.AfterVal => {
+            return handle_after_value(inout st, b);
+        },
+        JsonMode.ObjExpectKeyOrEnd => {
+            if is_ws(b) {
+                return 0;
+            }
+            if b == 125 {
+                // empty object '{}'
+                st.depth = st.depth - 1;
+                st.mode = JsonMode.AfterVal;
+                return 0;
+            }
+            if b == 34 {
+                st.str_is_key = 1;
+                st.mode = JsonMode.InString;
+                return 0;
+            }
+            return fail_at(inout st, -4);
+        },
+        JsonMode.ObjExpectKey => {
+            if is_ws(b) {
+                return 0;
+            }
+            if b == 34 {
+                st.str_is_key = 1;
+                st.mode = JsonMode.InString;
+                return 0;
+            }
+            return fail_at(inout st, -4);
+        },
+        JsonMode.ObjExpectColon => {
+            if is_ws(b) {
+                return 0;
+            }
+            if b == 58 {
+                // ':'
+                st.mode = JsonMode.ExpectVal;
+                return 0;
+            }
+            return fail_at(inout st, -4);
+        },
+        JsonMode.ArrExpectValOrEnd => {
+            if is_ws(b) {
+                return 0;
+            }
+            if b == 93 {
+                // empty array '[]'
+                st.depth = st.depth - 1;
+                st.mode = JsonMode.AfterVal;
+                return 0;
+            }
+            return start_value(inout st, b);
+        },
+        JsonMode.InString => {
+            if b == 34 {
+                st.strings = st.strings + 1;
+                if st.str_is_key == 1 {
+                    st.mode = JsonMode.ObjExpectColon;
+                } else {
+                    st.mode = JsonMode.AfterVal;
+                }
+                return 0;
+            }
+            if b == 92 {
+                // '\'
+                st.mode = JsonMode.InEscape;
+                return 0;
+            }
+            if b < 32 {
+                // Unescaped control character forbidden by RFC 8259 §7.
+                return fail_at(inout st, -5);
+            }
+            return 0;
+        },
+        JsonMode.InEscape => {
+            if b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116 {
+                st.mode = JsonMode.InString;
+                return 0;
+            }
+            if b == 117 {
+                // '\uXXXX'
+                st.unicode_rem = 4;
+                st.mode = JsonMode.InUnicodeHex;
+                return 0;
+            }
+            return fail_at(inout st, -5);
+        },
+        JsonMode.InUnicodeHex => {
+            if !is_hex(b) {
+                return fail_at(inout st, -5);
+            }
+            st.unicode_rem = st.unicode_rem - 1;
+            if st.unicode_rem == 0 {
+                st.mode = JsonMode.InString;
+            }
+            return 0;
+        },
+        JsonMode.InNumSign => {
+            if b == 48 {
+                st.mode = JsonMode.InNumZero;
+                return 0;
+            }
+            if b >= 49 && b <= 57 {
+                st.mode = JsonMode.InNumInt;
+                return 0;
+            }
+            return fail_at(inout st, -6);
+        },
+        JsonMode.InNumZero => {
+            if b == 46 {
+                st.mode = JsonMode.InNumDot;
+                return 0;
+            }
+            if b == 101 || b == 69 {
+                st.mode = JsonMode.InNumExpStart;
+                return 0;
+            }
+            if is_digit(b) {
+                // Leading zero followed by digit (e.g. 01) forbidden by RFC 8259 §6.
+                return fail_at(inout st, -6);
+            }
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            return handle_after_value(inout st, b);
+        },
+        JsonMode.InNumInt => {
+            if is_digit(b) {
+                return 0;
+            }
+            if b == 46 {
+                st.mode = JsonMode.InNumDot;
+                return 0;
+            }
+            if b == 101 || b == 69 {
+                st.mode = JsonMode.InNumExpStart;
+                return 0;
+            }
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            return handle_after_value(inout st, b);
+        },
+        JsonMode.InNumDot => {
+            if is_digit(b) {
+                st.mode = JsonMode.InNumFrac;
+                return 0;
+            }
+            return fail_at(inout st, -6);
+        },
+        JsonMode.InNumFrac => {
+            if is_digit(b) {
+                return 0;
+            }
+            if b == 101 || b == 69 {
+                st.mode = JsonMode.InNumExpStart;
+                return 0;
+            }
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            return handle_after_value(inout st, b);
+        },
+        JsonMode.InNumExpStart => {
+            if b == 43 || b == 45 {
+                st.mode = JsonMode.InNumExpSign;
+                return 0;
+            }
+            if is_digit(b) {
+                st.mode = JsonMode.InNumExpDigits;
+                return 0;
+            }
+            return fail_at(inout st, -6);
+        },
+        JsonMode.InNumExpSign => {
+            if is_digit(b) {
+                st.mode = JsonMode.InNumExpDigits;
+                return 0;
+            }
+            return fail_at(inout st, -6);
+        },
+        JsonMode.InNumExpDigits => {
+            if is_digit(b) {
+                return 0;
+            }
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            return handle_after_value(inout st, b);
+        },
+        JsonMode.InLitTrue => {
+            if st.lit_idx == 1 && b == 114 {
+                st.lit_idx = 2;
+                return 0;
+            }
+            if st.lit_idx == 2 && b == 117 {
+                st.lit_idx = 3;
+                return 0;
+            }
+            if st.lit_idx == 3 && b == 101 {
+                st.literals = st.literals + 1;
+                st.mode = JsonMode.AfterVal;
+                return 0;
+            }
+            return fail_at(inout st, -8);
+        },
+        JsonMode.InLitFalse => {
+            if st.lit_idx == 1 && b == 97 {
+                st.lit_idx = 2;
+                return 0;
+            }
+            if st.lit_idx == 2 && b == 108 {
+                st.lit_idx = 3;
+                return 0;
+            }
+            if st.lit_idx == 3 && b == 115 {
+                st.lit_idx = 4;
+                return 0;
+            }
+            if st.lit_idx == 4 && b == 101 {
+                st.literals = st.literals + 1;
+                st.mode = JsonMode.AfterVal;
+                return 0;
+            }
+            return fail_at(inout st, -8);
+        },
+        JsonMode.InLitNull => {
+            if st.lit_idx == 1 && b == 117 {
+                st.lit_idx = 2;
+                return 0;
+            }
+            if st.lit_idx == 2 && b == 108 {
+                st.lit_idx = 3;
+                return 0;
+            }
+            if st.lit_idx == 3 && b == 108 {
+                st.literals = st.literals + 1;
+                st.mode = JsonMode.AfterVal;
+                return 0;
+            }
+            return fail_at(inout st, -8);
+        },
+    }
+}
+
+export "C" fn json_init(inout st: JsonScanner) {
+    st.mode = JsonMode.ExpectVal;
+    for i in 0..64 {
+        st.frames[i] = 0;
+    }
+    st.depth = 0;
+    st.max_depth = 0;
+    st.str_is_key = 0;
+    st.unicode_rem = 0;
+    st.lit_idx = 0;
+    st.bytes = 0;
+    st.objects = 0;
+    st.arrays = 0;
+    st.strings = 0;
+    st.numbers = 0;
+    st.literals = 0;
+    st.err_code = 0;
+    st.err_pos = -1;
+}
+
+export "C" fn json_feed_byte(inout st: JsonScanner, byte_val: i64) -> i64 {
+    let b: i64 = byte_val & 255;
+    let rc: i64 = step_byte(inout st, b);
+    if rc == 0 {
+        st.bytes = st.bytes + 1;
+    }
+    return rc;
+}
+
+export "C" fn json_finish(inout st: JsonScanner) -> i64 {
+    let cur: JsonMode = st.mode;
+    match cur {
+        JsonMode.Failed => {
+            return st.err_code;
+        },
+        JsonMode.AfterVal => {
+            if st.depth != 0 {
+                return fail_at(inout st, -9);
+            }
+            return 0;
+        },
+        JsonMode.InNumZero => {
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            if st.depth != 0 {
+                return fail_at(inout st, -9);
+            }
+            return 0;
+        },
+        JsonMode.InNumInt => {
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            if st.depth != 0 {
+                return fail_at(inout st, -9);
+            }
+            return 0;
+        },
+        JsonMode.InNumFrac => {
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            if st.depth != 0 {
+                return fail_at(inout st, -9);
+            }
+            return 0;
+        },
+        JsonMode.InNumExpDigits => {
+            st.numbers = st.numbers + 1;
+            st.mode = JsonMode.AfterVal;
+            if st.depth != 0 {
+                return fail_at(inout st, -9);
+            }
+            return 0;
+        },
+        _ => {
+            return fail_at(inout st, -9);
+        },
+    }
+}
+
+export "C" fn json_summary(st: JsonScanner) -> JsonSummary {
+    var ok_val: i64 = 0;
+    if st.err_code == 0 {
+        ok_val = 1;
+    }
+    return JsonSummary.{
+        ok: ok_val,
+        err_code: st.err_code,
+        err_pos: st.err_pos,
+        bytes: st.bytes,
+        objects: st.objects,
+        arrays: st.arrays,
+        strings: st.strings,
+        numbers: st.numbers,
+        literals: st.literals,
+        max_depth: st.max_depth,
+    };
+}
+
+export "C" fn json_scan_slice(inout st: JsonScanner, data: [u8]) -> i64 {
+    json_init(inout st);
+    var i: usize = 0;
+    while i < data.len {
+        let b: i64 = data[i] as i64;
+        let rc: i64 = json_feed_byte(inout st, b);
+        if rc < 0 {
+            return rc;
+        }
+        i += 1;
+    }
+    return json_finish(inout st);
+}
