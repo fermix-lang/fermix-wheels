@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_dns"
+category = "protocols"
+entry = "fmx_dns.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding C89/C99/C23 RFC 1035 micro DNS packet parser with bounded compression-pointer loop defense"

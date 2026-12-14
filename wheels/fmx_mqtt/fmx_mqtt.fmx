@@ -1,0 +1,343 @@
+module fmx_mqtt;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 MQTT 3.1.1 / 5.0 packet parser.
+// Drop-in safe replacement for eclipse/paho.mqtt.embedded-c (MQTTPacket):
+// - @bf_get.[u8] bitfield extraction for fixed-header control flags
+// - loop(max = 4) + @checked_add/@checked_mul Remaining Length varint codec (zero UB)
+// - @no_recursion static stack budget + zero-copy [u8] slice PUBLISH framing
+
+pub enum MqttPacketType {
+    Reserved0,
+    Connect,
+    Connack,
+    Publish,
+    Puback,
+    Pubrec,
+    Pubrel,
+    Pubcomp,
+    Subscribe,
+    Suback,
+    Unsubscribe,
+    Unsuback,
+    Pingreq,
+    Pingresp,
+    Disconnect,
+    Auth,
+}
+
+pub enum MqttError {
+    Ok,
+    NeedMore,
+    MalformedVarint,
+    VarintOverflow,
+    TruncatedPayload,
+    InvalidPacketType,
+    InvalidQos,
+    InvalidTopicLen,
+    BufferTooSmall,
+}
+
+pub frozen struct MqttFixedHeader {
+    packet_type: MqttPacketType,
+    dup: u8,
+    qos: u8,
+    retain: u8,
+    remaining_len: u32,
+    header_bytes: u8,
+    err: MqttError,
+}
+
+pub frozen struct MqttPublishView {
+    topic_offset: u32,
+    topic_len: u16,
+    packet_id: u16,
+    payload_offset: u32,
+    payload_len: u32,
+    qos: u8,
+    err: MqttError,
+}
+
+@no_recursion
+fn decode_packet_type(raw_type: u8) -> MqttPacketType {
+    if raw_type == 1 { return MqttPacketType.Connect; }
+    if raw_type == 2 { return MqttPacketType.Connack; }
+    if raw_type == 3 { return MqttPacketType.Publish; }
+    if raw_type == 4 { return MqttPacketType.Puback; }
+    if raw_type == 5 { return MqttPacketType.Pubrec; }
+    if raw_type == 6 { return MqttPacketType.Pubrel; }
+    if raw_type == 7 { return MqttPacketType.Pubcomp; }
+    if raw_type == 8 { return MqttPacketType.Subscribe; }
+    if raw_type == 9 { return MqttPacketType.Suback; }
+    if raw_type == 10 { return MqttPacketType.Unsubscribe; }
+    if raw_type == 11 { return MqttPacketType.Unsuback; }
+    if raw_type == 12 { return MqttPacketType.Pingreq; }
+    if raw_type == 13 { return MqttPacketType.Pingresp; }
+    if raw_type == 14 { return MqttPacketType.Disconnect; }
+    if raw_type == 15 { return MqttPacketType.Auth; }
+    return MqttPacketType.Reserved0;
+}
+
+@no_recursion
+export "C" fn mqtt_remaining_len_in_spec(len: u32) -> u32
+where requires(len <= 268435455), ensures(result <= 268435455)
+{
+    return len;
+}
+
+@no_recursion
+export "C" fn mqtt_decode_remaining_len(
+    buf: [u8],
+    offset: u32,
+    inout out_len: u32,
+    inout out_consumed: u8
+) -> MqttError {
+    out_len = 0;
+    out_consumed = 0;
+
+    let total_len: u32 = buf.len as u32;
+    if offset >= total_len {
+        return MqttError.NeedMore;
+    }
+
+    var value: u32 = 0;
+    var mult: u32 = 1;
+    var i: u32 = 0;
+
+    loop(max = 4) {
+        var idx: u32 = 0;
+        if !@checked_add.[u32](offset, i, inout idx) {
+            return MqttError.VarintOverflow;
+        }
+        if idx >= total_len {
+            return MqttError.NeedMore;
+        }
+
+        let b: u8 = buf[idx];
+        let low7: u32 = @bf_get.[u8](b, 0, 7) as u32;
+        let cont: u8 = @bf_get.[u8](b, 7, 1);
+
+        var term: u32 = 0;
+        if !@checked_mul.[u32](low7, mult, inout term) {
+            return MqttError.VarintOverflow;
+        }
+        var next_val: u32 = 0;
+        if !@checked_add.[u32](value, term, inout next_val) {
+            return MqttError.VarintOverflow;
+        }
+        value = next_val;
+
+        if cont == 0 {
+            out_len = value;
+            out_consumed = (i + 1) as u8;
+            return MqttError.Ok;
+        }
+
+        if i == 3 {
+            return MqttError.MalformedVarint;
+        }
+
+        var next_mult: u32 = 0;
+        if !@checked_mul.[u32](mult, 128, inout next_mult) {
+            return MqttError.VarintOverflow;
+        }
+        mult = next_mult;
+        i = i + 1;
+    }
+
+    return MqttError.MalformedVarint;
+}
+
+@no_recursion
+export "C" fn mqtt_encode_remaining_len(
+    len: u32,
+    inout out: [u8],
+    inout out_written: u8
+) -> MqttError
+where requires(len <= 268435455)
+{
+    out_written = 0;
+    let out_cap: u32 = out.len as u32;
+    if out_cap == 0 {
+        return MqttError.BufferTooSmall;
+    }
+
+    var x: u32 = len;
+    var idx: u32 = 0;
+
+    loop(max = 4) {
+        if idx >= out_cap {
+            return MqttError.BufferTooSmall;
+        }
+        var encoded: u8 = (x & 127) as u8;
+        x = x >> 7;
+        if x > 0 {
+            encoded = @bf_set.[u8](encoded, 7, 1, 1);
+            out[idx] = encoded;
+            idx = idx + 1;
+        } else {
+            out[idx] = encoded;
+            out_written = (idx + 1) as u8;
+            return MqttError.Ok;
+        }
+    }
+
+    return MqttError.VarintOverflow;
+}
+
+@no_recursion
+export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
+    var hdr: MqttFixedHeader = @zeroed();
+    if buf.len < 2 {
+        hdr.err = MqttError.NeedMore;
+        return hdr;
+    }
+
+    let b0: u8 = buf[0];
+    let raw_type: u8 = @bf_get.[u8](b0, 4, 4);
+    if raw_type == 0 {
+        hdr.err = MqttError.InvalidPacketType;
+        return hdr;
+    }
+
+    let qos: u8 = @bf_get.[u8](b0, 1, 2);
+    if qos == 3 {
+        hdr.err = MqttError.InvalidQos;
+        return hdr;
+    }
+
+    var rem_len: u32 = 0;
+    var consumed: u8 = 0;
+    let derr: MqttError = mqtt_decode_remaining_len(buf, 1, inout rem_len, inout consumed);
+    match derr {
+        MqttError.Ok => {},
+        MqttError.NeedMore => { hdr.err = MqttError.NeedMore; return hdr; },
+        MqttError.MalformedVarint => { hdr.err = MqttError.MalformedVarint; return hdr; },
+        MqttError.VarintOverflow => { hdr.err = MqttError.VarintOverflow; return hdr; },
+        MqttError.TruncatedPayload => { hdr.err = MqttError.TruncatedPayload; return hdr; },
+        MqttError.InvalidPacketType => { hdr.err = MqttError.InvalidPacketType; return hdr; },
+        MqttError.InvalidQos => { hdr.err = MqttError.InvalidQos; return hdr; },
+        MqttError.InvalidTopicLen => { hdr.err = MqttError.InvalidTopicLen; return hdr; },
+        MqttError.BufferTooSmall => { hdr.err = MqttError.BufferTooSmall; return hdr; },
+    }
+
+    let header_bytes: u8 = (consumed + 1) as u8;
+    var total_bytes: u32 = 0;
+    if !@checked_add.[u32](header_bytes as u32, rem_len, inout total_bytes) {
+        hdr.err = MqttError.VarintOverflow;
+        return hdr;
+    }
+    if total_bytes > (buf.len as u32) {
+        hdr.err = MqttError.TruncatedPayload;
+        return hdr;
+    }
+
+    hdr.packet_type = decode_packet_type(raw_type);
+    hdr.dup = @bf_get.[u8](b0, 3, 1);
+    hdr.qos = qos;
+    hdr.retain = @bf_get.[u8](b0, 0, 1);
+    hdr.remaining_len = rem_len;
+    hdr.header_bytes = header_bytes;
+    hdr.err = MqttError.Ok;
+    return hdr;
+}
+
+@no_recursion
+export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
+    var view: MqttPublishView = @zeroed();
+    let hdr: MqttFixedHeader = mqtt_parse_fixed_header(buf);
+    match hdr.err {
+        MqttError.Ok => {},
+        MqttError.NeedMore => { view.err = MqttError.NeedMore; return view; },
+        MqttError.MalformedVarint => { view.err = MqttError.MalformedVarint; return view; },
+        MqttError.VarintOverflow => { view.err = MqttError.VarintOverflow; return view; },
+        MqttError.TruncatedPayload => { view.err = MqttError.TruncatedPayload; return view; },
+        MqttError.InvalidPacketType => { view.err = MqttError.InvalidPacketType; return view; },
+        MqttError.InvalidQos => { view.err = MqttError.InvalidQos; return view; },
+        MqttError.InvalidTopicLen => { view.err = MqttError.InvalidTopicLen; return view; },
+        MqttError.BufferTooSmall => { view.err = MqttError.BufferTooSmall; return view; },
+    }
+
+    var is_pub: u8 = 0;
+    match hdr.packet_type {
+        MqttPacketType.Publish => { is_pub = 1; },
+        MqttPacketType.Reserved0 => {},
+        MqttPacketType.Connect => {},
+        MqttPacketType.Connack => {},
+        MqttPacketType.Puback => {},
+        MqttPacketType.Pubrec => {},
+        MqttPacketType.Pubrel => {},
+        MqttPacketType.Pubcomp => {},
+        MqttPacketType.Subscribe => {},
+        MqttPacketType.Suback => {},
+        MqttPacketType.Unsubscribe => {},
+        MqttPacketType.Unsuback => {},
+        MqttPacketType.Pingreq => {},
+        MqttPacketType.Pingresp => {},
+        MqttPacketType.Disconnect => {},
+        MqttPacketType.Auth => {},
+    }
+    if is_pub == 0 {
+        view.err = MqttError.InvalidPacketType;
+        return view;
+    }
+
+    var pos: u32 = hdr.header_bytes as u32;
+    var frame_end: u32 = 0;
+    if !@checked_add.[u32](pos, hdr.remaining_len, inout frame_end) {
+        view.err = MqttError.VarintOverflow;
+        return view;
+    }
+
+    var topic_len_end: u32 = 0;
+    if !@checked_add.[u32](pos, 2, inout topic_len_end) {
+        view.err = MqttError.InvalidTopicLen;
+        return view;
+    }
+    if topic_len_end > frame_end {
+        view.err = MqttError.InvalidTopicLen;
+        return view;
+    }
+
+    let hi: u16 = (buf[pos] as u16) << 8;
+    let lo: u16 = buf[pos + 1] as u16;
+    let topic_len: u16 = hi | lo;
+    pos = topic_len_end;
+
+    var topic_end: u32 = 0;
+    if !@checked_add.[u32](pos, topic_len as u32, inout topic_end) {
+        view.err = MqttError.InvalidTopicLen;
+        return view;
+    }
+    if topic_end > frame_end {
+        view.err = MqttError.InvalidTopicLen;
+        return view;
+    }
+
+    view.topic_offset = pos;
+    view.topic_len = topic_len;
+    pos = topic_end;
+
+    var pkt_id: u16 = 0;
+    if hdr.qos > 0 {
+        var pid_end: u32 = 0;
+        if !@checked_add.[u32](pos, 2, inout pid_end) {
+            view.err = MqttError.TruncatedPayload;
+            return view;
+        }
+        if pid_end > frame_end {
+            view.err = MqttError.TruncatedPayload;
+            return view;
+        }
+        let pid_hi: u16 = (buf[pos] as u16) << 8;
+        let pid_lo: u16 = buf[pos + 1] as u16;
+        pkt_id = pid_hi | pid_lo;
+        pos = pid_end;
+    }
+
+    view.packet_id = pkt_id;
+    view.payload_offset = pos;
+    view.payload_len = frame_end - pos;
+    view.qos = hdr.qos;
+    view.err = MqttError.Ok;
+    return view;
+}

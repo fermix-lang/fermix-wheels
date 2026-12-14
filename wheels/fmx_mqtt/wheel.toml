@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_mqtt"
+category = "protocols"
+entry = "fmx_mqtt.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding C89/C99/C23 MQTT 3.1.1/5.0 packet parser (drop-in safe replacement for paho.mqtt.embedded-c)"

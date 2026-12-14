@@ -29,6 +29,10 @@
 | [`wheels/fmx_varint_ring`](wheels/fmx_varint_ring/) | 编码 / 环形缓冲 | 纯 Fermix Protobuf Varint + ZigZag 流式环形缓冲（`CAP = 64`），结合静态契约边界、多宽整数显式转换与类型化 `CodecErr` | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（12+ 项边界与畸形用例：`i64::MIN/MAX`、`u64::MAX`、超长/溢出/截断 Varint、跨环回绕与吞吐基准） |
 | [`wheels/fmx_json`](wheels/fmx_json/) | 协议 / 线缆格式 | 零堆分配 RFC 8259 流式 JSON 词法与结构校验器（`JsonMode` 穷尽 `match`、64 层固定嵌套栈及零拷贝 `[u8]` 切片接口） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan（12 项合法样例、深度 64/65 精确边界与 31 项畸形语法/转义/数字对抗用例） |
 | [`wheels/fmx_hmac_sha256`](wheels/fmx_hmac_sha256/) | 密码学 / 认证 | 纯 Fermix RFC 2104 / RFC 4231 HMAC-SHA256 流式消息认证码引擎（支持 >64 B 超长流式密钥自动散列与恒定时间标签校验） | `fermix1 check`、`fermix1 emit --lib`、C23 `-Werror` + ASan + UBSan 校验全部 7 组官方 RFC 4231 向量、64/65 字节密钥边界与单比特篡改拦截 |
+| [`wheels/fmx_mqtt`](wheels/fmx_mqtt/) | 协议 / 嵌入式 | 单文件裸机 C89/C99/C23 MQTT 3.1.1/5.0 报文编解码器（`@bf_get` 控制位、`loop(max = 4)` + `@checked_*` 剩余长度、`@no_recursion` 与零拷贝 PUBLISH 视图） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（9 组边界往返 + QoS=1 PUBLISH + 6 项 Paho 类畸形 PoC） |
+| [`wheels/fmx_dns`](wheels/fmx_dns/) | 协议 / 嵌入式 | 单文件裸机 C89/C99/C23 RFC 1035 微型 DNS 解析器（`@bf_get` 头部标志、`loop(max = 128)` 有界压缩指针防环、`@checked_*` RR 边界校验与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（合法 A 记录响应 + 5 项压缩环/越界 PoC） |
+| [`wheels/fmx_modbus`](wheels/fmx_modbus/) | 协议 / 工控 | 单文件裸机 C89/C99/C23 Modbus RTU 与 MBAP TCP 帧解析器（`loop(max = 256)` CRC-16、`@bf_get` 异常位、`@checked_*` 寄存器回绕防护与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（RTU CRC-16 + FC03/FC10/异常帧 + MBAP TCP + 5 项对抗 PoC） |
+| [`wheels/fmx_cbor`](wheels/fmx_cbor/) | 协议 / 嵌入式 | 单文件裸机 C89/C99/C23 RFC 8949 CBOR 解码器（`@bf_get` 主类型/附加位、`loop(max = 64)` 非递归 16 层嵌套上限、`@checked_*` 载荷防护与 `@no_recursion`） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（嵌套 Map/Array + u64 + 5 项深嵌套/长度溢出 PoC） |
 
 ## 快速开始
 

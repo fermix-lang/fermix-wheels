@@ -1,0 +1,270 @@
+module fmx_cbor;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 RFC 8949 CBOR binary decoder.
+// Drop-in safe replacement for intel/tinycbor (FIDO2 / WebAuthn / Matter / firmware):
+// - @bf_get.[u8] major type (bits 5..7) and additional info (bits 0..4) extraction
+// - @checked_add.[u32] / @checked_mul.[u32] preventing length-wraparound OOB
+// - loop(max = 64) + @no_recursion bounded non-recursive container validation (zero stack overflow!)
+
+pub enum CborMajor {
+    Unsigned,
+    Negative,
+    Bytes,
+    Text,
+    Array,
+    Map,
+    Tag,
+    SimpleOrFloat,
+}
+
+pub enum CborError {
+    Ok,
+    Truncated,
+    IndefiniteUnsupported,
+    ReservedAdditionalInfo,
+    LengthOverflow,
+    NestingTooDeep,
+    StepBudgetExceeded,
+    TrailingBytes,
+}
+
+pub frozen struct CborHead {
+    major: CborMajor,
+    add_info: u8,
+    arg: u64,
+    payload_offset: u32,
+    payload_len: u32,
+    next_offset: u32,
+    err: CborError,
+}
+
+pub frozen struct CborScanSummary {
+    items: u32,
+    max_depth: u8,
+    consumed: u32,
+    err: CborError,
+}
+
+@no_recursion
+fn decode_major(m: u8) -> CborMajor {
+    if m == 0 { return CborMajor.Unsigned; }
+    if m == 1 { return CborMajor.Negative; }
+    if m == 2 { return CborMajor.Bytes; }
+    if m == 3 { return CborMajor.Text; }
+    if m == 4 { return CborMajor.Array; }
+    if m == 5 { return CborMajor.Map; }
+    if m == 6 { return CborMajor.Tag; }
+    return CborMajor.SimpleOrFloat;
+}
+
+@no_recursion
+export "C" fn cbor_max_depth_bound(depth: u8) -> u8
+where requires(depth <= 16), ensures(result <= 16)
+{
+    return depth;
+}
+
+@no_recursion
+export "C" fn cbor_decode_head(buf: [u8], offset: u32) -> CborHead {
+    var out: CborHead = @zeroed();
+    let total_len: u32 = buf.len as u32;
+    if offset >= total_len {
+        out.err = CborError.Truncated;
+        return out;
+    }
+
+    let ib: u8 = buf[offset];
+    let major_raw: u8 = @bf_get.[u8](ib, 5, 3);
+    let ai: u8 = @bf_get.[u8](ib, 0, 5);
+    out.major = decode_major(major_raw);
+    out.add_info = ai;
+
+    var pos: u32 = offset + 1;
+    var arg: u64 = 0;
+
+    if ai < 24 {
+        arg = ai as u64;
+    } else if ai == 24 {
+        if pos >= total_len {
+            out.err = CborError.Truncated;
+            return out;
+        }
+        arg = buf[pos] as u64;
+        pos = pos + 1;
+    } else if ai == 25 {
+        var end2: u32 = 0;
+        if !@checked_add.[u32](pos, 2, inout end2) || end2 > total_len {
+            out.err = CborError.Truncated;
+            return out;
+        }
+        arg = ((buf[pos] as u64) << 8) | (buf[pos + 1] as u64);
+        pos = end2;
+    } else if ai == 26 {
+        var end4: u32 = 0;
+        if !@checked_add.[u32](pos, 4, inout end4) || end4 > total_len {
+            out.err = CborError.Truncated;
+            return out;
+        }
+        arg = ((buf[pos] as u64) << 24)
+            | ((buf[pos + 1] as u64) << 16)
+            | ((buf[pos + 2] as u64) << 8)
+            | (buf[pos + 3] as u64);
+        pos = end4;
+    } else if ai == 27 {
+        var end8: u32 = 0;
+        if !@checked_add.[u32](pos, 8, inout end8) || end8 > total_len {
+            out.err = CborError.Truncated;
+            return out;
+        }
+        arg = ((buf[pos] as u64) << 56)
+            | ((buf[pos + 1] as u64) << 48)
+            | ((buf[pos + 2] as u64) << 40)
+            | ((buf[pos + 3] as u64) << 32)
+            | ((buf[pos + 4] as u64) << 24)
+            | ((buf[pos + 5] as u64) << 16)
+            | ((buf[pos + 6] as u64) << 8)
+            | (buf[pos + 7] as u64);
+        pos = end8;
+    } else if ai == 31 {
+        out.err = CborError.IndefiniteUnsupported;
+        return out;
+    } else {
+        out.err = CborError.ReservedAdditionalInfo;
+        return out;
+    }
+
+    out.arg = arg;
+    out.payload_offset = pos;
+
+    // For byte strings (major 2) and text strings (major 3), validate payload fits in buf
+    if major_raw == 2 || major_raw == 3 {
+        if arg > (total_len as u64) {
+            out.err = CborError.LengthOverflow;
+            return out;
+        }
+        let plen: u32 = arg as u32;
+        var end_p: u32 = 0;
+        if !@checked_add.[u32](pos, plen, inout end_p) || end_p > total_len {
+            out.err = CborError.Truncated;
+            return out;
+        }
+        out.payload_len = plen;
+        out.next_offset = end_p;
+    } else {
+        out.payload_len = 0;
+        out.next_offset = pos;
+    }
+
+    out.err = CborError.Ok;
+    return out;
+}
+
+@no_recursion
+export "C" fn cbor_validate_bounded(buf: [u8]) -> CborScanSummary {
+    var sum: CborScanSummary = @zeroed();
+    let total_len: u32 = buf.len as u32;
+    if total_len == 0 {
+        sum.err = CborError.Truncated;
+        return sum;
+    }
+
+    // Fixed 16-level explicit stack (remaining item counts per nesting level) — zero recursion!
+    var stack: [u32; 16] = @zeroed();
+    var depth: u8 = 1;
+    stack[0] = 1;
+    var max_depth: u8 = 1;
+    var pos: u32 = 0;
+    var items: u32 = 0;
+
+    loop(max = 64) {
+        if depth == 0 {
+            break;
+        }
+        let head: CborHead = cbor_decode_head(buf, pos);
+        match head.err {
+            CborError.Ok => {},
+            CborError.Truncated => { sum.err = CborError.Truncated; return sum; },
+            CborError.IndefiniteUnsupported => { sum.err = CborError.IndefiniteUnsupported; return sum; },
+            CborError.ReservedAdditionalInfo => { sum.err = CborError.ReservedAdditionalInfo; return sum; },
+            CborError.LengthOverflow => { sum.err = CborError.LengthOverflow; return sum; },
+            CborError.NestingTooDeep => { sum.err = CborError.NestingTooDeep; return sum; },
+            CborError.StepBudgetExceeded => { sum.err = CborError.StepBudgetExceeded; return sum; },
+            CborError.TrailingBytes => { sum.err = CborError.TrailingBytes; return sum; },
+        }
+
+        pos = head.next_offset;
+        items = items + 1;
+
+        let top_idx: u8 = depth - 1;
+        stack[top_idx] = stack[top_idx] - 1;
+
+        // Push child count for Array (major 4), Map (major 5, 2*arg items), Tag (major 6, 1 item)
+        var children: u32 = 0;
+        var is_container: u8 = 0;
+        match head.major {
+            CborMajor.Array => {
+                if head.arg > 64 {
+                    sum.err = CborError.LengthOverflow;
+                    return sum;
+                }
+                children = head.arg as u32;
+                is_container = 1;
+            },
+            CborMajor.Map => {
+                if head.arg > 32 {
+                    sum.err = CborError.LengthOverflow;
+                    return sum;
+                }
+                children = (head.arg as u32) * 2;
+                is_container = 1;
+            },
+            CborMajor.Tag => {
+                children = 1;
+                is_container = 1;
+            },
+            CborMajor.Unsigned => {},
+            CborMajor.Negative => {},
+            CborMajor.Bytes => {},
+            CborMajor.Text => {},
+            CborMajor.SimpleOrFloat => {},
+        }
+
+        if is_container == 1 && children > 0 {
+            if depth >= 16 {
+                sum.err = CborError.NestingTooDeep;
+                return sum;
+            }
+            stack[depth] = children;
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+        } else {
+            loop(max = 16) {
+                if depth == 0 {
+                    break;
+                }
+                if stack[depth - 1] == 0 {
+                    depth = depth - 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if depth != 0 {
+        sum.err = CborError.StepBudgetExceeded;
+        return sum;
+    }
+    if pos != total_len {
+        sum.err = CborError.TrailingBytes;
+        return sum;
+    }
+
+    sum.items = items;
+    sum.max_depth = max_depth;
+    sum.consumed = pos;
+    sum.err = CborError.Ok;
+    return sum;
+}
