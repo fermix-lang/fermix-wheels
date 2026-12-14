@@ -41,13 +41,15 @@ int main(void) {
     uint8_t fc10[13] = { 0x02, 0x10, 0x00, 0x0A, 0x00, 0x02, 0x04, 0x12, 0x34, 0x56, 0x78, 0, 0 };
     append_crc(fc10, 11);
     r = modbus_parse_rtu(fc10, sizeof(fc10));
-    assert(r.err == ModbusError_Ok && r.func_code == 16 && r.start_addr == 10 && r.data_offset == 7 && r.data_len == 4);
+    assert(r.err == ModbusError_Ok && r.func_code == 16 && r.start_addr == 10);
+    assert(r.data_offset == 7 && r.data_len == 4);
 
     /* 3. Exception frame (FC 0x83, exc=0x02 Illegal Data Address) */
     uint8_t exc[5] = { 0x01, 0x83, 0x02, 0, 0 };
     append_crc(exc, 3);
     r = modbus_parse_rtu(exc, sizeof(exc));
-    assert(r.err == ModbusError_Ok && r.is_exception == 1 && r.func_code == 3 && r.exception_code == 2);
+    assert(r.err == ModbusError_Ok && r.is_exception == 1);
+    assert(r.func_code == 3 && r.exception_code == 2);
 
     /* 4. Adversarial: corrupted CRC */
     fc03[7] ^= 0x01;
@@ -66,10 +68,12 @@ int main(void) {
     /* 7. Modbus TCP MBAP header valid + bad protocol ID + truncated length */
     const uint8_t tcp_ok[12] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03, 0, 0, 0, 2 };
     ModbusTcpHeader th = modbus_parse_tcp_header(tcp_ok, sizeof(tcp_ok));
-    assert(th.err == ModbusError_Ok && th.trans_id == 1 && th.unit_id == 1 && th.func_code == 3 && th.pdu_len == 5);
+    assert(th.err == ModbusError_Ok && th.trans_id == 1 && th.unit_id == 1);
+    assert(th.func_code == 3 && th.pdu_len == 5);
 
     const uint8_t tcp_bad_proto[8] = { 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x01, 0x03 };
-    assert(modbus_parse_tcp_header(tcp_bad_proto, sizeof(tcp_bad_proto)).err == ModbusError_BadProtocolId);
+    ModbusTcpHeader bad = modbus_parse_tcp_header(tcp_bad_proto, sizeof(tcp_bad_proto));
+    assert(bad.err == ModbusError_BadProtocolId);
 
     const uint8_t tcp_trunc[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x50, 0x01, 0x03 };
     assert(modbus_parse_tcp_header(tcp_trunc, sizeof(tcp_trunc)).err == ModbusError_FrameTooShort);

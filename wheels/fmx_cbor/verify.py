@@ -32,13 +32,14 @@ int main(void) {
     /* 2. Valid 64-bit unsigned integer (ai=27) */
     const uint8_t u64_item[] = { 0x1B, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
     CborHead h = cbor_decode_head(u64_item, sizeof(u64_item), 0);
-    assert(h.err == CborError_Ok && h.major == CborMajor_Unsigned && h.arg == 0x0102030405060708ULL);
+    assert(h.err == CborError_Ok && h.major == CborMajor_Unsigned);
+    assert(h.arg == 0x0102030405060708ULL);
 
     /* 3. Adversarial: byte string claiming 4GB payload on 5-byte buffer */
     const uint8_t huge_bstr[] = { 0x5A, 0xFF, 0xFF, 0xFF, 0xFF };
     assert(cbor_decode_head(huge_bstr, sizeof(huge_bstr), 0).err == CborError_LengthOverflow);
 
-    /* 4. Adversarial: 20-level nested arrays (exceeds fixed 16-level depth cap -> zero stack overflow) */
+    /* 4. Adversarial: 20-level nested arrays (exceeds 16-level cap -> zero stack overflow) */
     uint8_t deep_nest[21];
     for (int i = 0; i < 20; i++) deep_nest[i] = 0x81; /* 1-element array */
     deep_nest[20] = 0x00;
