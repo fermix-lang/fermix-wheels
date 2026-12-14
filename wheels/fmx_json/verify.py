@@ -25,7 +25,7 @@ static JsonSummary scan_str(const char *s, size_t n) {
     JsonScanner *st = (JsonScanner *)calloc(1, sizeof(JsonScanner));
     assert(st != nullptr);
     int64_t rc = json_scan_slice(st, (const uint8_t *)s, n);
-    JsonSummary sum = json_summary(st);
+    JsonSummary sum = json_summary(*st);
     assert((rc == 0) == (sum.ok == 1));
     free(st);
     return sum;
@@ -45,7 +45,7 @@ static JsonSummary scan_stream_1by1(const char *s, size_t n) {
     if (rc == 0) {
         rc = json_finish(st);
     }
-    JsonSummary sum = json_summary(st);
+    JsonSummary sum = json_summary(*st);
     assert((rc == 0) == (sum.ok == 1));
     free(st);
     return sum;
