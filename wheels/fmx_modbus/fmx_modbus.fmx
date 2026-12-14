@@ -1,0 +1,246 @@
+module fmx_modbus;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 Modbus RTU & MBAP TCP parser.
+// Drop-in safe replacement for industrial PLC/MCU nanoMODBUS / libmodbus frame layers:
+// - Bounded loop(max = 256) + loop(max = 8) CRC-16 (poly 0xA001)
+// - @bf_get.[u8] exception bit extraction & function-code validation
+// - @checked_add.[u16] / @checked_mul.[u16] preventing register-range wraparound OOB
+
+pub enum ModbusError {
+    Ok,
+    FrameTooShort,
+    FrameTooLong,
+    CrcMismatch,
+    BadProtocolId,
+    LengthMismatch,
+    InvalidFuncCode,
+    InvalidQuantity,
+    ByteCountMismatch,
+    RegisterOverflow,
+}
+
+pub frozen struct ModbusRtuFrame {
+    slave_id: u8,
+    func_code: u8,
+    is_exception: u8,
+    exception_code: u8,
+    start_addr: u16,
+    quantity: u16,
+    data_offset: u16,
+    data_len: u16,
+    err: ModbusError,
+}
+
+pub frozen struct ModbusTcpHeader {
+    trans_id: u16,
+    proto_id: u16,
+    pdu_len: u16,
+    unit_id: u8,
+    func_code: u8,
+    is_exception: u8,
+    err: ModbusError,
+}
+
+@no_recursion
+fn read_be16(buf: [u8], pos: u32) -> u16
+where requires(pos + 2 <= buf.len)
+{
+    let hi: u16 = (buf[pos] as u16) << 8;
+    let lo: u16 = buf[pos + 1] as u16;
+    return hi | lo;
+}
+
+@no_recursion
+export "C" fn modbus_qty_in_spec(qty: u16) -> u16
+where requires(qty >= 1 && qty <= 125), ensures(result <= 125)
+{
+    return qty;
+}
+
+@no_recursion
+export "C" fn modbus_crc16(buf: [u8], length: u16) -> u16 {
+    let total_len: u32 = buf.len as u32;
+    var n: u32 = length as u32;
+    if n > total_len {
+        n = total_len;
+    }
+    if n > 256 {
+        n = 256;
+    }
+
+    var crc: u16 = 65535;
+    var i: u32 = 0;
+
+    loop(max = 256) {
+        if i >= n {
+            break;
+        }
+        crc = crc ^ (buf[i] as u16);
+        var bit: u8 = 0;
+        loop(max = 8) {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 40961;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+@no_recursion
+export "C" fn modbus_parse_rtu(frame: [u8]) -> ModbusRtuFrame {
+    var out: ModbusRtuFrame = @zeroed();
+    let total_len: u32 = frame.len as u32;
+    if total_len < 4 {
+        out.err = ModbusError.FrameTooShort;
+        return out;
+    }
+    if total_len > 256 {
+        out.err = ModbusError.FrameTooLong;
+        return out;
+    }
+
+    let payload_len: u16 = (total_len - 2) as u16;
+    let expected_crc: u16 = modbus_crc16(frame, payload_len);
+    let crc_lo: u16 = frame[total_len - 2] as u16;
+    let crc_hi: u16 = (frame[total_len - 1] as u16) << 8;
+    let wire_crc: u16 = crc_lo | crc_hi;
+    if expected_crc != wire_crc {
+        out.err = ModbusError.CrcMismatch;
+        return out;
+    }
+
+    let slave_id: u8 = frame[0];
+    let raw_fc: u8 = frame[1];
+    let is_exc: u8 = @bf_get.[u8](raw_fc, 7, 1);
+    let base_fc: u8 = @bf_get.[u8](raw_fc, 0, 7);
+
+    out.slave_id = slave_id;
+    out.func_code = base_fc;
+    out.is_exception = is_exc;
+
+    if is_exc == 1 {
+        if total_len != 5 {
+            out.err = ModbusError.LengthMismatch;
+            return out;
+        }
+        out.exception_code = frame[2];
+        out.err = ModbusError.Ok;
+        return out;
+    }
+
+    // Read Holding/Input Registers (FC 0x03 / 0x04): 8-byte request
+    if base_fc == 3 || base_fc == 4 {
+        if total_len != 8 {
+            out.err = ModbusError.LengthMismatch;
+            return out;
+        }
+        let start_addr: u16 = read_be16(frame, 2);
+        let qty: u16 = read_be16(frame, 4);
+        if qty == 0 || qty > 125 {
+            out.err = ModbusError.InvalidQuantity;
+            return out;
+        }
+        var end_addr: u16 = 0;
+        if !@checked_add.[u16](start_addr, qty, inout end_addr) {
+            out.err = ModbusError.RegisterOverflow;
+            return out;
+        }
+        out.start_addr = start_addr;
+        out.quantity = qty;
+        out.err = ModbusError.Ok;
+        return out;
+    }
+
+    // Write Multiple Registers (FC 0x10): addr(2) + qty(2) + byte_count(1) + data(2*qty) + crc(2)
+    if base_fc == 16 {
+        if total_len < 9 {
+            out.err = ModbusError.FrameTooShort;
+            return out;
+        }
+        let start_addr: u16 = read_be16(frame, 2);
+        let qty: u16 = read_be16(frame, 4);
+        let byte_count: u8 = frame[6];
+        if qty == 0 || qty > 123 {
+            out.err = ModbusError.InvalidQuantity;
+            return out;
+        }
+        var end_addr: u16 = 0;
+        if !@checked_add.[u16](start_addr, qty, inout end_addr) {
+            out.err = ModbusError.RegisterOverflow;
+            return out;
+        }
+        var expected_bytes: u16 = 0;
+        if !@checked_mul.[u16](qty, 2, inout expected_bytes) {
+            out.err = ModbusError.ByteCountMismatch;
+            return out;
+        }
+        if (byte_count as u16) != expected_bytes {
+            out.err = ModbusError.ByteCountMismatch;
+            return out;
+        }
+        var expected_frame_len: u32 = 0;
+        if !@checked_add.[u32](9, expected_bytes as u32, inout expected_frame_len) {
+            out.err = ModbusError.LengthMismatch;
+            return out;
+        }
+        if total_len != expected_frame_len {
+            out.err = ModbusError.LengthMismatch;
+            return out;
+        }
+        out.start_addr = start_addr;
+        out.quantity = qty;
+        out.data_offset = 7;
+        out.data_len = expected_bytes;
+        out.err = ModbusError.Ok;
+        return out;
+    }
+
+    out.err = ModbusError.InvalidFuncCode;
+    return out;
+}
+
+@no_recursion
+export "C" fn modbus_parse_tcp_header(frame: [u8]) -> ModbusTcpHeader {
+    var hdr: ModbusTcpHeader = @zeroed();
+    let total_len: u32 = frame.len as u32;
+    if total_len < 8 {
+        hdr.err = ModbusError.FrameTooShort;
+        return hdr;
+    }
+
+    let trans_id: u16 = read_be16(frame, 0);
+    let proto_id: u16 = read_be16(frame, 2);
+    let mbap_len: u16 = read_be16(frame, 4);
+    if proto_id != 0 {
+        hdr.err = ModbusError.BadProtocolId;
+        return hdr;
+    }
+    if mbap_len < 2 || mbap_len > 254 {
+        hdr.err = ModbusError.LengthMismatch;
+        return hdr;
+    }
+
+    var expected_total: u32 = 0;
+    if !@checked_add.[u32](6, mbap_len as u32, inout expected_total) {
+        hdr.err = ModbusError.LengthMismatch;
+        return hdr;
+    }
+    if expected_total > total_len {
+        hdr.err = ModbusError.FrameTooShort;
+        return hdr;
+    }
+
+    let raw_fc: u8 = frame[7];
+    hdr.trans_id = trans_id;
+    hdr.proto_id = proto_id;
+    hdr.pdu_len = mbap_len - 1;
+    hdr.unit_id = frame[6];
+    hdr.is_exception = @bf_get.[u8](raw_fc, 7, 1);
+    hdr.func_code = @bf_get.[u8](raw_fc, 0, 7);
+    hdr.err = ModbusError.Ok;
+    return hdr;
+}
