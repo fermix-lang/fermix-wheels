@@ -52,7 +52,7 @@ pub frozen struct HttpSummary {
     pub is_chunked: bool,
 }
 
-pub resilient struct HttpRequest {
+pub frozen struct HttpRequest {
     pub buf: [u8; 8192],
     pub buf_len: i64,
     pub method_code: u32,

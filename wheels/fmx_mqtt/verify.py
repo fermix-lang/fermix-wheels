@@ -30,6 +30,11 @@ static uint8_t *heap_copy(const uint8_t *src, size_t n) {
     return p;
 }
 
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
+
 int main(void) {
     const uint32_t cases[] = { 0u, 1u, 127u, 128u, 16383u, 16384u, 2097151u, 2097152u, 268435455u };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

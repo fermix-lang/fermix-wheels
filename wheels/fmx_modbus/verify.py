@@ -29,6 +29,11 @@ static void append_crc(uint8_t *buf, uint16_t payload_len) {
     buf[payload_len + 1] = (uint8_t)((crc >> 8) & 0xFFu);
 }
 
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
+
 int main(void) {
     /* 1. Standard Modbus RTU Read Holding Registers (slave=1, FC=0x03, addr=0x0000, qty=2) */
     uint8_t fc03[8] = { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00 };

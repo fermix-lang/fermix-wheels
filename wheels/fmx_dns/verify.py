@@ -30,6 +30,11 @@ static uint8_t *heap_copy(const uint8_t *src, size_t n) {
     return p;
 }
 
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
+
 int main(void) {
     const uint8_t valid_dns[] = {
         0xAB, 0xCD, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,

@@ -19,8 +19,14 @@ HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "fmx_hexdump_c99.h"
+
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
 
 int main(void) {
     /* 1. Canonical hexdump -C full 16-byte line */

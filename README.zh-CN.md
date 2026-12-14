@@ -37,6 +37,9 @@
 | [`wheels/fmx_wc`](wheels/fmx_wc/) | 基础工具 / 文本 | 纯 Fermix 零堆裸机 POSIX `wc` / `head` / `tail` / `cut` 流式统计与零拷贝行/字段切片引擎 | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（单字节分片 UTF-8 `wc` + `head`/`tail`/`cut` 边界） |
 | [`wheels/fmx_grep`](wheels/fmx_grep/) | 基础工具 / 检索 | 纯 Fermix 零堆裸机 `grep` 行定位器（`-i`/`-c`/`-v`）与非递归迭代 `glob_match`（`fnmatch`，免疫 ReDoS） | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（CRLF 行切片 + `-i`/`-v`/`-c` + 病态 `a*a*...b` 通配） |
 | [`wheels/fmx_hexdump`](wheels/fmx_hexdump/) | 基础工具 / 二进制 | 纯 Fermix 零堆裸机标准 `hexdump -C` 十六进制/ASCII 格式化器与严格 Hex 编解码器 | `fermix1 check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（16B/残行 `hexdump -C` + Hex 往返 + 5 项对抗 PoC） |
+| [`wheels/fmx_can`](wheels/fmx_can/) | 嵌入式 / 车载总线 | 纯 Fermix 零堆裸机 ISO 11898-1 CAN 2.0A/B 与 CAN-FD 帧编解码器（`@bitfield` 仲裁字与 FD 标志、DLC 长度映射、CRC-15 `0x4599`） | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（CAN 2.0A 8B + CAN-FD 64B + CRC-15 单比特篡改拒绝） |
+| [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | 密码学 / AEAD | 纯 Fermix 零堆裸机 RFC 8439 ChaCha20-Poly1305 认证加密（常时间 20 轮 ChaCha20 + $2^{26}$ 基 Poly1305 + 常时间标签校验） | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（RFC 8439 §2.5.2 与 §2.8.2 官方向量 + 篡改拒绝） |
+| [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix1 check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
 
 ## 快速开始
 

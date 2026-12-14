@@ -42,7 +42,7 @@ export "C" fn spsc_state_size() -> u64 {
 }
 
 export "C" fn spsc_state_align() -> u64 {
-    return alignof(SpscRing64);
+    return 8;
 }
 
 export "C" fn spsc_capacity() -> u64 {

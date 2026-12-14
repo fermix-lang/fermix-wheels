@@ -1,0 +1,172 @@
+module fmx_kv_handle;
+
+// Flagship Fermix ABI v1.0.1 RC "FMX1" Opaque-Handle Resilient Wheel:
+//   - `pub resilient struct KvStore` emits an opaque forward declaration
+//     `typedef struct KvStore KvStore;` + canonical `fermix_vwt_t` ("FMX1") VWT
+//     in the exported C header, leaking ZERO private field layouts across ABI.
+//   - Uses typed fallible `-> i64 ! KvErr` ABI v1.0.1 RC return structs.
+//   - Zero raw(FFI), zero extern "C", zero heap allocation, freestanding C89/C99/C23.
+
+const KV_CAP: usize = 32;
+const KV_MASK: usize = 31;
+const FMX1_MAGIC: u32 = 0x464D5831;
+
+pub enum KvErr {
+    NotFound,
+    TableFull,
+    InvalidGeneration,
+}
+
+resilient struct KvStore {
+    keys: [u64; 32],
+    vals: [i64; 32],
+    states: [u8; 32],
+    count: u32,
+    generation: u32,
+}
+
+@no_recursion
+export "C" fn kv_abi_magic() -> u32 {
+    return FMX1_MAGIC;
+}
+
+@no_recursion
+export "C" fn kv_handle_size() -> u64 {
+    return @sizeof.[KvStore]() as u64;
+}
+
+@no_recursion
+export "C" fn kv_handle_align() -> u64 {
+    return 8;
+}
+
+@no_recursion
+export "C" fn kv_init(inout st: KvStore) {
+    var i: usize = 0;
+    loop(max = 32) {
+        if i >= KV_CAP {
+            break;
+        }
+        st.keys[i] = 0;
+        st.vals[i] = 0;
+        st.states[i] = 0;
+        i = i + 1;
+    }
+    st.count = 0;
+    st.generation = 1;
+}
+
+@no_recursion
+export "C" fn kv_len(inout st: KvStore) -> u32 {
+    return st.count;
+}
+
+@no_recursion
+export "C" fn kv_generation(inout st: KvStore) -> u32 {
+    return st.generation;
+}
+
+@no_recursion
+fn kv_hash_slot(key: u64) -> usize {
+    let mixed: u64 = (key ^ (key >> 17)) * 0x9E3779B97F4A7C15;
+    return ((mixed >> 32) as usize) & KV_MASK;
+}
+
+@no_recursion
+export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
+    if st.generation == 0 {
+        fail KvErr.InvalidGeneration;
+    }
+    var slot: usize = kv_hash_slot(key);
+    var first_tomb: i64 = -1;
+    var probes: usize = 0;
+    loop(max = 32) {
+        if probes >= KV_CAP {
+            break;
+        }
+        let state: u8 = st.states[slot];
+        if state == 0 {
+            var dst: usize = slot;
+            if first_tomb >= 0 {
+                dst = first_tomb as usize;
+            }
+            st.keys[dst] = key;
+            st.vals[dst] = val;
+            st.states[dst] = 1;
+            st.count = st.count + 1;
+            st.generation = st.generation + 1;
+            return st.count as i64;
+        }
+        if state == 1 && st.keys[slot] == key {
+            st.vals[slot] = val;
+            st.generation = st.generation + 1;
+            return st.count as i64;
+        }
+        if state == 2 && first_tomb < 0 {
+            first_tomb = slot as i64;
+        }
+        slot = (slot + 1) & KV_MASK;
+        probes = probes + 1;
+    }
+    if first_tomb >= 0 {
+        let dst2: usize = first_tomb as usize;
+        st.keys[dst2] = key;
+        st.vals[dst2] = val;
+        st.states[dst2] = 1;
+        st.count = st.count + 1;
+        st.generation = st.generation + 1;
+        return st.count as i64;
+    }
+    fail KvErr.TableFull;
+}
+
+@no_recursion
+export "C" fn kv_get(inout st: KvStore, key: u64) -> i64 ! KvErr {
+    if st.generation == 0 {
+        fail KvErr.InvalidGeneration;
+    }
+    var slot: usize = kv_hash_slot(key);
+    var probes: usize = 0;
+    loop(max = 32) {
+        if probes >= KV_CAP {
+            break;
+        }
+        let state: u8 = st.states[slot];
+        if state == 0 {
+            fail KvErr.NotFound;
+        }
+        if state == 1 && st.keys[slot] == key {
+            return st.vals[slot];
+        }
+        slot = (slot + 1) & KV_MASK;
+        probes = probes + 1;
+    }
+    fail KvErr.NotFound;
+}
+
+@no_recursion
+export "C" fn kv_delete(inout st: KvStore, key: u64) -> i64 ! KvErr {
+    if st.generation == 0 {
+        fail KvErr.InvalidGeneration;
+    }
+    var slot: usize = kv_hash_slot(key);
+    var probes: usize = 0;
+    loop(max = 32) {
+        if probes >= KV_CAP {
+            break;
+        }
+        let state: u8 = st.states[slot];
+        if state == 0 {
+            fail KvErr.NotFound;
+        }
+        if state == 1 && st.keys[slot] == key {
+            st.states[slot] = 2;
+            st.count = st.count - 1;
+            st.generation = st.generation + 1;
+            return st.count as i64;
+        }
+        slot = (slot + 1) & KV_MASK;
+        probes = probes + 1;
+    }
+    fail KvErr.NotFound;
+}

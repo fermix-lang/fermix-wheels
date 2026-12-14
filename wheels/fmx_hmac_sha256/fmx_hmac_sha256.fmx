@@ -15,7 +15,7 @@ pub frozen struct HmacSha256Tag {
     h7: i64,
 }
 
-pub resilient struct HmacSha256State {
+pub frozen struct HmacSha256State {
     // Active SHA-256 compression state (reused for long-key hash, inner hash, and outer hash).
     h: [i64; 8],
     buf: [i64; 64],
