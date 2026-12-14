@@ -33,6 +33,7 @@ class WheelManifest:
     forbid_raw_ffi: bool
     directory: Path
     c_stds: tuple[str, ...] = DEFAULT_C_STDS
+    abi_header: str = "export-h"
 
 
 def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
@@ -55,6 +56,11 @@ def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
         if not isinstance(raw_stds, list) or not raw_stds:
             raise ValueError(f"{manifest_path}: wheel.c_stds must be a non-empty list")
         c_stds = tuple(str(s).strip() for s in raw_stds)
+        abi_header = str(wheel.get("abi_header", "export-h")).strip()
+        if abi_header not in ("export-h", "lib"):
+            raise ValueError(
+                f"{manifest_path}: wheel.abi_header must be 'export-h' or 'lib', got {abi_header!r}"
+            )
         if not entry_rel:
             raise ValueError(f"{manifest_path}: missing wheel.entry")
         manifests.append(
@@ -66,6 +72,7 @@ def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
                 forbid_raw_ffi=forbid_raw_ffi,
                 directory=directory,
                 c_stds=c_stds,
+                abi_header=abi_header,
             )
         )
     return manifests
@@ -143,9 +150,10 @@ def verify_freestanding_c_stds_and_abi(wheel: WheelManifest, tc: BootstrappedToo
             cwd=str(td),
             check=True,
         )
+        probe_header = abi_h.name if wheel.abi_header == "export-h" else f"{wheel.name}_c23.h"
         probe_c = td / f"{wheel.name}_abi_probe.c"
         probe_c.write_text(
-            f'#include "{abi_h.name}"\n'
+            f'#include "{probe_header}"\n'
             '_Static_assert(sizeof(uint8_t) == 1, "uint8_t width");\n'
             '_Static_assert(sizeof(uint16_t) == 2, "uint16_t width");\n'
             '_Static_assert(sizeof(uint32_t) == 4, "uint32_t width");\n'
