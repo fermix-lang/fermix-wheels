@@ -23,6 +23,11 @@ HOST_C_SOURCE = r"""
 #include <string.h>
 #include "fmx_cbor_c99.h"
 
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
+
 int main(void) {
     /* 1. Valid CBOR map: { "a": 1, "b": [2, 3] } => 0xA2 0x61 'a' 0x01 0x61 'b' 0x82 0x02 0x03 */
     const uint8_t valid_map[] = { 0xA2, 0x61, 'a', 0x01, 0x61, 'b', 0x82, 0x02, 0x03 };

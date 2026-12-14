@@ -1,0 +1,6 @@
+[wheel]
+name = "fmx_can"
+category = "embedded-protocol"
+entry = "fmx_can.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true

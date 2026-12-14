@@ -5,3 +5,4 @@ entry = "fmx_json.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
 description = "Pure-Fermix zero-copy streaming RFC 8259 JSON lexer and structural validator"
+abi_header = "lib"

@@ -1,0 +1,296 @@
+module fmx_can;
+
+// Pure-Fermix zero-alloc freestanding C89/C99/C23 ISO 11898-1 CAN 2.0A/B & CAN-FD
+// frame codec, DLC length mapper, bitfield arbitration header pack/unpack, and CRC-15.
+// Zero raw(FFI), zero extern "C", zero heap allocation, @no_recursion static stack budget.
+
+pub enum CanError {
+    Ok,
+    InvalidId,
+    InvalidDlc,
+    BufferTooSmall,
+    PayloadTooLong,
+    CrcMismatch,
+}
+
+@bitfield(u32)
+pub frozen struct CanArbWord {
+    @bits(0, 29) pub id: u32,
+    @bits(29, 1) pub err_frame: u32,
+    @bits(30, 1) pub rtr: u32,
+    @bits(31, 1) pub eff: u32,
+}
+
+@bitfield(u8)
+pub frozen struct CanFdFlags {
+    @bits(0, 1) pub fdf: u8,
+    @bits(1, 1) pub brs: u8,
+    @bits(2, 1) pub esi: u8,
+}
+
+pub frozen struct CanFrameHeader {
+    pub id: u32,
+    pub eff: u8,
+    pub rtr: u8,
+    pub err_flag: u8,
+    pub fdf: u8,
+    pub brs: u8,
+    pub esi: u8,
+    pub dlc: u8,
+    pub payload_len: u8,
+    pub crc15: u16,
+    pub err: CanError,
+}
+
+@no_recursion
+export "C" fn can_dlc_to_len(dlc: u8, is_fd: u8) -> u8 {
+    if dlc <= 8 {
+        return dlc;
+    }
+    if is_fd == 0 {
+        return 8;
+    }
+    if dlc == 9 { return 12; }
+    if dlc == 10 { return 16; }
+    if dlc == 11 { return 20; }
+    if dlc == 12 { return 24; }
+    if dlc == 13 { return 32; }
+    if dlc == 14 { return 48; }
+    if dlc == 15 { return 64; }
+    return 0;
+}
+
+@no_recursion
+export "C" fn can_len_to_dlc(payload_len: u8, is_fd: u8) -> u8 {
+    if payload_len <= 8 {
+        return payload_len;
+    }
+    if is_fd == 0 {
+        return 0xFF;
+    }
+    if payload_len <= 12 { return 9; }
+    if payload_len <= 16 { return 10; }
+    if payload_len <= 20 { return 11; }
+    if payload_len <= 24 { return 12; }
+    if payload_len <= 32 { return 13; }
+    if payload_len <= 48 { return 14; }
+    if payload_len <= 64 { return 15; }
+    return 0xFF;
+}
+
+// ISO 11898-1 CAN 2.0 CRC-15 (polynomial x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1 = 0x4599).
+@no_recursion
+export "C" fn can_crc15(data: [u8]) -> u16 {
+    var crc: u16 = 0;
+    var i: usize = 0;
+    loop(max = 128) {
+        if i >= data.len {
+            break;
+        }
+        let byte_val: u8 = data[i];
+        var bit: u8 = 0;
+        loop(max = 8) {
+            if bit >= 8 {
+                break;
+            }
+            let shift: u8 = 7 - bit;
+            let in_bit: u16 = ((byte_val >> shift) & 1) as u16;
+            let crc_msb: u16 = (crc >> 14) & 1;
+            crc = (crc << 1) & 0x7FFF;
+            if (crc_msb ^ in_bit) != 0 {
+                crc = crc ^ 0x4599;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc & 0x7FFF;
+}
+
+@no_recursion
+export "C" fn can_pack_arb(id: u32, eff: u8, rtr: u8, err_flag: u8) -> u32 {
+    var w: u32 = 0;
+    w = @bf_set.[u32](w, 0, 29, id & 0x1FFFFFFF);
+    w = @bf_set.[u32](w, 29, 1, (err_flag & 1) as u32);
+    w = @bf_set.[u32](w, 30, 1, (rtr & 1) as u32);
+    w = @bf_set.[u32](w, 31, 1, (eff & 1) as u32);
+    return w;
+}
+
+// Compact wire format (8-byte header + payload + 2-byte big-endian CRC-15):
+//   [0..3]: big-endian arbitration word (ID + EFF/RTR/ERR)
+//   [4]:    CAN-FD flags (FDF bit 0, BRS bit 1, ESI bit 2)
+//   [5]:    DLC (0..15)
+//   [6..7]: reserved (0)
+//   [8..8+len-1]: payload bytes
+//   [8+len..9+len]: big-endian CRC-15 over bytes [0..8+len)
+@no_recursion
+export "C" fn can_encode_frame(
+    id: u32,
+    eff: u8,
+    rtr: u8,
+    fdf: u8,
+    brs: u8,
+    esi: u8,
+    payload: [u8],
+    inout out_buf: [u8],
+) -> i64 {
+    if eff == 0 && id > 0x7FF {
+        return -1;
+    }
+    if eff != 0 && id > 0x1FFFFFFF {
+        return -1;
+    }
+    var max_len: usize = 8;
+    if fdf != 0 {
+        max_len = 64;
+    }
+    if payload.len > max_len {
+        return -2;
+    }
+    let dlc: u8 = can_len_to_dlc(payload.len as u8, fdf);
+    if dlc == 0xFF {
+        return -3;
+    }
+    let wire_len: usize = 8 + payload.len + 2;
+    if out_buf.len < wire_len {
+        return -4;
+    }
+
+    let arb: u32 = can_pack_arb(id, eff, rtr, 0);
+    out_buf[0] = ((arb >> 24) & 0xFF) as u8;
+    out_buf[1] = ((arb >> 16) & 0xFF) as u8;
+    out_buf[2] = ((arb >> 8) & 0xFF) as u8;
+    out_buf[3] = (arb & 0xFF) as u8;
+
+    var fl: u8 = 0;
+    fl = @bf_set.[u8](fl, 0, 1, fdf & 1);
+    fl = @bf_set.[u8](fl, 1, 1, brs & 1);
+    fl = @bf_set.[u8](fl, 2, 1, esi & 1);
+    out_buf[4] = fl;
+    out_buf[5] = dlc;
+    out_buf[6] = 0;
+    out_buf[7] = 0;
+
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= payload.len {
+            break;
+        }
+        out_buf[8 + i] = payload[i];
+        i = i + 1;
+    }
+
+    // Compute CRC-15 over header + payload [0..8+payload.len)
+    var crc: u16 = 0;
+    let body_len: usize = 8 + payload.len;
+    var bi: usize = 0;
+    loop(max = 72) {
+        if bi >= body_len {
+            break;
+        }
+        let bv: u8 = out_buf[bi];
+        var bit: u8 = 0;
+        loop(max = 8) {
+            if bit >= 8 {
+                break;
+            }
+            let shift: u8 = 7 - bit;
+            let in_bit: u16 = ((bv >> shift) & 1) as u16;
+            let crc_msb: u16 = (crc >> 14) & 1;
+            crc = (crc << 1) & 0x7FFF;
+            if (crc_msb ^ in_bit) != 0 {
+                crc = crc ^ 0x4599;
+            }
+            bit = bit + 1;
+        }
+        bi = bi + 1;
+    }
+
+    out_buf[body_len] = ((crc >> 8) & 0xFF) as u8;
+    out_buf[body_len + 1] = (crc & 0xFF) as u8;
+    return wire_len as i64;
+}
+
+@no_recursion
+export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader {
+    var hdr: CanFrameHeader = @zeroed();
+    if wire.len < 10 {
+        hdr.err = CanError.BufferTooSmall;
+        return hdr;
+    }
+
+    let arb: u32 = ((wire[0] as u32) << 24)
+        | ((wire[1] as u32) << 16)
+        | ((wire[2] as u32) << 8)
+        | (wire[3] as u32);
+    let id: u32 = @bf_get.[u32](arb, 0, 29);
+    let err_flag: u8 = @bf_get.[u32](arb, 29, 1) as u8;
+    let rtr: u8 = @bf_get.[u32](arb, 30, 1) as u8;
+    let eff: u8 = @bf_get.[u32](arb, 31, 1) as u8;
+    if eff == 0 && id > 0x7FF {
+        hdr.err = CanError.InvalidId;
+        return hdr;
+    }
+
+    let fl: u8 = wire[4];
+    let fdf: u8 = @bf_get.[u8](fl, 0, 1);
+    let brs: u8 = @bf_get.[u8](fl, 1, 1);
+    let esi: u8 = @bf_get.[u8](fl, 2, 1);
+    let dlc: u8 = wire[5];
+    if dlc > 15 || (fdf == 0 && dlc > 8) {
+        hdr.err = CanError.InvalidDlc;
+        return hdr;
+    }
+
+    let expected_max: usize = can_dlc_to_len(dlc, fdf) as usize;
+    let actual_payload: usize = wire.len - 10;
+    if actual_payload > expected_max {
+        hdr.err = CanError.PayloadTooLong;
+        return hdr;
+    }
+
+    let body_len: usize = 8 + actual_payload;
+    var crc: u16 = 0;
+    var bi: usize = 0;
+    loop(max = 72) {
+        if bi >= body_len {
+            break;
+        }
+        let bv: u8 = wire[bi];
+        var bit: u8 = 0;
+        loop(max = 8) {
+            if bit >= 8 {
+                break;
+            }
+            let shift: u8 = 7 - bit;
+            let in_bit: u16 = ((bv >> shift) & 1) as u16;
+            let crc_msb: u16 = (crc >> 14) & 1;
+            crc = (crc << 1) & 0x7FFF;
+            if (crc_msb ^ in_bit) != 0 {
+                crc = crc ^ 0x4599;
+            }
+            bit = bit + 1;
+        }
+        bi = bi + 1;
+    }
+
+    let wire_crc: u16 = ((wire[body_len] as u16) << 8) | (wire[body_len + 1] as u16);
+    if crc != wire_crc {
+        hdr.err = CanError.CrcMismatch;
+        return hdr;
+    }
+
+    hdr.id = id;
+    hdr.eff = eff;
+    hdr.rtr = rtr;
+    hdr.err_flag = err_flag;
+    hdr.fdf = fdf;
+    hdr.brs = brs;
+    hdr.esi = esi;
+    hdr.dlc = dlc;
+    hdr.payload_len = actual_payload as u8;
+    hdr.crc15 = crc;
+    hdr.err = CanError.Ok;
+    return hdr;
+}

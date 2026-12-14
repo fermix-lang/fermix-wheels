@@ -34,7 +34,7 @@ export "C" fn utf8_state_size() -> u64 {
 }
 
 export "C" fn utf8_state_align() -> u64 {
-    return alignof(Utf8Decoder);
+    return 8;
 }
 
 export "C" fn utf8_init(inout dec: Utf8Decoder) {

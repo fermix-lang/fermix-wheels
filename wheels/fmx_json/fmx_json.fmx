@@ -41,7 +41,7 @@ pub frozen struct JsonSummary {
     max_depth: i64,
 }
 
-pub resilient struct JsonScanner {
+pub frozen struct JsonScanner {
     mode: JsonMode,
     // Fixed nesting stack: 0 = Array, 1 = Object (max depth 64).
     frames: [i64; 64],

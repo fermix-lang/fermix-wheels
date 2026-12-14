@@ -47,7 +47,7 @@ pub frozen struct RespTokenInfo {
     err_pos: i64,
 }
 
-pub resilient struct RespParser {
+pub frozen struct RespParser {
     buf: [i64; 4096],
     buf_len: i64,
     cursor: i64,

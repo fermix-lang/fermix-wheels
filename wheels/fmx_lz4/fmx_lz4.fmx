@@ -35,7 +35,7 @@ pub frozen struct Lz4Outcome {
 }
 
 // Resilient heap-allocatable scratchpad holding input/output block buffers (up to 64 KiB + bound).
-pub resilient struct Lz4Codec {
+pub frozen struct Lz4Codec {
     pub src: [u8; 66000],
     pub dst: [u8; 66000],
 }

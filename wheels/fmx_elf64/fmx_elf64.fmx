@@ -128,7 +128,7 @@ export "C" fn elf64_state_size() -> u64 {
 }
 
 export "C" fn elf64_state_align() -> u64 {
-    return alignof(Elf64Parser);
+    return 8;
 }
 
 export "C" fn elf64_init(inout p: Elf64Parser) {

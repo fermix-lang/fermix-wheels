@@ -18,7 +18,7 @@ export "C" fn crc32_state_size() -> u64 {
 }
 
 export "C" fn crc32_state_align() -> u64 {
-    return alignof(Crc32State);
+    return 8;
 }
 
 export "C" fn crc32_init_ieee(inout st: Crc32State) {

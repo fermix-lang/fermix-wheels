@@ -1,0 +1,6 @@
+[wheel]
+name = "fmx_kv_handle"
+category = "abi-resilient"
+entry = "fmx_kv_handle.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true

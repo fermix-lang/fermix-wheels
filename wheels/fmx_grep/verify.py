@@ -19,8 +19,14 @@ HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "fmx_grep_c99.h"
+
+void fermix_trap(uint32_t code) {
+    fprintf(stderr, "fermix_trap(%u)\n", code);
+    abort();
+}
 
 int main(void) {
     const uint8_t log[] = "boot: ok\r\nxHCI: Probe\nERROR: LinkDown\nerror: timeout\n";

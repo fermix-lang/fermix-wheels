@@ -98,7 +98,7 @@ export "C" fn b64_state_size() -> u64 {
 }
 
 export "C" fn b64_state_align() -> u64 {
-    return alignof(Base64State);
+    return 8;
 }
 
 export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) {

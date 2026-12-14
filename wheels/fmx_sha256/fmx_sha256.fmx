@@ -11,7 +11,7 @@ pub frozen struct Sha256Digest {
     h7: i64,
 }
 
-pub resilient struct Sha256State {
+pub frozen struct Sha256State {
     h: [i64; 8],
     buf: [i64; 64],
     buf_len: i64,
