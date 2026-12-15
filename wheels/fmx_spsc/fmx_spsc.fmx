@@ -21,8 +21,9 @@ pub resilient struct SpscRing64 {
     dropped: u64,
 }
 
-fn slot_read(q: SpscRing64, masked_idx: i64) -> u64
-    where requires masked_idx >= 0, requires masked_idx < 64
+@flatten
+fn slot_read(in q: SpscRing64, masked_idx: i64) -> u64
+    where static requires masked_idx >= 0, static requires masked_idx < 64
 {
     return q.buf[masked_idx];
 }
@@ -33,7 +34,8 @@ fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)
     q.buf[masked_idx] = val;
 }
 
-fn ring_used(q: SpscRing64) -> u64 {
+@flatten
+fn ring_used(in q: SpscRing64) -> u64 {
     return q.tail - q.head;
 }
 
@@ -65,7 +67,7 @@ export "C" fn spsc_reset(inout q: SpscRing64) {
 }
 
 export "C" fn spsc_len(inout q: SpscRing64) -> u64 {
-    let used: u64 = ring_used(q);
+    let used: u64 = ring_used(in q);
     if used > CAP {
         return CAP;
     }
@@ -73,7 +75,7 @@ export "C" fn spsc_len(inout q: SpscRing64) -> u64 {
 }
 
 export "C" fn spsc_free(inout q: SpscRing64) -> u64 {
-    let used: u64 = ring_used(q);
+    let used: u64 = ring_used(in q);
     if used >= CAP {
         return 0;
     }
@@ -88,7 +90,7 @@ export "C" fn spsc_is_empty(inout q: SpscRing64) -> i64 {
 }
 
 export "C" fn spsc_is_full(inout q: SpscRing64) -> i64 {
-    if ring_used(q) >= CAP {
+    if ring_used(in q) >= CAP {
         return 1;
     }
     return 0;
@@ -99,7 +101,7 @@ export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 {
 }
 
 export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
-    let used: u64 = ring_used(q);
+    let used: u64 = ring_used(in q);
     if used > CAP {
         return ERR_CORRUPT;
     }
@@ -114,7 +116,7 @@ export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
 }
 
 export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
-    let used: u64 = ring_used(q);
+    let used: u64 = ring_used(in q);
     if used > CAP {
         return ERR_CORRUPT;
     }
@@ -122,13 +124,13 @@ export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
         return ERR_EMPTY;
     }
     let idx: i64 = (q.head as i64) & MASK;
-    out_val = slot_read(q, idx);
+    out_val = slot_read(in q, idx);
     q.head = q.head + 1;
     return OK;
 }
 
 export "C" fn spsc_peek(inout q: SpscRing64, offset: u64, inout out_val: u64) -> i64 {
-    let used: u64 = ring_used(q);
+    let used: u64 = ring_used(in q);
     if used > CAP {
         return ERR_CORRUPT;
     }
@@ -136,7 +138,7 @@ export "C" fn spsc_peek(inout q: SpscRing64, offset: u64, inout out_val: u64) ->
         return ERR_OOB;
     }
     let idx: i64 = ((q.head + offset) as i64) & MASK;
-    out_val = slot_read(q, idx);
+    out_val = slot_read(in q, idx);
     return OK;
 }
 
