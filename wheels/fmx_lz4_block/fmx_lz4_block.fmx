@@ -1,0 +1,382 @@
+module fmx_lz4_block;
+
+// Production-grade pure-Fermix freestanding LZ4 Block Format codec:
+//   - lz4_decompress_safe(src: [u8], inout dst: [u8]) -> i64
+//   - lz4_compress_default(src: [u8], inout dst: [u8]) -> i64
+//   - lz4_compress_bound(src_len: i64) -> i64
+//
+// Wire format: https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+//   - MINMATCH = 4, MFLIMIT = 12, LASTLITERALS = 5, MAX_DISTANCE = 65535
+//   - Zero raw(FFI), zero raw(Asm), zero libc, zero heap, @no_recursion
+//   - Uses @copy_slice / @move_slice / @fill_slice and dominated interval BCE
+//   - Defends against CVE-2014-4611 & CVE-2021-3520 class inputs:
+//       offset == 0, offset > op, truncated input, output overflow, corrupt end
+//
+// Return codes (< 0 on error):
+//   -1 = truncated input / invalid extended length
+//   -2 = invalid match offset (0 or > op)
+//   -3 = output buffer too small
+//   -4 = corrupt block termination (trailing match or non-zero final match nibble)
+
+const MINMATCH: usize = 4;
+const LASTLITERALS: usize = 5;
+const MFLIMIT: usize = 12;
+const MAX_DISTANCE: usize = 65535;
+const HASH_MULT: u64 = 2654435761;
+const HASH_MASK: usize = 4095;
+const MAX_INPUT_SIZE: i64 = 2113929216;
+
+@no_recursion
+fn read_u32_le(buf: [u8], pos: usize) -> u32 {
+    if pos <= buf.len && 4 <= buf.len - pos {
+        let b0: u32 = buf[pos] as u32;
+        let b1: u32 = buf[pos + 1] as u32;
+        let b2: u32 = buf[pos + 2] as u32;
+        let b3: u32 = buf[pos + 3] as u32;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    return 0;
+}
+
+@no_recursion
+fn hash4(val: u32) -> usize {
+    let prod: u64 = ((val as u64) * HASH_MULT) & 4294967295;
+    return ((prod >> 20) as usize) & HASH_MASK;
+}
+
+@no_recursion
+export "C" fn lz4_compress_bound(src_len: i64) -> i64 {
+    if src_len < 0 || src_len > MAX_INPUT_SIZE {
+        return -1;
+    }
+    if src_len == 0 {
+        return 0;
+    }
+    return src_len + (src_len / 255) + 16;
+}
+
+// Pure-Fermix LZ4_decompress_safe with @copy_slice / @fill_slice / @move_slice
+// and dominated interval BCE for overlapping small-offset matches.
+@no_recursion
+export "C" fn lz4_decompress_safe(src: [u8], inout dst: [u8]) -> i64 {
+    let slen: usize = src.len;
+    let dst_cap: usize = dst.len;
+    if slen == 0 {
+        return 0;
+    }
+
+    var ip: usize = 0;
+    var op: usize = 0;
+
+    while ip < slen {
+        let token: usize = src[ip] as usize;
+        ip = ip + 1;
+
+        // 1. Decode literal length with overflow-safe bound check.
+        var lit_len: usize = (token >> 4) & 15;
+        if lit_len == 15 {
+            var more_lit: i64 = 1;
+            while more_lit == 1 {
+                if ip >= slen {
+                    return -1;
+                }
+                let ext: usize = src[ip] as usize;
+                ip = ip + 1;
+                if ext > slen - ip && lit_len > slen {
+                    return -1;
+                }
+                if lit_len > slen {
+                    return -1;
+                }
+                lit_len = lit_len + ext;
+                if ext < 255 {
+                    more_lit = 0;
+                }
+            }
+        }
+
+        // Validate input and output bounds before literal copy (overflow-safe).
+        if lit_len > slen - ip {
+            return -1;
+        }
+        if lit_len > dst_cap - op {
+            return -3;
+        }
+
+        if lit_len > 0 {
+            @copy_slice(inout dst, op, src, ip, lit_len);
+            ip = ip + lit_len;
+            op = op + lit_len;
+        }
+
+        // Standard LZ4 end-of-block: last sequence terminates right after literals.
+        if ip == slen {
+            if (token & 15) != 0 {
+                return -4;
+            }
+            return op as i64;
+        }
+
+        // 2. Read 16-bit little-endian match offset.
+        if 2 > slen - ip {
+            return -1;
+        }
+        let off_lo: usize = src[ip] as usize;
+        let off_hi: usize = src[ip + 1] as usize;
+        ip = ip + 2;
+        let offset: usize = off_lo | (off_hi << 8);
+
+        // Defend against CVE-2014-4611 / CVE-2021-3520: offset must be in 1..=op.
+        if offset == 0 || offset > op {
+            return -2;
+        }
+
+        // 3. Decode match length with overflow-safe bound check.
+        var match_len: usize = (token & 15) + MINMATCH;
+        if (token & 15) == 15 {
+            var more_m: i64 = 1;
+            while more_m == 1 {
+                if ip >= slen {
+                    return -1;
+                }
+                let ext_m: usize = src[ip] as usize;
+                ip = ip + 1;
+                if match_len > dst_cap {
+                    return -3;
+                }
+                match_len = match_len + ext_m;
+                if ext_m < 255 {
+                    more_m = 0;
+                }
+            }
+        }
+
+        if match_len > dst_cap - op {
+            return -3;
+        }
+
+        // 4. Copy match:
+        //    - offset == 1: RLE bulk @fill_slice
+        //    - offset >= match_len: non-overlapping bulk @move_slice
+        //    - 2 <= offset < match_len: dominated interval-BCE overlap copy
+        if offset == 1 {
+            let fill_byte: u8 = dst[op - 1];
+            @fill_slice(inout dst, op, match_len, fill_byte);
+            op = op + match_len;
+        } else if offset >= match_len {
+            let match_src: usize = op - offset;
+            @move_slice(inout dst, op, dst, match_src, match_len);
+            op = op + match_len;
+        } else {
+            let match_src: usize = op - offset;
+            if match_src <= dst.len && match_len <= dst.len - match_src && op <= dst.len && match_len <= dst.len - op {
+                var mi: usize = 0;
+                while mi < match_len {
+                    dst[op + mi] = dst[match_src + mi];
+                    mi = mi + 1;
+                }
+            }
+            op = op + match_len;
+        }
+
+        // Standard LZ4 requires trailing literals after every match.
+        if ip >= slen {
+            return -4;
+        }
+    }
+
+    return op as i64;
+}
+
+// Pure-Fermix LZ4_compress_default: 4-byte Knuth multiplicative hash table,
+// skip-acceleration, dominated interval-BCE match extension, and @copy_slice literals.
+@no_recursion
+export "C" fn lz4_compress_default(src: [u8], inout dst: [u8]) -> i64 {
+    let slen: usize = src.len;
+    let dst_cap: usize = dst.len;
+    if slen == 0 {
+        return 0;
+    }
+
+    // 4096-entry stack hash table storing (pos + 1); 0 means empty.
+    var htable: [u32; 4096] = [0; 4096];
+
+    var ip: usize = 0;
+    var anchor: usize = 0;
+    var op: usize = 0;
+
+    if slen >= MFLIMIT {
+        let mf_limit: usize = slen - MFLIMIT;
+        let match_limit: usize = slen - LASTLITERALS;
+
+        // Seed position 0 and start searching from position 1.
+        let h0: usize = hash4(read_u32_le(src, 0));
+        htable[h0] = 1;
+        ip = 1;
+
+        while ip <= mf_limit {
+            var found: i64 = 0;
+            var ref_pos: usize = 0;
+            var search_nb: usize = 64;
+
+            while ip <= mf_limit && found == 0 {
+                let cur_u32: u32 = read_u32_le(src, ip);
+                let h: usize = hash4(cur_u32);
+                let entry: u32 = htable[h];
+                htable[h] = (ip + 1) as u32;
+
+                if entry > 0 {
+                    let cand: usize = (entry - 1) as usize;
+                    if ip > cand && ip - cand <= MAX_DISTANCE && read_u32_le(src, cand) == cur_u32 {
+                        ref_pos = cand;
+                        found = 1;
+                    }
+                }
+
+                if found == 0 {
+                    let step: usize = search_nb >> 6;
+                    search_nb = search_nb + 1;
+                    if step > slen - ip {
+                        ip = slen;
+                    } else {
+                        ip = ip + step;
+                    }
+                }
+            }
+
+            if found == 0 {
+                ip = slen;
+            } else {
+                // Extend match forward using dominated interval BCE.
+                let max_ext: usize = match_limit - ip;
+                var match_len: usize = MINMATCH;
+                if ip <= src.len && max_ext <= src.len - ip && ref_pos <= src.len && max_ext <= src.len - ref_pos {
+                    while match_len < max_ext && src[ref_pos + match_len] == src[ip + match_len] {
+                        match_len = match_len + 1;
+                    }
+                }
+
+                let lit_len: usize = ip - anchor;
+                let ml_base: usize = match_len - MINMATCH;
+
+                var lit_tok: usize = lit_len;
+                if lit_tok > 15 {
+                    lit_tok = 15;
+                }
+                var ml_tok: usize = ml_base;
+                if ml_tok > 15 {
+                    ml_tok = 15;
+                }
+
+                // Emit token byte.
+                if op >= dst_cap {
+                    return -3;
+                }
+                dst[op] = (((lit_tok << 4) | ml_tok) & 255) as u8;
+                op = op + 1;
+
+                // Emit extended literal length.
+                if lit_len >= 15 {
+                    var rem_lit: usize = lit_len - 15;
+                    while rem_lit >= 255 {
+                        if op >= dst_cap {
+                            return -3;
+                        }
+                        dst[op] = 255 as u8;
+                        op = op + 1;
+                        rem_lit = rem_lit - 255;
+                    }
+                    if op >= dst_cap {
+                        return -3;
+                    }
+                    dst[op] = (rem_lit & 255) as u8;
+                    op = op + 1;
+                }
+
+                // Bulk copy literals via @copy_slice.
+                if lit_len > dst_cap - op {
+                    return -3;
+                }
+                if lit_len > 0 {
+                    @copy_slice(inout dst, op, src, anchor, lit_len);
+                    op = op + lit_len;
+                }
+
+                // Emit 16-bit little-endian match offset.
+                if 2 > dst_cap - op {
+                    return -3;
+                }
+                let offset: usize = ip - ref_pos;
+                dst[op] = (offset & 255) as u8;
+                dst[op + 1] = ((offset >> 8) & 255) as u8;
+                op = op + 2;
+
+                // Emit extended match length.
+                if ml_base >= 15 {
+                    var rem_ml: usize = ml_base - 15;
+                    while rem_ml >= 255 {
+                        if op >= dst_cap {
+                            return -3;
+                        }
+                        dst[op] = 255 as u8;
+                        op = op + 1;
+                        rem_ml = rem_ml - 255;
+                    }
+                    if op >= dst_cap {
+                        return -3;
+                    }
+                    dst[op] = (rem_ml & 255) as u8;
+                    op = op + 1;
+                }
+
+                ip = ip + match_len;
+                anchor = ip;
+
+                if ip <= mf_limit && ip >= 2 {
+                    let h_prev: usize = hash4(read_u32_le(src, ip - 2));
+                    htable[h_prev] = (ip - 1) as u32;
+                }
+            }
+        }
+    }
+
+    // Emit final literals sequence (no offset, no match).
+    let last_lit: usize = slen - anchor;
+    var last_tok: usize = last_lit;
+    if last_tok > 15 {
+        last_tok = 15;
+    }
+
+    if op >= dst_cap {
+        return -3;
+    }
+    dst[op] = ((last_tok << 4) & 255) as u8;
+    op = op + 1;
+
+    if last_lit >= 15 {
+        var rem_last: usize = last_lit - 15;
+        while rem_last >= 255 {
+            if op >= dst_cap {
+                return -3;
+            }
+            dst[op] = 255 as u8;
+            op = op + 1;
+            rem_last = rem_last - 255;
+        }
+        if op >= dst_cap {
+            return -3;
+        }
+        dst[op] = (rem_last & 255) as u8;
+        op = op + 1;
+    }
+
+    if last_lit > dst_cap - op {
+        return -3;
+    }
+    if last_lit > 0 {
+        @copy_slice(inout dst, op, src, anchor, last_lit);
+        op = op + last_lit;
+    }
+
+    return op as i64;
+}
