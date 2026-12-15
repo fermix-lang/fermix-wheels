@@ -42,6 +42,10 @@
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix1 check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
 | [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、`@packed` 硬件描述符（`HwRingDesc`/`IdtGateDesc`）、`@offset_of`/`@alignof`、`raw(Mem)` 下 `static var`、受审计 `@asm`、`E4` 能力集别名与 `emit --lib` 原生 `FmxClosure` + 顶层 `type` 别名 | `fermix1 check`、`emit --lib` 头文件审计（`FmxClosure`/`FMX_PACKED`/`typedef`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan |
 | [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | 资源包 / 编码表 | 纯 Fermix 架构无关 `FMXPKG1` 只读资源包校验器（`O(log N)` TOC + IEEE CRC-32）与 `FMXENC1` Unicode 字形/编码表查找 + 严格 UTF-8 步进器，直接服务 `fermix-os#27` | `fermix1 check`、`emit --lib` 头文件审计、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan 联合 `pack_registry.py` 真实 `FMXPKG1` 镜像验证 |
+| [`wheels/fmx_str_fmt`](wheels/fmx_str_fmt/) | 文本 / 格式化 | 零堆分配字节切片检索/裁剪工具及防溢出十进制与十六进制整数格式化/解析器（`fmt_u64_dec`、`fmt_i64_dec`、`fmt_u64_hex`、`parse_*`） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`INT64_MIN`/`UINT64_MAX` 边界与溢出拦截） |
+| [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | 内存 / 分配器 | 零堆裸机对齐 `BumpArena`（支持作用域快照 `arena_mark`/`arena_restore`）与 64 槽世代 `SlabPool`（防双重释放与悬空句柄） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（对齐、OOM 与世代递增校验） |
+| [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | 集合 / 数据结构 | 零堆 64 槽开放定址哈希表 `HashMap64`（splitmix64 混合、墓碑复用与 FNV-1a 64 位字节切片散列） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（FNV-1a 向量、满表更新与墓碑压测） |
+| [`wheels/fmx_ini_toml`](wheels/fmx_ini_toml/) | 配置 / 解析器 | 零堆分配 INI 与 TOML 子集配置解析器（`[section]`、`key = value`、`#`/`;` 注释、引号转义、零拷贝 `IniSpan` 与 `bool`/`i64` 解码） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（段键检索 + 6 类畸形语法拦截） |
 
 ## FMXPKG 标准化打包与索引
 

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""End-to-end C23 ASan+UBSan verifier for fmx_ini_toml."""
+
+from __future__ import annotations
+
+import argparse
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+
+WHEEL_DIR = Path(__file__).resolve().parent
+FMX_SRC = WHEEL_DIR / "fmx_ini_toml.fmx"
+
+HOST_C_SOURCE = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "fmx_ini_toml_lib.h"
+
+static void check_lookup(
+    const char *doc,
+    const char *sec,
+    const char *key,
+    const char *expected,
+    uint32_t expected_quoted
+) {
+    IniSpan sp = {0};
+    int64_t rc = ini_get_value(
+        (const uint8_t *)doc,
+        strlen(doc),
+        (const uint8_t *)sec,
+        strlen(sec),
+        (const uint8_t *)key,
+        strlen(key),
+        &sp
+    );
+    assert(rc == 0);
+    assert(sp.quoted == expected_quoted);
+    assert(sp.len == strlen(expected));
+    assert(memcmp(doc + sp.start, expected, sp.len) == 0);
+}
+
+int main(void) {
+    const char *doc =
+        "# Root config\n"
+        "root_flag = true ; inline comment\n"
+        "\n"
+        "[package]\n"
+        "name = \"fmx_ini_toml\" # quoted string\n"
+        "port = 8080\n"
+        "offset = -42\n"
+        "\n"
+        "[capabilities]\n"
+        "freestanding = true\n"
+        "forbid_raw_ffi = false\n"
+        "note = \"hello \\\"world\\\"\"\n";
+
+    uint32_t count = 0;
+    assert(ini_validate((const uint8_t *)doc, strlen(doc), &count) == 0);
+    assert(count == 7);
+
+    check_lookup(doc, "", "root_flag", "true", 0);
+    check_lookup(doc, "package", "name", "fmx_ini_toml", 1);
+    check_lookup(doc, "package", "port", "8080", 0);
+    check_lookup(doc, "package", "offset", "-42", 0);
+    check_lookup(doc, "capabilities", "note", "hello \\\"world\\\"", 1);
+
+    // Typed decoders
+    IniSpan sp = {0};
+    uint32_t bval = 99;
+    int64_t ival = 0;
+    assert(
+        ini_get_value(
+            (const uint8_t *)doc, strlen(doc),
+            (const uint8_t *)"capabilities", 12,
+            (const uint8_t *)"freestanding", 12,
+            &sp
+        ) == 0
+    );
+    assert(ini_parse_bool((const uint8_t *)doc, strlen(doc), sp, &bval) == 0 && bval == 1);
+
+    assert(
+        ini_get_value(
+            (const uint8_t *)doc, strlen(doc),
+            (const uint8_t *)"capabilities", 12,
+            (const uint8_t *)"forbid_raw_ffi", 14,
+            &sp
+        ) == 0
+    );
+    assert(ini_parse_bool((const uint8_t *)doc, strlen(doc), sp, &bval) == 0 && bval == 0);
+
+    assert(
+        ini_get_value(
+            (const uint8_t *)doc, strlen(doc),
+            (const uint8_t *)"package", 7,
+            (const uint8_t *)"offset", 6,
+            &sp
+        ) == 0
+    );
+    assert(ini_parse_i64((const uint8_t *)doc, strlen(doc), sp, &ival) == 0 && ival == -42);
+
+    // Missing key
+    assert(
+        ini_get_value(
+            (const uint8_t *)doc, strlen(doc),
+            (const uint8_t *)"package", 7,
+            (const uint8_t *)"missing", 7,
+            &sp
+        ) == -1
+    );
+
+    // Adversarial syntax rejections
+    const char *bad_sec = "[unclosed\nk = 1\n";
+    const char *empty_sec = "[  ]\nk = 1\n";
+    const char *no_eq = "[s]\njust_a_key\n";
+    const char *empty_key = "[s]\n = 1\n";
+    const char *bad_quote = "[s]\nk = \"unterminated\n";
+    const char *trailing = "[s]\nk = \"ok\" garbage\n";
+
+    assert(ini_validate((const uint8_t *)bad_sec, strlen(bad_sec), &count) == -2);
+    assert(ini_validate((const uint8_t *)empty_sec, strlen(empty_sec), &count) == -2);
+    assert(ini_validate((const uint8_t *)no_eq, strlen(no_eq), &count) == -3);
+    assert(ini_validate((const uint8_t *)empty_key, strlen(empty_key), &count) == -4);
+    assert(ini_validate((const uint8_t *)bad_quote, strlen(bad_quote), &count) == -5);
+    assert(ini_validate((const uint8_t *)trailing, strlen(trailing), &count) == -6);
+
+    printf(
+        "[fmx_ini_toml] PASS: sections + quoted/unquoted values + bool/i64 + 6 syntax rejections"
+    );
+    return 0;
+}
+"""
+
+
+def run(cmd: list[str], cwd: Path) -> str:
+    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res.stdout.strip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify fmx_ini_toml wheel end-to-end.")
+    parser.add_argument("--fermix1", type=Path, required=True)
+    parser.add_argument("--runtime-dir", type=Path, required=True)
+    parser.add_argument("--cc", type=str, default="gcc")
+    args = parser.parse_args()
+
+    cc = shlex.split(args.cc)
+    with tempfile.TemporaryDirectory(prefix="fmx_ini_toml_") as td:
+        work = Path(td)
+        diag = work / "fmx_ini_toml.diag"
+        emit_prefix = work / "fmx_ini_toml_lib"
+
+        run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
+        run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
+
+        host_c = work / "host_c.c"
+        host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        host_bin = work / "host_c"
+        run(
+            [
+                *cc,
+                "-std=c23",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{work}",
+                f"-I{args.runtime_dir}",
+                str(host_c),
+                str(emit_prefix.with_suffix(".c")),
+                "-o",
+                str(host_bin),
+            ],
+            cwd=work,
+        )
+        print(run([str(host_bin)], cwd=work))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

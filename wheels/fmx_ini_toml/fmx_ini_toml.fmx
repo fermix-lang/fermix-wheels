@@ -1,0 +1,357 @@
+module fmx_ini_toml;
+
+// Pure-Fermix zero-alloc INI / TOML-subset configuration parser.
+// Supports [section] headers, key = value pairs, #/; comments, quoted strings,
+// zero-copy value spans, and typed bool / i64 decoders.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const INI_OK: i64 = 0;
+const INI_ERR_NOT_FOUND: i64 = -1;
+const INI_ERR_BAD_SECTION: i64 = -2;
+const INI_ERR_MISSING_EQ: i64 = -3;
+const INI_ERR_EMPTY_KEY: i64 = -4;
+const INI_ERR_UNCLOSED_QUOTE: i64 = -5;
+const INI_ERR_BAD_VALUE: i64 = -6;
+
+const I64_MAX_U64: u64 = 9223372036854775807;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_MOD_10: u64 = 5;
+
+pub frozen struct IniSpan {
+    start: u64,
+    len: u64,
+    quoted: u32,
+    reserved: u32,
+}
+
+@no_recursion
+fn is_hspace(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+@no_recursion
+fn slice_eq_range(src: [u8], start: usize, len: usize, target: [u8]) -> bool {
+    if len != target.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < len {
+        if src[start + i] != target[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+@no_recursion
+fn find_line_end(src: [u8], pos: usize) -> usize {
+    var i: usize = pos;
+    while i < src.len {
+        if src[i] == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return src.len;
+}
+
+@no_recursion
+fn skip_hspace(src: [u8], pos: usize, end: usize) -> usize {
+    var i: usize = pos;
+    while i < end {
+        if !is_hspace(src[i]) {
+            break;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+@no_recursion
+fn rtrim_hspace(src: [u8], start: usize, end: usize) -> usize {
+    var e: usize = end;
+    while e > start {
+        if !is_hspace(src[e - 1]) {
+            break;
+        }
+        e = e - 1;
+    }
+    return e;
+}
+
+@no_recursion
+fn parse_value_span(src: [u8], val_start: usize, line_end: usize, inout out_span: IniSpan) -> i64 {
+    let s: usize = skip_hspace(src, val_start, line_end);
+    if s >= line_end {
+        out_span.start = s as u64;
+        out_span.len = 0;
+        out_span.quoted = 0;
+        out_span.reserved = 0;
+        return INI_OK;
+    }
+    if src[s] == 34 {
+        // Double-quoted value with backslash escape support
+        var i: usize = s + 1;
+        var escaped: bool = false;
+        while i < line_end {
+            let b: u8 = src[i];
+            if escaped {
+                escaped = false;
+                i = i + 1;
+                continue;
+            }
+            if b == 92 {
+                escaped = true;
+                i = i + 1;
+                continue;
+            }
+            if b == 34 {
+                // Verify only whitespace or comment follows closing quote
+                let after: usize = skip_hspace(src, i + 1, line_end);
+                if after < line_end && src[after] != 35 && src[after] != 59 {
+                    return INI_ERR_BAD_VALUE;
+                }
+                out_span.start = (s + 1) as u64;
+                out_span.len = (i - (s + 1)) as u64;
+                out_span.quoted = 1;
+                out_span.reserved = 0;
+                return INI_OK;
+            }
+            i = i + 1;
+        }
+        return INI_ERR_UNCLOSED_QUOTE;
+    }
+    // Unquoted value: stop at inline # or ; comment, then rtrim
+    var end: usize = s;
+    while end < line_end {
+        let b: u8 = src[end];
+        if b == 35 || b == 59 {
+            break;
+        }
+        end = end + 1;
+    }
+    let trimmed_end: usize = rtrim_hspace(src, s, end);
+    out_span.start = s as u64;
+    out_span.len = (trimmed_end - s) as u64;
+    out_span.quoted = 0;
+    out_span.reserved = 0;
+    return INI_OK;
+}
+
+@no_recursion
+export "C" fn ini_validate(src: [u8], inout out_entries: u32) -> i64 {
+    var pos: usize = 0;
+    var entries: u32 = 0;
+    var dummy: IniSpan = IniSpan.{ start: 0, len: 0, quoted: 0, reserved: 0 };
+
+    while pos < src.len {
+        let line_end: usize = find_line_end(src, pos);
+        let s: usize = skip_hspace(src, pos, line_end);
+        if s < line_end {
+            let first: u8 = src[s];
+            if first == 35 || first == 59 {
+                // Comment line
+            } else if first == 91 {
+                // [section] header
+                var close_idx: usize = line_end;
+                var k: usize = s + 1;
+                while k < line_end {
+                    if src[k] == 93 {
+                        close_idx = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if close_idx >= line_end {
+                    return INI_ERR_BAD_SECTION;
+                }
+                let sec_s: usize = skip_hspace(src, s + 1, close_idx);
+                let sec_e: usize = rtrim_hspace(src, sec_s, close_idx);
+                if sec_e <= sec_s {
+                    return INI_ERR_BAD_SECTION;
+                }
+                let after: usize = skip_hspace(src, close_idx + 1, line_end);
+                if after < line_end && src[after] != 35 && src[after] != 59 {
+                    return INI_ERR_BAD_SECTION;
+                }
+            } else {
+                // key = value
+                var eq_idx: usize = line_end;
+                var k: usize = s;
+                while k < line_end {
+                    if src[k] == 61 {
+                        eq_idx = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if eq_idx >= line_end {
+                    return INI_ERR_MISSING_EQ;
+                }
+                let key_e: usize = rtrim_hspace(src, s, eq_idx);
+                if key_e <= s {
+                    return INI_ERR_EMPTY_KEY;
+                }
+                let rc: i64 = parse_value_span(src, eq_idx + 1, line_end, inout dummy);
+                if rc != INI_OK {
+                    return rc;
+                }
+                entries = entries + 1;
+            }
+        }
+        if line_end < src.len {
+            pos = line_end + 1;
+        } else {
+            pos = src.len;
+        }
+    }
+    out_entries = entries;
+    return INI_OK;
+}
+
+@no_recursion
+export "C" fn ini_get_value(src: [u8], section: [u8], key: [u8], inout out_span: IniSpan) -> i64 {
+    var pos: usize = 0;
+    var cur_sec_start: usize = 0;
+    var cur_sec_len: usize = 0;
+
+    while pos < src.len {
+        let line_end: usize = find_line_end(src, pos);
+        let s: usize = skip_hspace(src, pos, line_end);
+        if s < line_end {
+            let first: u8 = src[s];
+            if first == 35 || first == 59 {
+                // Comment
+            } else if first == 91 {
+                var close_idx: usize = line_end;
+                var k: usize = s + 1;
+                while k < line_end {
+                    if src[k] == 93 {
+                        close_idx = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if close_idx >= line_end {
+                    return INI_ERR_BAD_SECTION;
+                }
+                let sec_s: usize = skip_hspace(src, s + 1, close_idx);
+                let sec_e: usize = rtrim_hspace(src, sec_s, close_idx);
+                if sec_e <= sec_s {
+                    return INI_ERR_BAD_SECTION;
+                }
+                cur_sec_start = sec_s;
+                cur_sec_len = sec_e - sec_s;
+            } else {
+                var eq_idx: usize = line_end;
+                var k: usize = s;
+                while k < line_end {
+                    if src[k] == 61 {
+                        eq_idx = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if eq_idx >= line_end {
+                    return INI_ERR_MISSING_EQ;
+                }
+                let key_e: usize = rtrim_hspace(src, s, eq_idx);
+                if key_e <= s {
+                    return INI_ERR_EMPTY_KEY;
+                }
+                if slice_eq_range(src, cur_sec_start, cur_sec_len, section)
+                    && slice_eq_range(src, s, key_e - s, key)
+                {
+                    return parse_value_span(src, eq_idx + 1, line_end, inout out_span);
+                }
+            }
+        }
+        if line_end < src.len {
+            pos = line_end + 1;
+        } else {
+            pos = src.len;
+        }
+    }
+    return INI_ERR_NOT_FOUND;
+}
+
+@no_recursion
+export "C" fn ini_parse_bool(src: [u8], span: IniSpan, inout out_val: u32) -> i64 {
+    let start: usize = span.start as usize;
+    let len: usize = span.len as usize;
+    if start > src.len || len > (src.len - start) {
+        return INI_ERR_BAD_VALUE;
+    }
+    if len == 4
+        && src[start] == 116
+        && src[start + 1] == 114
+        && src[start + 2] == 117
+        && src[start + 3] == 101
+    {
+        out_val = 1;
+        return INI_OK;
+    }
+    if len == 5
+        && src[start] == 102
+        && src[start + 1] == 97
+        && src[start + 2] == 108
+        && src[start + 3] == 115
+        && src[start + 4] == 101
+    {
+        out_val = 0;
+        return INI_OK;
+    }
+    return INI_ERR_BAD_VALUE;
+}
+
+@no_recursion
+export "C" fn ini_parse_i64(src: [u8], span: IniSpan, inout out_val: i64) -> i64 {
+    let start: usize = span.start as usize;
+    let len: usize = span.len as usize;
+    if len == 0 || start > src.len || len > (src.len - start) {
+        return INI_ERR_BAD_VALUE;
+    }
+    var idx: usize = 0;
+    var neg: bool = false;
+    if src[start] == 45 {
+        neg = true;
+        idx = 1;
+    } else if src[start] == 43 {
+        idx = 1;
+    }
+    if idx >= len {
+        return INI_ERR_BAD_VALUE;
+    }
+    var acc: u64 = 0;
+    var limit: u64 = I64_MAX_U64;
+    if neg {
+        limit = (I64_MAX_U64 + 1);
+    }
+    while idx < len {
+        let b: u8 = src[start + idx];
+        if b < 48 || b > 57 {
+            return INI_ERR_BAD_VALUE;
+        }
+        let d: u64 = (b - 48) as u64;
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+            return INI_ERR_BAD_VALUE;
+        }
+        let next: u64 = acc * 10 + d;
+        if next > limit {
+            return INI_ERR_BAD_VALUE;
+        }
+        acc = next;
+        idx = idx + 1;
+    }
+    if neg {
+        if acc == (I64_MAX_U64 + 1) {
+            out_val = (-9223372036854775807) - 1;
+        } else {
+            out_val = -(acc as i64);
+        }
+    } else {
+        out_val = acc as i64;
+    }
+    return INI_OK;
+}
