@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_path"
+category = "filesystem"
+entry = "fmx_path.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc capability-safe freestanding path normalization, dirname/basename/ext, and traversal/NUL rejection"
+abi_header = "lib"

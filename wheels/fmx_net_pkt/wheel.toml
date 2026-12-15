@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_net_pkt"
+category = "networking"
+entry = "fmx_net_pkt.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding Ethernet II, ARP, IPv4, UDP, and TCP header parsers with RFC 1071 Internet checksum"
+abi_header = "lib"

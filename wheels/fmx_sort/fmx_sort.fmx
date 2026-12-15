@@ -1,0 +1,125 @@
+module fmx_sort;
+
+// Pure-Fermix zero-alloc freestanding in-place sorting and binary search:
+// iterative heapsort (O(N log N) worst-case, O(1) space), insertion sort,
+// is_sorted predicate, and overflow-safe binary search / lower_bound / upper_bound.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+@no_recursion
+export "C" fn is_sorted_i64(arr: [i64]) -> i64 {
+    if arr.len <= 1 {
+        return 1;
+    }
+    var i: usize = 1;
+    while i < arr.len {
+        if arr[i] < arr[i - 1] {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+@no_recursion
+export "C" fn sort_i64_insertion(inout arr: [i64]) -> i64 {
+    if arr.len <= 1 {
+        return 0;
+    }
+    var i: usize = 1;
+    while i < arr.len {
+        let key: i64 = arr[i];
+        var j: usize = i;
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1];
+            j = j - 1;
+        }
+        arr[j] = key;
+        i = i + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn sift_down(inout arr: [i64], start: usize, end: usize) {
+    var root: usize = start;
+    while root * 2 + 1 < end {
+        let left: usize = root * 2 + 1;
+        var swap_idx: usize = root;
+        if arr[swap_idx] < arr[left] {
+            swap_idx = left;
+        }
+        if left + 1 < end && arr[swap_idx] < arr[left + 1] {
+            swap_idx = left + 1;
+        }
+        if swap_idx == root {
+            return;
+        }
+        let tmp: i64 = arr[root];
+        arr[root] = arr[swap_idx];
+        arr[swap_idx] = tmp;
+        root = swap_idx;
+    }
+}
+
+@no_recursion
+export "C" fn sort_i64_heap(inout arr: [i64]) -> i64 {
+    let n: usize = arr.len;
+    if n <= 1 {
+        return 0;
+    }
+    // Build max-heap bottom-up
+    var start: usize = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(inout arr, start, n);
+    }
+    // Extract max elements to the tail
+    var end: usize = n;
+    while end > 1 {
+        end = end - 1;
+        let tmp: i64 = arr[end];
+        arr[end] = arr[0];
+        arr[0] = tmp;
+        sift_down(inout arr, 0, end);
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn lower_bound_i64(arr: [i64], target: i64) -> i64 {
+    var lo: usize = 0;
+    var hi: usize = arr.len;
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2;
+        if arr[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo as i64;
+}
+
+@no_recursion
+export "C" fn upper_bound_i64(arr: [i64], target: i64) -> i64 {
+    var lo: usize = 0;
+    var hi: usize = arr.len;
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2;
+        if arr[mid] <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo as i64;
+}
+
+@no_recursion
+export "C" fn bsearch_i64(arr: [i64], target: i64) -> i64 {
+    let idx: i64 = lower_bound_i64(arr, target);
+    if (idx as usize) < arr.len && arr[idx as usize] == target {
+        return idx;
+    }
+    return -1;
+}

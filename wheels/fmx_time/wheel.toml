@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_time"
+category = "time"
+entry = "fmx_time.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding UTC civil calendar conversion (Howard Hinnant, Y2038-safe i64) and RFC 3339 formatter/parser"
+abi_header = "lib"

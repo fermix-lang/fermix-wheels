@@ -1,0 +1,231 @@
+module fmx_time;
+
+// Pure-Fermix zero-alloc freestanding UTC civil calendar conversion
+// (Howard Hinnant days-from-civil / civil-from-days, leap years 1970-9999,
+// Y2038-safe i64) and RFC 3339 (YYYY-MM-DDTHH:MM:SSZ) formatter & parser.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const TIME_OK: i64 = 0;
+const TIME_ERR_BUF_SMALL: i64 = -1;
+const TIME_ERR_RANGE: i64 = -2;
+const TIME_ERR_SYNTAX: i64 = -3;
+
+// 9999-12-31T23:59:59Z in Unix seconds
+const MAX_UNIX_9999: i64 = 253402300799;
+
+pub frozen struct DateTimeUtc {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    weekday: u32,
+}
+
+@no_recursion
+fn is_leap_year_internal(y: i64) -> bool {
+    if y % 4 != 0 {
+        return false;
+    }
+    if y % 100 != 0 {
+        return true;
+    }
+    return y % 400 == 0;
+}
+
+@no_recursion
+export "C" fn time_is_leap_year(year: i64) -> i64 {
+    if is_leap_year_internal(year) {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn time_days_in_month(year: i64, month: u32) -> i64 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        return 31;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month == 2 {
+        if is_leap_year_internal(year) {
+            return 29;
+        }
+        return 28;
+    }
+    return -1;
+}
+
+// Howard Hinnant days_from_civil (days since 1970-01-01) for y in 1970..=9999.
+@no_recursion
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    var y: i64 = year;
+    let m: i64 = month as i64;
+    let d: i64 = day as i64;
+    if m <= 2 {
+        y = y - 1;
+    }
+    let era: i64 = y / 400;
+    let yoe: u64 = (y - era * 400) as u64;
+    var m_adj: u64 = 0;
+    if m > 2 {
+        m_adj = (m - 3) as u64;
+    } else {
+        m_adj = (m + 9) as u64;
+    }
+    let doy: u64 = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (doe as i64) - 719468;
+}
+
+@no_recursion
+export "C" fn time_from_unix(epoch_secs: i64, inout out_dt: DateTimeUtc) -> i64 {
+    if epoch_secs < 0 || epoch_secs > MAX_UNIX_9999 {
+        return TIME_ERR_RANGE;
+    }
+    let secs_u: u64 = epoch_secs as u64;
+    let days: u64 = secs_u / 86400;
+    let rem: u64 = secs_u % 86400;
+
+    // Howard Hinnant civil_from_days
+    let z: u64 = days + 719468;
+    let era: u64 = z / 146097;
+    let doe: u64 = z - era * 146097;
+    let yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = (yoe as i64) + (era as i64) * 400;
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: u64 = (5 * doy + 2) / 153;
+    let d: u64 = doy - (153 * mp + 2) / 5 + 1;
+    var m: u64 = 0;
+    if mp < 10 {
+        m = mp + 3;
+    } else {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+
+    out_dt.year = y;
+    out_dt.month = m as u32;
+    out_dt.day = d as u32;
+    out_dt.hour = (rem / 3600) as u32;
+    out_dt.minute = ((rem % 3600) / 60) as u32;
+    out_dt.second = (rem % 60) as u32;
+    // 1970-01-01 was Thursday (4); 0 = Sunday .. 6 = Saturday
+    out_dt.weekday = ((days + 4) % 7) as u32;
+    return TIME_OK;
+}
+
+@no_recursion
+export "C" fn time_to_unix(dt: DateTimeUtc, inout out_epoch: i64) -> i64 {
+    if dt.year < 1970 || dt.year > 9999 {
+        return TIME_ERR_RANGE;
+    }
+    if dt.month < 1 || dt.month > 12 {
+        return TIME_ERR_RANGE;
+    }
+    let dim: i64 = time_days_in_month(dt.year, dt.month);
+    if dt.day < 1 || (dt.day as i64) > dim {
+        return TIME_ERR_RANGE;
+    }
+    if dt.hour > 23 || dt.minute > 59 || dt.second > 59 {
+        return TIME_ERR_RANGE;
+    }
+    let days: i64 = days_from_civil(dt.year, dt.month, dt.day);
+    let secs: i64 = days * 86400 + (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64);
+    out_epoch = secs;
+    return TIME_OK;
+}
+
+@no_recursion
+fn write_2digits(val: u32, inout dst: [u8], off: usize) {
+    dst[off] = (48 + (val / 10)) as u8;
+    dst[off + 1] = (48 + (val % 10)) as u8;
+}
+
+@no_recursion
+export "C" fn time_format_rfc3339(epoch_secs: i64, inout dst: [u8]) -> i64 {
+    if dst.len < 20 {
+        return TIME_ERR_BUF_SMALL;
+    }
+    var dt: DateTimeUtc = DateTimeUtc.{
+        year: 0,
+        month: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        weekday: 0,
+    };
+    let rc: i64 = time_from_unix(epoch_secs, inout dt);
+    if rc != TIME_OK {
+        return rc;
+    }
+    let y: u32 = dt.year as u32;
+    dst[0] = (48 + (y / 1000)) as u8;
+    dst[1] = (48 + ((y / 100) % 10)) as u8;
+    dst[2] = (48 + ((y / 10) % 10)) as u8;
+    dst[3] = (48 + (y % 10)) as u8;
+    dst[4] = 45; // '-'
+    write_2digits(dt.month, inout dst, 5);
+    dst[7] = 45; // '-'
+    write_2digits(dt.day, inout dst, 8);
+    dst[10] = 84; // 'T'
+    write_2digits(dt.hour, inout dst, 11);
+    dst[13] = 58; // ':'
+    write_2digits(dt.minute, inout dst, 14);
+    dst[16] = 58; // ':'
+    write_2digits(dt.second, inout dst, 17);
+    dst[19] = 90; // 'Z'
+    return 20;
+}
+
+@no_recursion
+fn parse_2digits(src: [u8], off: usize) -> i64 {
+    let b0: u8 = src[off];
+    let b1: u8 = src[off + 1];
+    if b0 < 48 || b0 > 57 || b1 < 48 || b1 > 57 {
+        return -1;
+    }
+    return ((b0 - 48) as i64) * 10 + ((b1 - 48) as i64);
+}
+
+@no_recursion
+export "C" fn time_parse_rfc3339(src: [u8], inout out_epoch: i64) -> i64 {
+    if src.len != 20 {
+        return TIME_ERR_SYNTAX;
+    }
+    if src[4] != 45 || src[7] != 45 || src[13] != 58 || src[16] != 58 {
+        return TIME_ERR_SYNTAX;
+    }
+    if src[10] != 84 && src[10] != 116 {
+        return TIME_ERR_SYNTAX;
+    }
+    if src[19] != 90 && src[19] != 122 {
+        return TIME_ERR_SYNTAX;
+    }
+    let y_hi: i64 = parse_2digits(src, 0);
+    let y_lo: i64 = parse_2digits(src, 2);
+    let mo: i64 = parse_2digits(src, 5);
+    let dy: i64 = parse_2digits(src, 8);
+    let hr: i64 = parse_2digits(src, 11);
+    let mi: i64 = parse_2digits(src, 14);
+    let sc: i64 = parse_2digits(src, 17);
+    if y_hi < 0 || y_lo < 0 || mo < 0 || dy < 0 || hr < 0 || mi < 0 || sc < 0 {
+        return TIME_ERR_SYNTAX;
+    }
+    let dt: DateTimeUtc = DateTimeUtc.{
+        year: y_hi * 100 + y_lo,
+        month: mo as u32,
+        day: dy as u32,
+        hour: hr as u32,
+        minute: mi as u32,
+        second: sc as u32,
+        weekday: 0,
+    };
+    return time_to_unix(dt, inout out_epoch);
+}
