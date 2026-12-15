@@ -103,6 +103,9 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
         self.assertIn("fmx_xxhash", names)
         self.assertIn("fmx_bitset", names)
         self.assertIn("fmx_url", names)
+        self.assertIn("fmx_dsp_filter", names)
+        self.assertIn("fmx_axi_stream", names)
+        self.assertIn("fmx_pid_fixed", names)
         sync_pkg = next(p for p in pkgs if p.name == "fmx_baremetal_sync")
         self.assertEqual(sync_pkg.using, ("Asm", "Mem"))
         self.assertTrue(sync_pkg.forbid_raw_ffi)
@@ -156,7 +159,7 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             manifest_b = pr.pack_registry(root=ROOT, out_dir=dist_b)
 
             self.assertEqual(manifest_a, manifest_b)
-            self.assertGreaterEqual(manifest_a["package_count"], 39)
+            self.assertGreaterEqual(manifest_a["package_count"], 42)
             self.assertEqual(manifest_a["container"]["magic"], "FMXPKG1\\0")
             self.assertEqual(manifest_a["container"]["payload_alignment"], 8)
             self.assertEqual(manifest_a["container"]["checksum"], "crc32-ieee")

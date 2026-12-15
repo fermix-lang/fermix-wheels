@@ -1,0 +1,422 @@
+module fmx_dsp_filter;
+
+// Pure-Fermix freestanding Q15/Q31 fixed-point FIR & IIR biquad DSP filter kernels.
+// Designed for FPGA/HLS synthesis and bare-metal DSP pipelines:
+// - Zero heap allocation, zero raw(FFI), freestanding C99/C23 compatible.
+// - Explicit saturating arithmetic via @sat_mul / @sat_add / @sat_clamp.
+// - Static loop trip-count bounds via `loop(max = N)` for HLS pipelining & WCET.
+
+const MAX_FIR_TAPS: usize = 64;
+const MAX_BLOCK_SAMPLES: usize = 1024;
+const MAX_POST_SHIFT: u32 = 8;
+
+const Q15_MIN: i64 = -32768;
+const Q15_MAX: i64 = 32767;
+const Q15_HALF: i64 = 16384;
+
+const Q31_MIN: i64 = -2147483648;
+const Q31_MAX: i64 = 2147483647;
+const Q31_HALF: i64 = 1073741824;
+
+const OK: i64 = 0;
+const ERR_INVALID_TAPS: i64 = -1;
+const ERR_LEN_MISMATCH: i64 = -2;
+const ERR_INVALID_SHIFT: i64 = -3;
+const ERR_BLOCK_TOO_LARGE: i64 = -4;
+
+pub frozen struct FirQ15State {
+    delay: [i16; 64],
+    coeffs: [i16; 64],
+    taps: u32,
+    head: u32,
+}
+
+pub frozen struct FirQ31State {
+    delay: [i32; 64],
+    coeffs: [i32; 64],
+    taps: u32,
+    head: u32,
+}
+
+// Direct Form I Q15 biquad:
+// y[n] = ((b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]) * 2^post_shift) >> 15
+pub frozen struct BiquadQ15State {
+    b0: i16,
+    b1: i16,
+    b2: i16,
+    a1: i16,
+    a2: i16,
+    post_shift: u16,
+    x1: i16,
+    x2: i16,
+    y1: i16,
+    y2: i16,
+}
+
+// Direct Form I Q31 biquad:
+// y[n] = ((b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]) * 2^post_shift) >> 31
+pub frozen struct BiquadQ31State {
+    b0: i32,
+    b1: i32,
+    b2: i32,
+    a1: i32,
+    a2: i32,
+    post_shift: u32,
+    x1: i32,
+    x2: i32,
+    y1: i32,
+    y2: i32,
+}
+
+@no_recursion
+fn q15_sat_from_i64(v: i64) -> i16 {
+    return @sat_clamp.[i64](v, Q15_MIN, Q15_MAX) as i16;
+}
+
+@no_recursion
+fn q31_sat_from_i64(v: i64) -> i32 {
+    return @sat_clamp.[i64](v, Q31_MIN, Q31_MAX) as i32;
+}
+
+@no_recursion
+fn pow2_scale(shift: u32) -> i64 {
+    var s: u32 = shift;
+    if s > MAX_POST_SHIFT {
+        s = MAX_POST_SHIFT;
+    }
+    return (1 as i64) << (s as i64);
+}
+
+@no_recursion
+fn q15_round_shift(acc: i64) -> i16 {
+    let rounded: i64 = @sat_add.[i64](acc, Q15_HALF);
+    return q15_sat_from_i64(rounded >> 15);
+}
+
+@no_recursion
+fn q31_round_shift(acc: i64) -> i32 {
+    let rounded: i64 = @sat_add.[i64](acc, Q31_HALF);
+    return q31_sat_from_i64(rounded >> 31);
+}
+
+@no_recursion
+export "C" fn dsp_q15_add_sat(a: i16, b: i16) -> i16 {
+    return @sat_add.[i16](a, b);
+}
+
+@no_recursion
+export "C" fn dsp_q15_mul_sat(a: i16, b: i16) -> i16 {
+    let prod: i64 = @sat_mul.[i64](a as i64, b as i64);
+    return q15_round_shift(prod);
+}
+
+@no_recursion
+export "C" fn dsp_q31_add_sat(a: i32, b: i32) -> i32 {
+    return @sat_add.[i32](a, b);
+}
+
+@no_recursion
+export "C" fn dsp_q31_mul_sat(a: i32, b: i32) -> i32 {
+    let prod: i64 = @sat_mul.[i64](a as i64, b as i64);
+    return q31_round_shift(prod);
+}
+
+@no_recursion
+export "C" fn dsp_fir_q15_init(inout st: FirQ15State, coeffs: [i16]) -> i64 {
+    if coeffs.len == 0 || coeffs.len > MAX_FIR_TAPS {
+        return ERR_INVALID_TAPS;
+    }
+    st = FirQ15State.{
+        delay: @zeroed(),
+        coeffs: @zeroed(),
+        taps: coeffs.len as u32,
+        head: 0,
+    };
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= coeffs.len {
+            break;
+        }
+        st.coeffs[i] = coeffs[i];
+        i += 1;
+    }
+    return OK;
+}
+
+@no_recursion
+export "C" fn dsp_fir_q15_reset(inout st: FirQ15State) {
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= MAX_FIR_TAPS {
+            break;
+        }
+        st.delay[i] = 0;
+        i += 1;
+    }
+    st.head = 0;
+}
+
+@no_recursion
+export "C" fn dsp_fir_q15_step(inout st: FirQ15State, x: i16) -> i16 {
+    if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
+        return 0;
+    }
+    let taps: u32 = st.taps;
+    let wr: usize = (st.head as usize) & 63;
+    st.delay[wr] = x;
+
+    var acc: i64 = 0;
+    var k: u32 = 0;
+    var idx: u32 = wr as u32;
+    loop(max = 64) {
+        if k >= taps {
+            break;
+        }
+        let s: i64 = st.delay[(idx as usize) & 63] as i64;
+        let c: i64 = st.coeffs[(k as usize) & 63] as i64;
+        let prod: i64 = @sat_mul.[i64](s, c);
+        acc = @sat_add.[i64](acc, prod);
+        idx = (idx + 63) & 63;
+        k += 1;
+    }
+
+    st.head = ((wr as u32) + 1) & 63;
+    return q15_round_shift(acc);
+}
+
+@no_recursion
+export "C" fn dsp_fir_q15_block(inout st: FirQ15State, input: [i16], inout output: [i16]) -> i64 {
+    if input.len != output.len {
+        return ERR_LEN_MISMATCH;
+    }
+    if input.len > MAX_BLOCK_SAMPLES {
+        return ERR_BLOCK_TOO_LARGE;
+    }
+    if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
+        return ERR_INVALID_TAPS;
+    }
+    var n: usize = 0;
+    loop(max = 1024) {
+        if n >= input.len {
+            break;
+        }
+        output[n] = dsp_fir_q15_step(inout st, input[n]);
+        n += 1;
+    }
+    return n as i64;
+}
+
+@no_recursion
+export "C" fn dsp_fir_q31_init(inout st: FirQ31State, coeffs: [i32]) -> i64 {
+    if coeffs.len == 0 || coeffs.len > MAX_FIR_TAPS {
+        return ERR_INVALID_TAPS;
+    }
+    st = FirQ31State.{
+        delay: @zeroed(),
+        coeffs: @zeroed(),
+        taps: coeffs.len as u32,
+        head: 0,
+    };
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= coeffs.len {
+            break;
+        }
+        st.coeffs[i] = coeffs[i];
+        i += 1;
+    }
+    return OK;
+}
+
+@no_recursion
+export "C" fn dsp_fir_q31_reset(inout st: FirQ31State) {
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= MAX_FIR_TAPS {
+            break;
+        }
+        st.delay[i] = 0;
+        i += 1;
+    }
+    st.head = 0;
+}
+
+@no_recursion
+export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 {
+    if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
+        return 0;
+    }
+    let taps: u32 = st.taps;
+    let wr: usize = (st.head as usize) & 63;
+    st.delay[wr] = x;
+
+    var acc: i64 = 0;
+    var k: u32 = 0;
+    var idx: u32 = wr as u32;
+    loop(max = 64) {
+        if k >= taps {
+            break;
+        }
+        let s: i64 = st.delay[(idx as usize) & 63] as i64;
+        let c: i64 = st.coeffs[(k as usize) & 63] as i64;
+        let prod: i64 = @sat_mul.[i64](s, c);
+        acc = @sat_add.[i64](acc, prod);
+        idx = (idx + 63) & 63;
+        k += 1;
+    }
+
+    st.head = ((wr as u32) + 1) & 63;
+    return q31_round_shift(acc);
+}
+
+@no_recursion
+export "C" fn dsp_fir_q31_block(inout st: FirQ31State, input: [i32], inout output: [i32]) -> i64 {
+    if input.len != output.len {
+        return ERR_LEN_MISMATCH;
+    }
+    if input.len > MAX_BLOCK_SAMPLES {
+        return ERR_BLOCK_TOO_LARGE;
+    }
+    if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
+        return ERR_INVALID_TAPS;
+    }
+    var n: usize = 0;
+    loop(max = 1024) {
+        if n >= input.len {
+            break;
+        }
+        output[n] = dsp_fir_q31_step(inout st, input[n]);
+        n += 1;
+    }
+    return n as i64;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q15_init(
+    inout st: BiquadQ15State,
+    b0: i16,
+    b1: i16,
+    b2: i16,
+    a1: i16,
+    a2: i16,
+    post_shift: u16,
+) -> i64 {
+    if (post_shift as u32) > MAX_POST_SHIFT {
+        return ERR_INVALID_SHIFT;
+    }
+    st = BiquadQ15State.{
+        b0: b0,
+        b1: b1,
+        b2: b2,
+        a1: a1,
+        a2: a2,
+        post_shift: post_shift,
+        x1: 0,
+        x2: 0,
+        y1: 0,
+        y2: 0,
+    };
+    return OK;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q15_step(inout st: BiquadQ15State, x: i16) -> i16 {
+    var acc: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b1 as i64, st.x1 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b2 as i64, st.x2 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a1 as i64, st.y1 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a2 as i64, st.y2 as i64));
+
+    let scaled: i64 = @sat_mul.[i64](acc, pow2_scale(st.post_shift as u32));
+    let y: i16 = q15_round_shift(scaled);
+
+    st.x2 = st.x1;
+    st.x1 = x;
+    st.y2 = st.y1;
+    st.y1 = y;
+    return y;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q15_block(inout st: BiquadQ15State, input: [i16], inout output: [i16]) -> i64 {
+    if input.len != output.len {
+        return ERR_LEN_MISMATCH;
+    }
+    if input.len > MAX_BLOCK_SAMPLES {
+        return ERR_BLOCK_TOO_LARGE;
+    }
+    var n: usize = 0;
+    loop(max = 1024) {
+        if n >= input.len {
+            break;
+        }
+        output[n] = dsp_biquad_q15_step(inout st, input[n]);
+        n += 1;
+    }
+    return n as i64;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q31_init(
+    inout st: BiquadQ31State,
+    b0: i32,
+    b1: i32,
+    b2: i32,
+    a1: i32,
+    a2: i32,
+    post_shift: u32,
+) -> i64 {
+    if post_shift > MAX_POST_SHIFT {
+        return ERR_INVALID_SHIFT;
+    }
+    st = BiquadQ31State.{
+        b0: b0,
+        b1: b1,
+        b2: b2,
+        a1: a1,
+        a2: a2,
+        post_shift: post_shift,
+        x1: 0,
+        x2: 0,
+        y1: 0,
+        y2: 0,
+    };
+    return OK;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q31_step(inout st: BiquadQ31State, x: i32) -> i32 {
+    var acc: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b1 as i64, st.x1 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b2 as i64, st.x2 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a1 as i64, st.y1 as i64));
+    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a2 as i64, st.y2 as i64));
+
+    let scaled: i64 = @sat_mul.[i64](acc, pow2_scale(st.post_shift));
+    let y: i32 = q31_round_shift(scaled);
+
+    st.x2 = st.x1;
+    st.x1 = x;
+    st.y2 = st.y1;
+    st.y1 = y;
+    return y;
+}
+
+@no_recursion
+export "C" fn dsp_biquad_q31_block(inout st: BiquadQ31State, input: [i32], inout output: [i32]) -> i64 {
+    if input.len != output.len {
+        return ERR_LEN_MISMATCH;
+    }
+    if input.len > MAX_BLOCK_SAMPLES {
+        return ERR_BLOCK_TOO_LARGE;
+    }
+    var n: usize = 0;
+    loop(max = 1024) {
+        if n >= input.len {
+            break;
+        }
+        output[n] = dsp_biquad_q31_step(inout st, input[n]);
+        n += 1;
+    }
+    return n as i64;
+}

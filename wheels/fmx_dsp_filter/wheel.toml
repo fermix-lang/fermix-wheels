@@ -1,0 +1,9 @@
+[wheel]
+name = "fmx_dsp_filter"
+category = "dsp"
+entry = "fmx_dsp_filter.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Freestanding HLS-compatible Q15/Q31 fixed-point FIR and IIR biquad filter kernels using @sat_mul/@sat_add and bounded loop(max = N)"
+abi_header = "lib"
+c_stds = ["c99", "c23"]

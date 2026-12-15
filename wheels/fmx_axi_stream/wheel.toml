@@ -1,0 +1,9 @@
+[wheel]
+name = "fmx_axi_stream"
+category = "fpga"
+entry = "fmx_axi_stream.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Freestanding HLS-compatible AXI4-Stream @packed beat/frame framing, TLAST/TKEEP packing, and bounded zero-alloc FIFO/skid-buffer helpers"
+abi_header = "lib"
+c_stds = ["c99", "c23"]

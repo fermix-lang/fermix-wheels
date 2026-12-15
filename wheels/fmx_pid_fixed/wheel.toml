@@ -1,0 +1,9 @@
+[wheel]
+name = "fmx_pid_fixed"
+category = "control"
+entry = "fmx_pid_fixed.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Freestanding HLS-compatible saturating anti-windup Q16.16 fixed-point PID controller with bump-less mode switch and derivative-on-measurement"
+abi_header = "lib"
+c_stds = ["c99", "c23"]

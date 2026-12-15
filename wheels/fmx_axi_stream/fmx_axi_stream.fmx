@@ -1,0 +1,435 @@
+module fmx_axi_stream;
+
+// Pure-Fermix freestanding AXI4-Stream (AMBA 4 AXI4-Stream) beat/frame codec,
+// TLAST/TKEEP packing, bounded zero-alloc FIFO, and 2-register skid buffer.
+// - `@packed frozen struct` wire/RTL-aligned descriptors (15B beat, 11B header).
+// - Zero heap allocation, zero raw(FFI), `@no_recursion`, bounded `loop(max = N)`.
+
+const AXIS_FLAG_TLAST: u8 = 1;
+const AXIS_FLAG_TVALID: u8 = 2;
+
+const AXIS_FIFO_CAP: u32 = 32;
+const AXIS_MAX_BEATS: usize = 64;
+const AXIS_MAX_BYTES: usize = 512;
+
+const OK: i64 = 0;
+const ERR_FULL: i64 = -1;
+const ERR_EMPTY: i64 = -2;
+const ERR_BUF_TOO_SMALL: i64 = -3;
+const ERR_INVALID_TKEEP: i64 = -4;
+const ERR_MISSING_TLAST: i64 = -5;
+const ERR_INVALID_BEAT: i64 = -6;
+const ERR_TRAILING_BEAT: i64 = -7;
+const ERR_FRAME_TOO_LARGE: i64 = -8;
+
+@packed
+pub frozen struct AxisBeat64 {
+    tdata: u64,
+    tkeep: u8,
+    tstrb: u8,
+    tid: u8,
+    tdest: u8,
+    tuser: u16,
+    flags: u8,
+}
+
+@packed
+pub frozen struct AxisFrameHeader {
+    frame_bytes: u32,
+    beat_count: u16,
+    tid: u8,
+    tdest: u8,
+    tuser: u16,
+    flags: u8,
+}
+
+pub frozen struct AxisFifo32 {
+    slots: [AxisBeat64; 32],
+    head: u32,
+    tail: u32,
+    count: u32,
+    dropped: u32,
+}
+
+pub frozen struct AxisSkidBuf {
+    out_reg: AxisBeat64,
+    skid_reg: AxisBeat64,
+    out_valid: u8,
+    skid_valid: u8,
+}
+
+const BEAT_FLAGS_OFF: usize = @offset_of(AxisBeat64, flags);
+
+@no_recursion
+fn zero_beat() -> AxisBeat64 {
+    return AxisBeat64.{
+        tdata: 0,
+        tkeep: 0,
+        tstrb: 0,
+        tid: 0,
+        tdest: 0,
+        tuser: 0,
+        flags: 0,
+    };
+}
+
+@no_recursion
+export "C" fn axis_beat_size() -> u64 {
+    return sizeof(AxisBeat64);
+}
+
+@no_recursion
+export "C" fn axis_frame_hdr_size() -> u64 {
+    return sizeof(AxisFrameHeader);
+}
+
+@no_recursion
+export "C" fn axis_beat_flags_offset() -> u64 {
+    return BEAT_FLAGS_OFF as u64;
+}
+
+@no_recursion
+export "C" fn axis_tkeep_for_len(n: u32) -> u8 {
+    if n == 0 {
+        return 0;
+    }
+    if n >= 8 {
+        return 255;
+    }
+    return (((1 as u32) << n) - 1) as u8;
+}
+
+@no_recursion
+export "C" fn axis_tkeep_popcount(tkeep: u8) -> u32 {
+    var cnt: u32 = 0;
+    var i: u32 = 0;
+    loop(max = 8) {
+        if i >= 8 {
+            break;
+        }
+        if (((tkeep as u32) >> i) & 1) != 0 {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    return cnt;
+}
+
+@no_recursion
+export "C" fn axis_tkeep_is_contiguous(tkeep: u8) -> i64 {
+    let m: u32 = tkeep as u32;
+    if (m & (m + 1)) == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn axis_beat_is_last(b: AxisBeat64) -> i64 {
+    if (b.flags & AXIS_FLAG_TLAST) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn axis_beat_is_valid(b: AxisBeat64) -> i64 {
+    if (b.flags & AXIS_FLAG_TVALID) != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn axis_pack_frame(
+    payload: [u8],
+    tid: u8,
+    tdest: u8,
+    tuser: u16,
+    inout beats: [AxisBeat64],
+    inout hdr: AxisFrameHeader,
+) -> i64 {
+    if payload.len > AXIS_MAX_BYTES {
+        return ERR_FRAME_TOO_LARGE;
+    }
+    var needed_beats: usize = 1;
+    if payload.len > 0 {
+        needed_beats = (payload.len + 7) / 8;
+    }
+    if needed_beats > AXIS_MAX_BEATS {
+        return ERR_FRAME_TOO_LARGE;
+    }
+    if beats.len < needed_beats {
+        return ERR_BUF_TOO_SMALL;
+    }
+
+    var bi: usize = 0;
+    loop(max = 64) {
+        if bi >= needed_beats {
+            break;
+        }
+        let base: usize = bi * 8;
+        var word: u64 = 0;
+        var lane: usize = 0;
+        var valid_bytes: u32 = 0;
+        loop(max = 8) {
+            if lane >= 8 {
+                break;
+            }
+            if base + lane < payload.len {
+                let bval: u64 = payload[base + lane] as u64;
+                word = word | (bval << ((lane * 8) as u64));
+                valid_bytes += 1;
+            }
+            lane += 1;
+        }
+        let keep: u8 = axis_tkeep_for_len(valid_bytes);
+        var fl: u8 = AXIS_FLAG_TVALID;
+        if bi + 1 == needed_beats {
+            fl = fl | AXIS_FLAG_TLAST;
+        }
+        beats[bi] = AxisBeat64.{
+            tdata: word,
+            tkeep: keep,
+            tstrb: keep,
+            tid: tid,
+            tdest: tdest,
+            tuser: tuser,
+            flags: fl,
+        };
+        bi += 1;
+    }
+
+    hdr = AxisFrameHeader.{
+        frame_bytes: payload.len as u32,
+        beat_count: needed_beats as u16,
+        tid: tid,
+        tdest: tdest,
+        tuser: tuser,
+        flags: AXIS_FLAG_TVALID | AXIS_FLAG_TLAST,
+    };
+    return needed_beats as i64;
+}
+
+@no_recursion
+export "C" fn axis_unpack_frame(
+    beats: [AxisBeat64],
+    inout out_buf: [u8],
+    inout out_len: u64,
+) -> i64 {
+    if beats.len == 0 {
+        return ERR_EMPTY;
+    }
+    if beats.len > AXIS_MAX_BEATS {
+        return ERR_FRAME_TOO_LARGE;
+    }
+
+    var written: usize = 0;
+    var bi: usize = 0;
+    var saw_last: u8 = 0;
+    loop(max = 64) {
+        if bi >= beats.len {
+            break;
+        }
+        if saw_last != 0 {
+            return ERR_TRAILING_BEAT;
+        }
+        let beat: AxisBeat64 = beats[bi];
+        if (beat.flags & AXIS_FLAG_TVALID) == 0 {
+            return ERR_INVALID_BEAT;
+        }
+        if axis_tkeep_is_contiguous(beat.tkeep) == 0 {
+            return ERR_INVALID_TKEEP;
+        }
+        let is_last: u8 = beat.flags & AXIS_FLAG_TLAST;
+        if is_last == 0 && beat.tkeep != 255 {
+            return ERR_INVALID_TKEEP;
+        }
+        let nbytes: usize = axis_tkeep_popcount(beat.tkeep) as usize;
+        if written + nbytes > out_buf.len {
+            return ERR_BUF_TOO_SMALL;
+        }
+        var lane: usize = 0;
+        loop(max = 8) {
+            if lane >= nbytes {
+                break;
+            }
+            let shift: u64 = (lane * 8) as u64;
+            out_buf[written + lane] = ((beat.tdata >> shift) & 255) as u8;
+            lane += 1;
+        }
+        written += nbytes;
+        if is_last != 0 {
+            saw_last = 1;
+        }
+        bi += 1;
+    }
+
+    if saw_last == 0 {
+        return ERR_MISSING_TLAST;
+    }
+    out_len = written as u64;
+    return bi as i64;
+}
+
+@no_recursion
+export "C" fn axis_fifo_init(inout q: AxisFifo32) {
+    let zb: AxisBeat64 = zero_beat();
+    var i: usize = 0;
+    loop(max = 32) {
+        if i >= 32 {
+            break;
+        }
+        q.slots[i] = zb;
+        i += 1;
+    }
+    q.head = 0;
+    q.tail = 0;
+    q.count = 0;
+    q.dropped = 0;
+}
+
+@no_recursion
+export "C" fn axis_fifo_len(q: AxisFifo32) -> u32 {
+    if q.count > AXIS_FIFO_CAP {
+        return AXIS_FIFO_CAP;
+    }
+    return q.count;
+}
+
+@no_recursion
+export "C" fn axis_fifo_free(q: AxisFifo32) -> u32 {
+    if q.count >= AXIS_FIFO_CAP {
+        return 0;
+    }
+    return AXIS_FIFO_CAP - q.count;
+}
+
+@no_recursion
+export "C" fn axis_fifo_push(inout q: AxisFifo32, beat: AxisBeat64) -> i64 {
+    if q.count >= AXIS_FIFO_CAP {
+        q.dropped += 1;
+        return ERR_FULL;
+    }
+    let idx: usize = (q.tail as usize) & 31;
+    q.slots[idx] = beat;
+    q.tail = (q.tail + 1) & 31;
+    q.count += 1;
+    return OK;
+}
+
+@no_recursion
+export "C" fn axis_fifo_pop(inout q: AxisFifo32, inout out_beat: AxisBeat64) -> i64 {
+    if q.count == 0 {
+        return ERR_EMPTY;
+    }
+    let idx: usize = (q.head as usize) & 31;
+    out_beat = q.slots[idx];
+    q.head = (q.head + 1) & 31;
+    q.count -= 1;
+    return OK;
+}
+
+@no_recursion
+export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisBeat64]) -> i64 {
+    var drained: usize = 0;
+    var found_last: u8 = 0;
+    loop(max = 32) {
+        if q.count == 0 {
+            break;
+        }
+        if drained >= out_beats.len {
+            return ERR_BUF_TOO_SMALL;
+        }
+        var b: AxisBeat64 = zero_beat();
+        let rc: i64 = axis_fifo_pop(inout q, inout b);
+        if rc != OK {
+            return rc;
+        }
+        out_beats[drained] = b;
+        drained += 1;
+        if (b.flags & AXIS_FLAG_TLAST) != 0 {
+            found_last = 1;
+            break;
+        }
+    }
+    if drained == 0 {
+        return ERR_EMPTY;
+    }
+    if found_last == 0 {
+        return ERR_MISSING_TLAST;
+    }
+    return drained as i64;
+}
+
+@no_recursion
+export "C" fn axis_skid_init(inout sb: AxisSkidBuf) {
+    let zb: AxisBeat64 = zero_beat();
+    sb = AxisSkidBuf.{
+        out_reg: zb,
+        skid_reg: zb,
+        out_valid: 0,
+        skid_valid: 0,
+    };
+}
+
+@no_recursion
+export "C" fn axis_skid_in_ready(sb: AxisSkidBuf) -> i64 {
+    if sb.skid_valid == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn axis_skid_out_valid(sb: AxisSkidBuf) -> i64 {
+    if sb.out_valid != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// Simulates one clock cycle of a 2-register AXI4-Stream skid buffer.
+// Returns bitmask: bit 0 = input accepted, bit 1 = output emitted into out_beat.
+@no_recursion
+export "C" fn axis_skid_step(
+    inout sb: AxisSkidBuf,
+    in_valid: u8,
+    in_beat: AxisBeat64,
+    out_ready: u8,
+    inout out_beat: AxisBeat64,
+) -> i64 {
+    var res: i64 = 0;
+    var accept_in: u8 = 0;
+    if in_valid != 0 && sb.skid_valid == 0 {
+        accept_in = 1;
+    }
+    var fire_out: u8 = 0;
+    if sb.out_valid != 0 && out_ready != 0 {
+        fire_out = 1;
+    }
+
+    if fire_out != 0 {
+        out_beat = sb.out_reg;
+        res = res | 2;
+        if sb.skid_valid != 0 {
+            sb.out_reg = sb.skid_reg;
+            sb.out_valid = 1;
+            sb.skid_valid = 0;
+        } else {
+            sb.out_valid = 0;
+        }
+    }
+
+    if accept_in != 0 {
+        res = res | 1;
+        if sb.out_valid == 0 {
+            sb.out_reg = in_beat;
+            sb.out_valid = 1;
+        } else {
+            sb.skid_reg = in_beat;
+            sb.skid_valid = 1;
+        }
+    }
+    return res;
+}
