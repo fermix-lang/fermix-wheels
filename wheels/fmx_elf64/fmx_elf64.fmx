@@ -69,33 +69,38 @@ pub resilient struct Elf64Parser {
     seg_align: [u64; 16],
 }
 
-fn read_u8(p: Elf64Parser, off: i64) -> u64 {
+@flatten
+fn read_u8(in p: Elf64Parser, off: i64) -> u64 {
     if off < 0 || off >= p.img_len || off >= MAX_IMAGE_BYTES {
         return 0;
     }
     return p.buf[off] as u64;
 }
 
-fn read_u16_le(p: Elf64Parser, off: i64) -> u64 {
-    let b0: u64 = read_u8(p, off);
-    let b1: u64 = read_u8(p, off + 1);
+@flatten
+fn read_u16_le(in p: Elf64Parser, off: i64) -> u64 {
+    let b0: u64 = read_u8(in p, off);
+    let b1: u64 = read_u8(in p, off + 1);
     return b0 | (b1 << 8);
 }
 
-fn read_u32_le(p: Elf64Parser, off: i64) -> u64 {
-    let b0: u64 = read_u8(p, off);
-    let b1: u64 = read_u8(p, off + 1);
-    let b2: u64 = read_u8(p, off + 2);
-    let b3: u64 = read_u8(p, off + 3);
+@flatten
+fn read_u32_le(in p: Elf64Parser, off: i64) -> u64 {
+    let b0: u64 = read_u8(in p, off);
+    let b1: u64 = read_u8(in p, off + 1);
+    let b2: u64 = read_u8(in p, off + 2);
+    let b3: u64 = read_u8(in p, off + 3);
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-fn read_u64_le(p: Elf64Parser, off: i64) -> u64 {
-    let lo: u64 = read_u32_le(p, off);
-    let hi: u64 = read_u32_le(p, off + 4);
+@flatten
+fn read_u64_le(in p: Elf64Parser, off: i64) -> u64 {
+    let lo: u64 = read_u32_le(in p, off);
+    let hi: u64 = read_u32_le(in p, off + 4);
     return lo | (hi << 32);
 }
 
+@flatten
 fn is_power_of_two(v: u64) -> bool {
     if v == 0 {
         return false;
@@ -103,10 +108,12 @@ fn is_power_of_two(v: u64) -> bool {
     return (v & (v - 1)) == 0;
 }
 
+@flatten
 fn is_supported_machine(m: u64) -> bool {
     return m == EM_X86_64 || m == EM_AARCH64 || m == EM_RISCV;
 }
 
+@flatten
 fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
     if a_len == 0 || b_len == 0 {
         return false;
@@ -183,43 +190,43 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
     let img_len_u64: u64 = p.img_len as u64;
 
     // 1. Validate ELF identification magic \x7fELF
-    if read_u8(p, 0) != 127 || read_u8(p, 1) != 69 || read_u8(p, 2) != 76 || read_u8(p, 3) != 70 {
+    if read_u8(in p, 0) != 127 || read_u8(in p, 1) != 69 || read_u8(in p, 2) != 76 || read_u8(in p, 3) != 70 {
         return ERR_BAD_MAGIC;
     }
-    if read_u8(p, 4) != EI_CLASS_64 {
+    if read_u8(in p, 4) != EI_CLASS_64 {
         return ERR_BAD_CLASS;
     }
-    if read_u8(p, 5) != EI_DATA_LSB {
+    if read_u8(in p, 5) != EI_DATA_LSB {
         return ERR_BAD_ENDIAN;
     }
-    if read_u8(p, 6) != EV_CURRENT {
+    if read_u8(in p, 6) != EV_CURRENT {
         return ERR_BAD_VERSION;
     }
 
     // 2. Validate Elf64_Ehdr core fields
-    let hdr_type: u64 = read_u16_le(p, 16);
+    let hdr_type: u64 = read_u16_le(in p, 16);
     if hdr_type != ET_EXEC && hdr_type != ET_DYN {
         return ERR_BAD_TYPE;
     }
-    let hdr_machine: u64 = read_u16_le(p, 18);
+    let hdr_machine: u64 = read_u16_le(in p, 18);
     if !is_supported_machine(hdr_machine) {
         return ERR_BAD_MACHINE;
     }
-    let e_version: u64 = read_u32_le(p, 20);
+    let e_version: u64 = read_u32_le(in p, 20);
     if e_version != EV_CURRENT {
         return ERR_BAD_VERSION;
     }
-    let hdr_entry: u64 = read_u64_le(p, 24);
-    let hdr_phoff: u64 = read_u64_le(p, 32);
-    let e_ehsize: u64 = read_u16_le(p, 52);
+    let hdr_entry: u64 = read_u64_le(in p, 24);
+    let hdr_phoff: u64 = read_u64_le(in p, 32);
+    let e_ehsize: u64 = read_u16_le(in p, 52);
     if e_ehsize != ELF64_EHDR_SIZE {
         return ERR_BAD_EHSIZE;
     }
-    let e_phentsize: u64 = read_u16_le(p, 54);
+    let e_phentsize: u64 = read_u16_le(in p, 54);
     if e_phentsize != ELF64_PHDR_SIZE {
         return ERR_BAD_PHENTSIZE;
     }
-    let hdr_phnum: u64 = read_u16_le(p, 56);
+    let hdr_phnum: u64 = read_u16_le(in p, 56);
     if hdr_phnum == 0 || hdr_phnum > MAX_PHNUM {
         return ERR_BAD_PHNUM;
     }
@@ -244,13 +251,13 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
     var i: u64 = 0;
     while i < hdr_phnum {
         let ph_off: i64 = (hdr_phoff + i * ELF64_PHDR_SIZE) as i64;
-        let p_type: u64 = read_u32_le(p, ph_off);
-        let p_flags: u64 = read_u32_le(p, ph_off + 4);
-        let p_offset: u64 = read_u64_le(p, ph_off + 8);
-        let p_vaddr: u64 = read_u64_le(p, ph_off + 16);
-        let p_filesz: u64 = read_u64_le(p, ph_off + 32);
-        let p_memsz: u64 = read_u64_le(p, ph_off + 40);
-        let p_align: u64 = read_u64_le(p, ph_off + 48);
+        let p_type: u64 = read_u32_le(in p, ph_off);
+        let p_flags: u64 = read_u32_le(in p, ph_off + 4);
+        let p_offset: u64 = read_u64_le(in p, ph_off + 8);
+        let p_vaddr: u64 = read_u64_le(in p, ph_off + 16);
+        let p_filesz: u64 = read_u64_le(in p, ph_off + 32);
+        let p_memsz: u64 = read_u64_le(in p, ph_off + 40);
+        let p_align: u64 = read_u64_le(in p, ph_off + 48);
 
         if p_type == PT_LOAD {
             if p.load_count >= MAX_LOAD_SEGS {

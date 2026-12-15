@@ -31,7 +31,8 @@ pub frozen struct VarintRing {
 }
 
 // Static-contract-verified ring slot read: caller proves 0 <= masked_idx < 64 via `& 63`.
-fn ring_read_masked(ring: VarintRing, masked_idx: i64) -> u8
+@flatten
+fn ring_read_masked(in ring: VarintRing, masked_idx: i64) -> u8
     where static requires masked_idx >= 0, static requires masked_idx < 64
 {
     return ring.buf[masked_idx];
@@ -44,7 +45,8 @@ fn ring_write_masked(inout ring: VarintRing, masked_idx: i64, byte: u8)
     ring.buf[masked_idx] = byte;
 }
 
-fn ring_is_sane(ring: VarintRing) -> bool {
+@flatten
+fn ring_is_sane(in ring: VarintRing) -> bool {
     return ring.len <= CAP_U64 && ring.head < CAP_U64 && ring.tail < CAP_U64;
 }
 
@@ -76,7 +78,7 @@ export "C" fn ring_free(ring: VarintRing) -> u64 {
 }
 
 export "C" fn ring_push_byte(inout ring: VarintRing, byte: u8) -> u64 ! CodecErr {
-    if !ring_is_sane(ring) || ring.len >= CAP_U64 {
+    if !ring_is_sane(in ring) || ring.len >= CAP_U64 {
         fail CodecErr.Full;
     }
     let idx: i64 = (ring.tail as i64) & MASK;
@@ -87,22 +89,22 @@ export "C" fn ring_push_byte(inout ring: VarintRing, byte: u8) -> u64 ! CodecErr
 }
 
 export "C" fn ring_pop_byte(inout ring: VarintRing) -> u8 ! CodecErr {
-    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+    if !ring_is_sane(in ring) || ring.len == (0 as u64) {
         fail CodecErr.Empty;
     }
     let idx: i64 = (ring.head as i64) & MASK;
-    let b: u8 = ring_read_masked(ring, idx);
+    let b: u8 = ring_read_masked(in ring, idx);
     ring.head = (ring.head + (1 as u64)) & MASK_U64;
     ring.len = ring.len - (1 as u64);
     return b;
 }
 
 export "C" fn ring_peek_at(ring: VarintRing, offset: u64) -> u8 ! CodecErr {
-    if !ring_is_sane(ring) || offset >= ring.len {
+    if !ring_is_sane(in ring) || offset >= ring.len {
         fail CodecErr.Empty;
     }
     let idx: i64 = ((ring.head + offset) as i64) & MASK;
-    return ring_read_masked(ring, idx);
+    return ring_read_masked(in ring, idx);
 }
 
 // ZigZag encoding for signed 64-bit integers (Protobuf / Avro standard).
@@ -135,7 +137,7 @@ export "C" fn varint_encoded_len_u64(val: u64) -> u64 {
 
 export "C" fn varint_encode_u64(inout ring: VarintRing, val: u64) -> u64 ! CodecErr {
     let needed: u64 = varint_encoded_len_u64(val);
-    if !ring_is_sane(ring) || ring.len + needed > CAP_U64 {
+    if !ring_is_sane(in ring) || ring.len + needed > CAP_U64 {
         fail CodecErr.Full;
     }
 
@@ -163,7 +165,7 @@ export "C" fn varint_encode_u64(inout ring: VarintRing, val: u64) -> u64 ! Codec
 }
 
 export "C" fn varint_decode_u64(inout ring: VarintRing) -> u64 ! CodecErr {
-    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+    if !ring_is_sane(in ring) || ring.len == (0 as u64) {
         fail CodecErr.Empty;
     }
 
@@ -176,7 +178,7 @@ export "C" fn varint_decode_u64(inout ring: VarintRing) -> u64 ! CodecErr {
             fail CodecErr.Truncated;
         }
         let pos: i64 = ((ring.head + count) as i64) & MASK;
-        let b: u8 = ring_read_masked(ring, pos);
+        let b: u8 = ring_read_masked(in ring, pos);
         let cont: u8 = b & (0x80 as u8);
 
         if count == (9 as u64) && cont != (0 as u8) {
@@ -219,7 +221,7 @@ export "C" fn varint_encode_u32(inout ring: VarintRing, val: u32) -> u64 ! Codec
 }
 
 export "C" fn varint_decode_u32(inout ring: VarintRing) -> u32 ! CodecErr {
-    if !ring_is_sane(ring) || ring.len == (0 as u64) {
+    if !ring_is_sane(in ring) || ring.len == (0 as u64) {
         fail CodecErr.Empty;
     }
 
@@ -232,7 +234,7 @@ export "C" fn varint_decode_u32(inout ring: VarintRing) -> u32 ! CodecErr {
             fail CodecErr.Truncated;
         }
         let pos: i64 = ((ring.head + count) as i64) & MASK;
-        let b: u8 = ring_read_masked(ring, pos);
+        let b: u8 = ring_read_masked(in ring, pos);
         let cont: u8 = b & (0x80 as u8);
 
         if count == (4 as u64) && cont != (0 as u8) {
