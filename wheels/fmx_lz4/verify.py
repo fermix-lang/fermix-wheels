@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification for pure-Fermix Standard LZ4 Block Codec."""
+"""End-to-end verification (-O2 & ASan+UBSan) for pure-Fermix Standard LZ4 Block Codec."""
 
 from __future__ import annotations
 
@@ -65,6 +65,18 @@ static int64_t verify_roundtrip(Lz4Codec *c, const uint8_t *data, size_t len, do
     return co.bytes;
 }
 
+static void verify_periodic_pattern(
+    Lz4Codec *c, size_t period, size_t total_len, double min_ratio
+) {
+    uint8_t *buf = (uint8_t *)malloc(total_len);
+    assert(buf != nullptr);
+    for (size_t i = 0; i < total_len; ++i) {
+        buf[i] = (uint8_t)(0x21u + ((i % period) * 7u + (i % period)) % 90u);
+    }
+    verify_roundtrip(c, buf, total_len, min_ratio);
+    free(buf);
+}
+
 static void expect_decompress_err(
     Lz4Codec *c,
     const uint8_t *bad,
@@ -84,18 +96,30 @@ int main(void) {
     Lz4Codec *c = (Lz4Codec *)calloc(1, sizeof(Lz4Codec));
     assert(c != nullptr);
 
-    // 1. Empty, single byte, short (< 12 bytes), and boundary lengths
+    // 1. Empty, short (< 12 bytes), and exact wildcopy boundary lengths (8, 16, 32, etc.)
     verify_roundtrip(c, (const uint8_t *)"", 0, 0.0);
-    verify_roundtrip(c, (const uint8_t *)"X", 1, 0.0);
-    verify_roundtrip(c, (const uint8_t *)"Hello!", 6, 0.0);
-    verify_roundtrip(c, (const uint8_t *)"0123456789A", 11, 0.0);
-    verify_roundtrip(c, (const uint8_t *)"0123456789AB", 12, 0.0);
+    const size_t boundary_lens[] = {
+        1, 2, 4, 6, 7, 8, 9, 11, 12, 15, 16, 17, 24, 31, 32, 33, 64
+    };
+    uint8_t bbuf[64];
+    for (size_t i = 0; i < sizeof(bbuf); ++i) {
+        bbuf[i] = (uint8_t)('A' + (i % 26));
+    }
+    for (size_t k = 0; k < sizeof(boundary_lens) / sizeof(boundary_lens[0]); ++k) {
+        verify_roundtrip(c, bbuf, boundary_lens[k], 0.0);
+    }
 
-    // 2. Overlapping RLE match (offset = 1 < match_len)
+    // 2. Overlapping RLE matches (offset = 1, 2, 4, 7) and wildcopy thresholds (8, 16)
     uint8_t rle[4096];
     memset(rle, 'A', sizeof(rle));
     int64_t rle_comp = verify_roundtrip(c, rle, sizeof(rle), 100.0);
     assert(rle_comp < 40);
+
+    verify_periodic_pattern(c, 2, 2048, 50.0);
+    verify_periodic_pattern(c, 4, 4096, 50.0);
+    verify_periodic_pattern(c, 7, 3500, 50.0);
+    verify_periodic_pattern(c, 8, 4096, 50.0);
+    verify_periodic_pattern(c, 16, 4096, 50.0);
 
     // 3. Hand-crafted standard LZ4 wire-format vector -> "abcdabcdxyzw!"
     const uint8_t wire[] = { 0x40, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x50, 'x', 'y', 'z', 'w', '!' };
@@ -103,6 +127,30 @@ int main(void) {
     Lz4Outcome wo = lz4_decompress(c, (int64_t)sizeof(wire), 32);
     assert(wo.is_ok == 1 && wo.bytes == 13);
     assert(memcmp(c->dst, "abcdabcdxyzw!", 13) == 0);
+
+    // Hand-crafted overlapping offset=2, 4, 7 and wildcopy offset=8, 16 vectors
+    const uint8_t wire_ov4[] = {
+        0x4F, 'W', 'X', 'Y', 'Z', 0x04, 0x00, 0x05, 0x50, 'a', 'b', 'c', 'd', 'e'
+    };
+    memcpy(c->src, wire_ov4, sizeof(wire_ov4));
+    Lz4Outcome w4 = lz4_decompress(c, (int64_t)sizeof(wire_ov4), 64);
+    assert(w4.is_ok == 1 && w4.bytes == 33);
+    for (size_t i = 0; i < 28; ++i) {
+        assert(c->dst[i] == (uint8_t)("WXYZ"[i % 4]));
+    }
+
+    const uint8_t wire_w16[] = {
+        0xFF, 0x01,
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+        0x10, 0x00, 0x1D,
+        0x50, 'Z', 'Z', 'Z', 'Z', 'Z'
+    };
+    memcpy(c->src, wire_w16, sizeof(wire_w16));
+    Lz4Outcome w16 = lz4_decompress(c, (int64_t)sizeof(wire_w16), 128);
+    assert(w16.is_ok == 1 && w16.bytes == 69);
+    for (size_t i = 0; i < 64; ++i) {
+        assert(c->dst[i] == (uint8_t)("0123456789abcdef"[i % 16]));
+    }
 
     // 4. Repetitive structured logs (64 KiB, verify > 2x compression ratio)
     const size_t log_size = 65536;
@@ -193,7 +241,7 @@ int main(void) {
     double dec_mb_s = ((double)(log_size * (size_t)iters) / (1024.0 * 1024.0)) / (t3 - t2);
 
     printf(
-        "fmx_lz4 C23 ASan+UBSan PASS (log_ratio=%.2fx, rand_ratio=%.2fx, "
+        "fmx_lz4 C23 PASS (log_ratio=%.2fx, rand_ratio=%.2fx, "
         "comp=%.1f MB/s, dec=%.1f MB/s, corrupt=10/10)\n",
         log_ratio,
         rand_ratio,
@@ -219,6 +267,62 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
     return res.stdout.strip()
 
 
+def build_and_run(
+    cc: list[str],
+    work: Path,
+    emitted_c: Path,
+    host_c: Path,
+    runtime_dir: Path,
+    tag: str,
+    extra_flags: list[str],
+) -> None:
+    so_path = work / f"libfmx_lz4_{tag}.so"
+    host_bin = work / f"host_c_{tag}"
+    run(
+        [
+            *cc,
+            "-shared",
+            "-fPIC",
+            "-std=c23",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *extra_flags,
+            "-DFMX_UNLIKELY(x)=__builtin_expect(!!(x),0)",
+            str(emitted_c),
+            f"-I{runtime_dir}",
+            "-o",
+            str(so_path),
+        ],
+        cwd=work,
+    )
+    run(
+        [
+            *cc,
+            "-std=c23",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *extra_flags,
+            str(host_c),
+            f"-I{work}",
+            f"-L{work}",
+            f"-lfmx_lz4_{tag}",
+            f"-Wl,-rpath,{work}",
+            "-o",
+            str(host_bin),
+        ],
+        cwd=work,
+    )
+    env = os.environ.copy()
+    if extra_flags:
+        env["ASAN_OPTIONS"] = "detect_leaks=1"
+    out = run([str(host_bin)], cwd=work, env=env)
+    print(f"({tag}) {out}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify fmx_lz4 wheel end-to-end.")
     parser.add_argument("--fermix1", type=Path, required=True)
@@ -231,61 +335,24 @@ def main() -> int:
         work = Path(td)
         diag = work / "fmx_lz4.diag"
         emit_prefix = work / "fmx_lz4_lib"
-        so_path = work / "libfmx_lz4.so"
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
         emitted_c = emit_prefix.with_suffix(".c")
 
-        run(
-            [
-                *cc,
-                "-shared",
-                "-fPIC",
-                "-std=c23",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                "-DFMX_UNLIKELY(x)=__builtin_expect(!!(x),0)",
-                str(emitted_c),
-                f"-I{args.runtime_dir}",
-                "-o",
-                str(so_path),
-            ],
-            cwd=work,
-        )
-
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
-        host_bin = work / "host_c"
-        run(
-            [
-                *cc,
-                "-std=c23",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                str(host_c),
-                f"-I{work}",
-                f"-L{work}",
-                "-lfmx_lz4",
-                f"-Wl,-rpath,{work}",
-                "-o",
-                str(host_bin),
-            ],
-            cwd=work,
-        )
 
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1"
-        out = run([str(host_bin)], cwd=work, env=env)
-        print(out)
+        build_and_run(cc, work, emitted_c, host_c, args.runtime_dir, "o2", [])
+        build_and_run(
+            cc,
+            work,
+            emitted_c,
+            host_c,
+            args.runtime_dir,
+            "asan_ubsan",
+            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+        )
     return 0
 
 
