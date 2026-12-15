@@ -40,8 +40,8 @@
 | [`wheels/fmx_can`](wheels/fmx_can/) | 嵌入式 / 车载总线 | 纯 Fermix 零堆裸机 ISO 11898-1 CAN 2.0A/B 与 CAN-FD 帧编解码器（`@bitfield` 仲裁字与 FD 标志、DLC 长度映射、CRC-15 `0x4599`） | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（CAN 2.0A 8B + CAN-FD 64B + CRC-15 单比特篡改拒绝） |
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | 密码学 / AEAD | 纯 Fermix 零堆裸机 RFC 8439 ChaCha20-Poly1305 认证加密（常时间 20 轮 ChaCha20 + $2^{26}$ 基 Poly1305 + 常时间标签校验） | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（RFC 8439 §2.5.2 与 §2.8.2 官方向量 + 篡改拒绝） |
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix1 check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
-
-| [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、受审计 `@asm`（`pause`/`bswap32`/内存屏障）、显式内存序原子操作、`E4` 能力集别名（`BareMetal`/`SyncCaps`）与 `E2` 非逃逸栈闭包狗粮验证 | `fermix1 check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（共享库 + E2 闭包可执行程序） |
+| [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、`@packed` 硬件描述符（`HwRingDesc`/`IdtGateDesc`）、`@offset_of`/`@alignof`、`raw(Mem)` 下 `static var`、受审计 `@asm`、`E4` 能力集别名与 `emit --lib` 原生 `FmxClosure` + 顶层 `type` 别名 | `fermix1 check`、`emit --lib` 头文件审计（`FmxClosure`/`FMX_PACKED`/`typedef`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan |
+| [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | 资源包 / 编码表 | 纯 Fermix 架构无关 `FMXPKG1` 只读资源包校验器（`O(log N)` TOC + IEEE CRC-32）与 `FMXENC1` Unicode 字形/编码表查找 + 严格 UTF-8 步进器，直接服务 `fermix-os#27` | `fermix1 check`、`emit --lib` 头文件审计、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan 联合 `pack_registry.py` 真实 `FMXPKG1` 镜像验证 |
 
 ## FMXPKG 标准化打包与索引
 

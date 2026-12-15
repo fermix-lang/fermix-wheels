@@ -88,9 +88,14 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
         names = {p.name for p in pkgs}
         self.assertIn("fmx_crc32", names)
         self.assertIn("fmx_baremetal_sync", names)
+        self.assertIn("fmx_asset_codec", names)
         sync_pkg = next(p for p in pkgs if p.name == "fmx_baremetal_sync")
         self.assertEqual(sync_pkg.using, ("Asm", "Mem"))
         self.assertTrue(sync_pkg.forbid_raw_ffi)
+        asset_pkg = next(p for p in pkgs if p.name == "fmx_asset_codec")
+        self.assertEqual(asset_pkg.kind, "asset")
+        self.assertEqual(asset_pkg.using, ())
+        self.assertTrue(asset_pkg.forbid_raw_ffi)
 
     def test_manifest_validation_rejects_bad_capabilities_and_semver(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -137,7 +142,7 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             manifest_b = pr.pack_registry(root=ROOT, out_dir=dist_b)
 
             self.assertEqual(manifest_a, manifest_b)
-            self.assertGreaterEqual(manifest_a["package_count"], 24)
+            self.assertGreaterEqual(manifest_a["package_count"], 25)
             self.assertEqual(manifest_a["container"]["magic"], "FMXPKG1\\0")
             self.assertEqual(manifest_a["container"]["payload_alignment"], 8)
             self.assertEqual(manifest_a["container"]["checksum"], "crc32-ieee")

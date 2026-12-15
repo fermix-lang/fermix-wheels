@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_asset_codec"
+category = "assets"
+entry = "fmx_asset_codec.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix arch-independent FMXPKG1 read-only asset bundle & FMXENC1 Unicode encoding/glyph table codec for fermix-os"
+abi_header = "lib"

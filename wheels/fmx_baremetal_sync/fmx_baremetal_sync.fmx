@@ -1,16 +1,20 @@
 module fmx_baremetal_sync;
 
-// Pure-Fermix bare-metal synchronization & cache-line layout wheel for fermix-os.
+// Pure-Fermix bare-metal synchronization, hardware descriptor layout & closure wheel for fermix-os.
 // Zero raw(FFI), zero extern "C", zero heap allocation.
-// Dogfoods fermix1 SPEC v0.2 features (#32 / #35):
+// Dogfoods fermix1 SPEC v0.2 + P1 bare-metal OS primitives (fermix#72 / #73 / #77 / #80):
+// - Top-level `type` aliases (`Ticket`, `Epoch`, `PhysAddr`, `CriticalSectionFn`) emitted into `--lib` `.h`
 // - E4 capability set aliases (`type BareMetal = using(Mem, Asm);`, recursive `type SyncCaps = using(BareMetal);`)
+// - E2 non-escaping stack closures (`fn(...) -> ... => ...`) lifted directly inside `fermix1 emit --lib`
 // - Audited `@asm(...)` under `raw(Asm)` + `using(BareMetal)` (`pause`, memory barrier, `bswap32`)
-// - Bare-metal `@align(64)` cache-line structs & `@section(".text.sync")`
+// - Bare-metal `@align(64)` cache-line structs, `@packed` hardware descriptors, and `@section(".text.sync")`
+// - Compile-time `@offset_of` / `@alignof` layout checks and module-level `static var` under `raw(Mem)`
 // - Explicit memory-order atomics (`@atomic_fence`, `@atomic_load`, `@atomic_store`, `@atomic_fetch_add`)
-// Note: E2 non-escaping stack closures (`fn(...) => ...`) and top-level `type` aliases are
-// verified alongside this wheel in `e2_closures_dogfood.fmx` via `fermix1 emit` (executable
-// mode), because `fermix1 emit --lib` at the pinned SHA does not yet lift `FmxClosure` or emit
-// `typedef` aliases into library headers.
+
+pub type Ticket = u64;
+pub type Epoch = u64;
+pub type PhysAddr = u64;
+pub type CriticalSectionFn = fn(u64) -> u64;
 
 type BareMetal = using(Mem, Asm);
 type SyncCaps = using(BareMetal);
@@ -18,21 +22,54 @@ type SyncCaps = using(BareMetal);
 const OK: i64 = 0;
 const ERR_BUSY: i64 = -1;
 const ERR_UNSTABLE: i64 = -2;
+const ERR_RANGE: i64 = -3;
 
 @align(64)
-struct TicketLock {
-    next_ticket: u64,
-    serving_ticket: u64,
+pub frozen struct TicketLock {
+    next_ticket: Ticket,
+    serving_ticket: Ticket,
     contention_spins: u64,
     _pad: [u64; 5],
 }
 
 @align(64)
-struct SeqCounter {
-    seq: u64,
+pub frozen struct SeqCounter {
+    seq: Epoch,
     value: u64,
     _pad: [u64; 6],
 }
+
+@packed
+pub frozen struct HwRingDesc {
+    tag: u8,
+    addr: PhysAddr,
+    flags: u16,
+}
+
+@packed
+pub frozen struct IdtGateDesc {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+const HW_DESC_SIZE: usize = @sizeof(HwRingDesc);
+const HW_DESC_ALIGN: usize = @alignof(HwRingDesc);
+const HW_DESC_ADDR_OFF: usize = @offset_of(HwRingDesc, addr);
+const HW_DESC_FLAGS_OFF: usize = @offset_of.[HwRingDesc](flags);
+const IDT_GATE_SIZE: usize = @sizeof.[IdtGateDesc]();
+const IDT_GATE_HIGH_OFF: usize = @offset_of.[IdtGateDesc](offset_high);
+const LOCK_ALIGN: usize = @alignof.[TicketLock]();
+
+@align(64)
+static var g_sync_global_ops: u64 = 0;
+
+@align(16)
+static var g_hw_desc_ring: [HwRingDesc; 4] = @zeroed;
 
 @section(".text.sync")
 fn cpu_relax() using (BareMetal) {
@@ -48,15 +85,87 @@ fn compiler_barrier() using (BareMetal) {
 }
 
 export "C" fn sync_ticket_lock_size() -> u64 {
-    return @sizeof.[TicketLock]();
+    return @sizeof.[TicketLock]() as u64;
 }
 
 export "C" fn sync_ticket_lock_align() -> u64 {
-    return 64;
+    return LOCK_ALIGN as u64;
 }
 
 export "C" fn sync_seq_counter_size() -> u64 {
-    return @sizeof.[SeqCounter]();
+    return @sizeof.[SeqCounter]() as u64;
+}
+
+export "C" fn sync_hw_layout_check() -> i32 {
+    if HW_DESC_SIZE != 11 { return 1; }
+    if HW_DESC_ALIGN != 1 { return 2; }
+    if HW_DESC_ADDR_OFF != 1 { return 3; }
+    if HW_DESC_FLAGS_OFF != 9 { return 4; }
+    if IDT_GATE_SIZE != 16 { return 5; }
+    if @alignof.[IdtGateDesc]() != 1 { return 6; }
+    if IDT_GATE_HIGH_OFF != 8 { return 7; }
+    if LOCK_ALIGN != 64 { return 8; }
+    return 0;
+}
+
+export "C" fn sync_global_stats_reset() using (Mem) {
+    raw(Mem) {
+        g_sync_global_ops = 0;
+        var i: usize = 0;
+        while i < 4 {
+            g_hw_desc_ring[i].tag = 0;
+            g_hw_desc_ring[i].addr = 0;
+            g_hw_desc_ring[i].flags = 0;
+            i += 1;
+        }
+    }
+}
+
+export "C" fn sync_global_stats_record(delta: u64) -> u64 using (Mem) {
+    var total: u64 = 0;
+    raw(Mem) {
+        g_sync_global_ops += delta;
+        total = g_sync_global_ops;
+    }
+    return total;
+}
+
+export "C" fn sync_hw_ring_write(slot: u64, tag: u8, addr: PhysAddr, flags: u16) -> i64 using (Mem) {
+    if slot >= 4 {
+        return ERR_RANGE;
+    }
+    let idx: usize = slot as usize;
+    raw(Mem) {
+        g_hw_desc_ring[idx].tag = tag;
+        g_hw_desc_ring[idx].addr = addr;
+        g_hw_desc_ring[idx].flags = flags;
+        g_sync_global_ops += 1;
+    }
+    return OK;
+}
+
+export "C" fn sync_hw_ring_read_addr(slot: u64) -> PhysAddr using (Mem) {
+    if slot >= 4 {
+        return 0;
+    }
+    let idx: usize = slot as usize;
+    var out_addr: PhysAddr = 0;
+    raw(Mem) {
+        out_addr = g_hw_desc_ring[idx].addr;
+    }
+    return out_addr;
+}
+
+export "C" fn sync_hw_ring_read_flags(slot: u64) -> u16 using (Mem) {
+    if slot >= 4 {
+        return 0;
+    }
+    let idx: usize = slot as usize;
+    var out_flags: u16 = 0;
+    raw(Mem) {
+        out_flags = g_hw_desc_ring[idx].flags;
+    }
+    return out_flags;
 }
 
 export "C" fn sync_ticket_lock_init(inout lock: TicketLock) {
@@ -66,8 +175,8 @@ export "C" fn sync_ticket_lock_init(inout lock: TicketLock) {
     @atomic_fence(SeqCst);
 }
 
-export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> u64 using (SyncCaps) {
-    let my_ticket: u64 = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> Ticket using (SyncCaps) {
+    let my_ticket: Ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
     while @atomic_load(@ptr_of(lock.serving_ticket), Acquire) != my_ticket {
         let prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
         if prev_spins == 1000000000 as u64 {
@@ -80,8 +189,8 @@ export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> u64 using (Syn
 }
 
 export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u64) -> i64 using (SyncCaps) {
-    let cur_serving: u64 = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
-    let cur_next: u64 = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
+    let cur_serving: Ticket = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+    let cur_next: Ticket = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
     if cur_serving != cur_next {
         var s: u64 = 0;
         while s < max_spins {
@@ -99,7 +208,7 @@ export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u6
             return ERR_BUSY;
         }
     }
-    let ticket: u64 = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    let ticket: Ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
     if ticket == 1000000000 as u64 {
         return ERR_BUSY;
     }
@@ -109,7 +218,7 @@ export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u6
 
 export "C" fn sync_ticket_lock_release(inout lock: TicketLock) using (SyncCaps) {
     compiler_barrier();
-    let cur: u64 = @atomic_load(@ptr_of(lock.serving_ticket), Relaxed);
+    let cur: Ticket = @atomic_load(@ptr_of(lock.serving_ticket), Relaxed);
     @atomic_store(@ptr_mut(lock.serving_ticket), cur + 1, Release);
 }
 
@@ -117,8 +226,22 @@ export "C" fn sync_ticket_lock_spins(inout lock: TicketLock) -> u64 {
     return @atomic_load(@ptr_of(lock.contention_spins), Acquire);
 }
 
-export "C" fn sync_ticket_lock_serving(inout lock: TicketLock) -> u64 {
+export "C" fn sync_ticket_lock_serving(inout lock: TicketLock) -> Ticket {
     return @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+}
+
+export "C" fn sync_with_ticket_lock(inout lock: TicketLock, seed: u64, body: fn(u64) -> u64) -> u64 using (SyncCaps) {
+    let ticket: Ticket = sync_ticket_lock_acquire(inout lock);
+    let res: u64 = body(seed);
+    raw(Mem) {
+        g_sync_global_ops += 1 + (ticket - ticket);
+    }
+    sync_ticket_lock_release(inout lock);
+    return res;
+}
+
+export "C" fn sync_run_scaled_critical(inout lock: TicketLock, seed: u64, scale: u64, bias: u64) -> u64 using (SyncCaps) {
+    return sync_with_ticket_lock(inout lock, seed, fn(v: u64) -> u64 => v * scale + bias);
 }
 
 export "C" fn sync_seq_init(inout sc: SeqCounter, initial: u64) {
@@ -128,7 +251,7 @@ export "C" fn sync_seq_init(inout sc: SeqCounter, initial: u64) {
 }
 
 export "C" fn sync_seq_publish(inout sc: SeqCounter, next_val: u64) using (SyncCaps) {
-    let s0: u64 = @atomic_load(@ptr_of(sc.seq), Relaxed);
+    let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
     @atomic_store(@ptr_mut(sc.seq), s0 + 1, Release);
     @atomic_fence(AcqRel);
     @atomic_store(@ptr_mut(sc.value), next_val, Relaxed);
@@ -137,13 +260,13 @@ export "C" fn sync_seq_publish(inout sc: SeqCounter, next_val: u64) using (SyncC
 }
 
 export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64 {
-    let s1: u64 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    let s1: Epoch = @atomic_load(@ptr_of(sc.seq), Acquire);
     if (s1 & 1) != 0 {
         return ERR_UNSTABLE;
     }
     let v: u64 = @atomic_load(@ptr_of(sc.value), Relaxed);
     @atomic_fence(Acquire);
-    let s2: u64 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    let s2: Epoch = @atomic_load(@ptr_of(sc.seq), Acquire);
     if s1 != s2 {
         return ERR_UNSTABLE;
     }
@@ -152,7 +275,7 @@ export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64
 }
 
 export "C" fn sync_seq_force_odd_for_test(inout sc: SeqCounter) {
-    let s0: u64 = @atomic_load(@ptr_of(sc.seq), Relaxed);
+    let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
     @atomic_store(@ptr_mut(sc.seq), s0 | 1, Release);
 }
 

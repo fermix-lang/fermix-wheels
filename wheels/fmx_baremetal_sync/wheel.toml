@@ -4,5 +4,5 @@ category = "bare-metal"
 entry = "fmx_baremetal_sync.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
-description = "Pure-Fermix bare-metal ticket lock, sequence counter, and stack-closure critical-section primitives dogfooding @asm, atomics, E2 closures, and E4 capability aliases"
+description = "Pure-Fermix bare-metal ticket lock, sequence counter, packed hardware descriptors, static var storage, and emit-lib FmxClosure/typedef primitives"
 abi_header = "lib"
