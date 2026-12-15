@@ -1,0 +1,184 @@
+module fmx_hashmap;
+
+// Pure-Fermix zero-heap fixed-capacity open-addressing hash map (64 slots)
+// with splitmix64 key mixing, tombstone reuse, and FNV-1a 64-bit byte hashing.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const HMAP_CAP: usize = 64;
+const HMAP_MASK: usize = 63;
+
+const SLOT_EMPTY: u8 = 0;
+const SLOT_OCCUPIED: u8 = 1;
+const SLOT_TOMBSTONE: u8 = 2;
+
+const HMAP_OK: i64 = 0;
+const HMAP_UPDATED: i64 = 1;
+const HMAP_ERR_NOT_FOUND: i64 = -1;
+const HMAP_ERR_FULL: i64 = -2;
+
+const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
+const FNV_PRIME: u64 = 1099511628211;
+
+pub frozen struct HashMap64 {
+    keys: [u64; 64],
+    vals: [i64; 64],
+    states: [u8; 64],
+    count: u32,
+    tombstones: u32,
+}
+
+@no_recursion
+fn mix_key(k: u64) -> usize {
+    var x: u64 = k ^ (k >> 30);
+    x = x * 0xBF58476D1CE4E5B9;
+    x = x ^ (x >> 27);
+    x = x * 0x94D049BB133111EB;
+    x = x ^ (x >> 31);
+    return (x as usize) & HMAP_MASK;
+}
+
+@no_recursion
+export "C" fn hmap_hash_bytes(data: [u8]) -> u64 {
+    var h: u64 = FNV_OFFSET_BASIS;
+    var i: usize = 0;
+    while i < data.len {
+        h = h ^ (data[i] as u64);
+        h = h * FNV_PRIME;
+        i = i + 1;
+    }
+    return h;
+}
+
+@no_recursion
+export "C" fn hmap_init(inout m: HashMap64) {
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= HMAP_CAP {
+            break;
+        }
+        m.keys[i] = 0;
+        m.vals[i] = 0;
+        m.states[i] = SLOT_EMPTY;
+        i = i + 1;
+    }
+    m.count = 0;
+    m.tombstones = 0;
+}
+
+@no_recursion
+export "C" fn hmap_clear(inout m: HashMap64) {
+    hmap_init(inout m);
+}
+
+@no_recursion
+export "C" fn hmap_len(inout m: HashMap64) -> u32 {
+    return m.count;
+}
+
+@no_recursion
+export "C" fn hmap_cap() -> u32 {
+    return HMAP_CAP as u32;
+}
+
+@no_recursion
+export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 {
+    let start: usize = mix_key(key);
+    var first_tomb: usize = HMAP_CAP;
+    var step: usize = 0;
+    loop(max = 64) {
+        if step >= HMAP_CAP {
+            break;
+        }
+        let idx: usize = (start + step) & HMAP_MASK;
+        let st: u8 = m.states[idx];
+        if st == SLOT_EMPTY {
+            var target: usize = idx;
+            if first_tomb < HMAP_CAP {
+                target = first_tomb;
+                m.tombstones = m.tombstones - 1;
+            }
+            m.keys[target] = key;
+            m.vals[target] = val;
+            m.states[target] = SLOT_OCCUPIED;
+            m.count = m.count + 1;
+            return HMAP_OK;
+        }
+        if st == SLOT_OCCUPIED {
+            if m.keys[idx] == key {
+                m.vals[idx] = val;
+                return HMAP_UPDATED;
+            }
+        } else if st == SLOT_TOMBSTONE {
+            if first_tomb == HMAP_CAP {
+                first_tomb = idx;
+            }
+        }
+        step = step + 1;
+    }
+    if first_tomb < HMAP_CAP {
+        m.keys[first_tomb] = key;
+        m.vals[first_tomb] = val;
+        m.states[first_tomb] = SLOT_OCCUPIED;
+        m.tombstones = m.tombstones - 1;
+        m.count = m.count + 1;
+        return HMAP_OK;
+    }
+    return HMAP_ERR_FULL;
+}
+
+@no_recursion
+export "C" fn hmap_get(inout m: HashMap64, key: u64, inout out_val: i64) -> i64 {
+    let start: usize = mix_key(key);
+    var step: usize = 0;
+    loop(max = 64) {
+        if step >= HMAP_CAP {
+            break;
+        }
+        let idx: usize = (start + step) & HMAP_MASK;
+        let st: u8 = m.states[idx];
+        if st == SLOT_EMPTY {
+            return HMAP_ERR_NOT_FOUND;
+        }
+        if st == SLOT_OCCUPIED && m.keys[idx] == key {
+            out_val = m.vals[idx];
+            return HMAP_OK;
+        }
+        step = step + 1;
+    }
+    return HMAP_ERR_NOT_FOUND;
+}
+
+@no_recursion
+export "C" fn hmap_contains(inout m: HashMap64, key: u64) -> i64 {
+    var dummy: i64 = 0;
+    if hmap_get(inout m, key, inout dummy) == HMAP_OK {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn hmap_remove(inout m: HashMap64, key: u64) -> i64 {
+    let start: usize = mix_key(key);
+    var step: usize = 0;
+    loop(max = 64) {
+        if step >= HMAP_CAP {
+            break;
+        }
+        let idx: usize = (start + step) & HMAP_MASK;
+        let st: u8 = m.states[idx];
+        if st == SLOT_EMPTY {
+            return HMAP_ERR_NOT_FOUND;
+        }
+        if st == SLOT_OCCUPIED && m.keys[idx] == key {
+            m.states[idx] = SLOT_TOMBSTONE;
+            m.keys[idx] = 0;
+            m.vals[idx] = 0;
+            m.count = m.count - 1;
+            m.tombstones = m.tombstones + 1;
+            return HMAP_OK;
+        }
+        step = step + 1;
+    }
+    return HMAP_ERR_NOT_FOUND;
+}

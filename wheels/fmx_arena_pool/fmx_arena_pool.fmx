@@ -1,0 +1,176 @@
+module fmx_arena_pool;
+
+// Pure-Fermix zero-heap freestanding bump arena (with scoped scratch marks)
+// and 64-slot generational slab object pool (stale-handle & double-free safe).
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const MEM_OK: i64 = 0;
+const MEM_ERR_ALIGN: i64 = -1;
+const MEM_ERR_OOM: i64 = -2;
+const MEM_ERR_INVALID_MARK: i64 = -3;
+const MEM_ERR_STALE_HANDLE: i64 = -4;
+const MEM_ERR_OUT_OF_RANGE: i64 = -5;
+
+const SLAB_CAP: usize = 64;
+
+pub frozen struct BumpArena {
+    capacity: u64,
+    offset: u64,
+    alloc_count: u64,
+}
+
+pub frozen struct SlabPool {
+    occupied_mask: u64,
+    generations: [u32; 64],
+    active_count: u32,
+    reserved: u32,
+}
+
+@no_recursion
+fn is_pow2_u64(x: u64) -> bool {
+    return x != 0 && (x & (x - 1)) == 0;
+}
+
+@no_recursion
+export "C" fn arena_init(inout a: BumpArena, capacity: u64) -> i64 {
+    a.capacity = capacity;
+    a.offset = 0;
+    a.alloc_count = 0;
+    return MEM_OK;
+}
+
+@no_recursion
+export "C" fn arena_alloc(inout a: BumpArena, size: u64, align: u64, inout out_offset: u64) -> i64 {
+    if !is_pow2_u64(align) {
+        return MEM_ERR_ALIGN;
+    }
+    let mask: u64 = align - 1;
+    if a.offset > (0xFFFFFFFFFFFFFFFF - mask) {
+        return MEM_ERR_OOM;
+    }
+    let aligned: u64 = (a.offset + mask) & (~mask);
+    if size > a.capacity || aligned > (a.capacity - size) {
+        return MEM_ERR_OOM;
+    }
+    out_offset = aligned;
+    a.offset = aligned + size;
+    a.alloc_count = a.alloc_count + 1;
+    return MEM_OK;
+}
+
+@no_recursion
+export "C" fn arena_mark(inout a: BumpArena) -> u64 {
+    return a.offset;
+}
+
+@no_recursion
+export "C" fn arena_restore(inout a: BumpArena, mark: u64) -> i64 {
+    if mark > a.offset {
+        return MEM_ERR_INVALID_MARK;
+    }
+    a.offset = mark;
+    return MEM_OK;
+}
+
+@no_recursion
+export "C" fn arena_reset(inout a: BumpArena) {
+    a.offset = 0;
+    a.alloc_count = 0;
+}
+
+@no_recursion
+export "C" fn arena_used(inout a: BumpArena) -> u64 {
+    return a.offset;
+}
+
+@no_recursion
+export "C" fn arena_remaining(inout a: BumpArena) -> u64 {
+    return a.capacity - a.offset;
+}
+
+@no_recursion
+export "C" fn slab_init(inout pool: SlabPool) -> i64 {
+    pool.occupied_mask = 0;
+    pool.active_count = 0;
+    pool.reserved = 0;
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= SLAB_CAP {
+            break;
+        }
+        pool.generations[i] = 1;
+        i = i + 1;
+    }
+    return MEM_OK;
+}
+
+@no_recursion
+export "C" fn slab_alloc(inout pool: SlabPool, inout out_handle: u64) -> i64 {
+    var i: usize = 0;
+    loop(max = 64) {
+        if i >= SLAB_CAP {
+            break;
+        }
+        let one: u64 = 1;
+        let bit: u64 = one << (i as u64);
+        if (pool.occupied_mask & bit) == 0 {
+            pool.occupied_mask = pool.occupied_mask | bit;
+            pool.active_count = pool.active_count + 1;
+            let gen: u64 = pool.generations[i] as u64;
+            out_handle = (gen << 32) | (i as u64);
+            return MEM_OK;
+        }
+        i = i + 1;
+    }
+    return MEM_ERR_OOM;
+}
+
+@no_recursion
+export "C" fn slab_is_valid(inout pool: SlabPool, handle: u64) -> i64 {
+    let idx_u64: u64 = handle & 4294967295;
+    if idx_u64 >= 64 {
+        return 0;
+    }
+    let idx: usize = idx_u64 as usize;
+    let gen: u32 = (handle >> 32) as u32;
+    let one: u64 = 1;
+    let bit: u64 = one << idx_u64;
+    if (pool.occupied_mask & bit) == 0 {
+        return 0;
+    }
+    if pool.generations[idx] != gen {
+        return 0;
+    }
+    return 1;
+}
+
+@no_recursion
+export "C" fn slab_free(inout pool: SlabPool, handle: u64) -> i64 {
+    let idx_u64: u64 = handle & 4294967295;
+    if idx_u64 >= 64 {
+        return MEM_ERR_OUT_OF_RANGE;
+    }
+    let idx: usize = idx_u64 as usize;
+    let gen: u32 = (handle >> 32) as u32;
+    let one: u64 = 1;
+    let bit: u64 = one << idx_u64;
+    if (pool.occupied_mask & bit) == 0 {
+        return MEM_ERR_STALE_HANDLE;
+    }
+    if pool.generations[idx] != gen {
+        return MEM_ERR_STALE_HANDLE;
+    }
+    pool.occupied_mask = pool.occupied_mask & (~bit);
+    pool.active_count = pool.active_count - 1;
+    var next_gen: u32 = pool.generations[idx] + 1;
+    if next_gen == 0 {
+        next_gen = 1;
+    }
+    pool.generations[idx] = next_gen;
+    return MEM_OK;
+}
+
+@no_recursion
+export "C" fn slab_active_count(inout pool: SlabPool) -> u32 {
+    return pool.active_count;
+}

@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_arena_pool"
+category = "memory"
+entry = "fmx_arena_pool.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-heap freestanding bump arena with scoped scratch marks and 64-slot generational slab object pool"
+abi_header = "lib"

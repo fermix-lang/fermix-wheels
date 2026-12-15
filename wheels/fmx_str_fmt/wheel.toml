@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_str_fmt"
+category = "text"
+entry = "fmx_str_fmt.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding byte-slice string search/trim utilities and overflow-checked integer formatter & parser"
+abi_header = "lib"
