@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_lz4_block"
+category = "compression"
+entry = "fmx_lz4_block.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Freestanding slice-based LZ4 Block codec (lz4_decompress_safe & lz4_compress_default) using @copy_slice/@move_slice/@fill_slice and dominated interval BCE"
+abi_header = "lib"

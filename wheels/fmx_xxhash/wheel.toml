@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_xxhash"
+category = "hashing"
+entry = "fmx_xxhash.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding XXH32 and XXH64 non-cryptographic checksums verified against official Cyan4973 xxHash vectors"
+abi_header = "lib"

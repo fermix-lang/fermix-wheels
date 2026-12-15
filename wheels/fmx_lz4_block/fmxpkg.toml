@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_lz4_block"
+version = "0.1.0"
+kind = "library"
+category = "compression"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Freestanding slice-based LZ4 Block codec (lz4_decompress_safe & lz4_compress_default) using @copy_slice/@move_slice/@fill_slice and dominated interval BCE"
+
+[entrypoints]
+source = "fmx_lz4_block.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

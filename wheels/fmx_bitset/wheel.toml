@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_bitset"
+category = "collections"
+entry = "fmx_bitset.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding slice-backed bitset and bitmap frame allocator using @fill_slice and dominated interval BCE"
+abi_header = "lib"

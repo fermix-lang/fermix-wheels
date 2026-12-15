@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_url"
+category = "networking"
+entry = "fmx_url.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding RFC 3986 URI/URL parser (IPv6, port validation) and strict percent-encoder/decoder using @copy_slice"
+abi_header = "lib"

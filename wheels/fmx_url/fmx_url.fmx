@@ -1,0 +1,291 @@
+module fmx_url;
+
+// Pure-Fermix zero-alloc freestanding RFC 3986 URI/URL parser & percent-codec.
+// Zero raw(FFI), zero raw(Asm), zero heap, @no_recursion, bounded loops.
+// Supports scheme://host[:port][/path][?query][#fragment], IPv6 [::1] hosts,
+// strict port range validation (0..=65535), control-char/whitespace rejection,
+// and RFC 3986 percent-encoding / strict percent-decoding.
+
+pub frozen struct UrlParts {
+    pub scheme_off: usize,
+    pub scheme_len: usize,
+    pub host_off: usize,
+    pub host_len: usize,
+    pub has_port: i64,
+    pub port: i64,
+    pub path_off: usize,
+    pub path_len: usize,
+    pub query_off: usize,
+    pub query_len: usize,
+    pub frag_off: usize,
+    pub frag_len: usize,
+}
+
+@no_recursion
+fn is_alpha(b: u8) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn is_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn is_scheme_char(b: u8) -> i64 {
+    if is_alpha(b) == 1 || is_digit(b) == 1 || b == 43 || b == 45 || b == 46 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn is_unreserved(b: u8) -> i64 {
+    // A-Z a-z 0-9 - . _ ~
+    if is_alpha(b) == 1 || is_digit(b) == 1 || b == 45 || b == 46 || b == 95 || b == 126 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn hex_nibble(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48) as i64;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as i64;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as i64;
+    }
+    return -1;
+}
+
+@no_recursion
+fn to_hex_upper(n: u8) -> u8 {
+    let v: u8 = n & 15;
+    if v < 10 {
+        return 48 + v;
+    }
+    return 55 + v;
+}
+
+// Parse an RFC 3986 URL with authority (`scheme://host[:port][/path][?query][#fragment]`).
+// Returns 0 on success, negative error code on invalid syntax:
+//   -1 = empty or contains control char / whitespace (<= 0x20 or >= 0x7F)
+//   -2 = invalid or missing scheme
+//   -3 = missing `://` authority separator or empty/unclosed host
+//   -4 = invalid or out-of-range port (> 65535)
+@no_recursion
+export "C" fn url_parse(input: [u8], inout out: UrlParts) -> i64 {
+    let n: usize = input.len;
+    out.scheme_off = 0;
+    out.scheme_len = 0;
+    out.host_off = 0;
+    out.host_len = 0;
+    out.has_port = 0;
+    out.port = 0;
+    out.path_off = 0;
+    out.path_len = 0;
+    out.query_off = 0;
+    out.query_len = 0;
+    out.frag_off = 0;
+    out.frag_len = 0;
+
+    if n == 0 {
+        return -1;
+    }
+
+    // Reject ASCII control characters, whitespace, and non-ASCII bytes (dominated BCE).
+    if n <= input.len {
+        var ci: usize = 0;
+        while ci < n {
+            let b: u8 = input[ci];
+            if b <= 32 || b >= 127 {
+                return -1;
+            }
+            ci = ci + 1;
+        }
+    }
+
+    // 1. Parse scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    if is_alpha(input[0]) == 0 {
+        return -2;
+    }
+    var pos: usize = 1;
+    while pos < n && is_scheme_char(input[pos]) == 1 {
+        pos = pos + 1;
+    }
+    if pos + 2 >= n || input[pos] != 58 || input[pos + 1] != 47 || input[pos + 2] != 47 {
+        return -3;
+    }
+    out.scheme_off = 0;
+    out.scheme_len = pos;
+    pos = pos + 3;
+
+    // 2. Parse host (either bracketed IPv6 `[...]` or reg-name)
+    if pos >= n {
+        return -3;
+    }
+    if input[pos] == 91 {
+        // '[' IPv6 literal
+        let hstart: usize = pos + 1;
+        pos = hstart;
+        while pos < n && input[pos] != 93 {
+            pos = pos + 1;
+        }
+        if pos >= n || pos == hstart {
+            return -3;
+        }
+        out.host_off = hstart;
+        out.host_len = pos - hstart;
+        pos = pos + 1;
+    } else {
+        let hstart: usize = pos;
+        while pos < n && input[pos] != 58 && input[pos] != 47 && input[pos] != 63 && input[pos] != 35 {
+            pos = pos + 1;
+        }
+        if pos == hstart {
+            return -3;
+        }
+        out.host_off = hstart;
+        out.host_len = pos - hstart;
+    }
+
+    // 3. Optional `:port`
+    if pos < n && input[pos] == 58 {
+        pos = pos + 1;
+        let pstart: usize = pos;
+        var pval: i64 = 0;
+        while pos < n && input[pos] != 47 && input[pos] != 63 && input[pos] != 35 {
+            if is_digit(input[pos]) == 0 {
+                return -4;
+            }
+            pval = pval * 10 + ((input[pos] - 48) as i64);
+            if pval > 65535 {
+                return -4;
+            }
+            pos = pos + 1;
+        }
+        if pos == pstart {
+            return -4;
+        }
+        out.has_port = 1;
+        out.port = pval;
+    }
+
+    // 4. Optional path (starts with '/' or empty before '?' / '#' / end)
+    if pos < n && input[pos] == 47 {
+        let pth_start: usize = pos;
+        while pos < n && input[pos] != 63 && input[pos] != 35 {
+            pos = pos + 1;
+        }
+        out.path_off = pth_start;
+        out.path_len = pos - pth_start;
+    } else if pos < n && input[pos] != 63 && input[pos] != 35 {
+        return -3;
+    }
+
+    // 5. Optional `?query`
+    if pos < n && input[pos] == 63 {
+        pos = pos + 1;
+        let qstart: usize = pos;
+        while pos < n && input[pos] != 35 {
+            pos = pos + 1;
+        }
+        out.query_off = qstart;
+        out.query_len = pos - qstart;
+    }
+
+    // 6. Optional `#fragment`
+    if pos < n && input[pos] == 35 {
+        pos = pos + 1;
+        out.frag_off = pos;
+        out.frag_len = n - pos;
+    }
+
+    return 0;
+}
+
+// RFC 3986 percent-encoder (leaves unreserved A-Za-z0-9-._~ untouched, encodes others as %XX).
+// Returns written byte count >= 0, or -1 if dst capacity is insufficient.
+@no_recursion
+export "C" fn url_percent_encode(src: [u8], inout dst: [u8]) -> i64 {
+    let slen: usize = src.len;
+    let dcap: usize = dst.len;
+    var op: usize = 0;
+
+    if slen <= src.len {
+        var i: usize = 0;
+        while i < slen {
+            let b: u8 = src[i];
+            if is_unreserved(b) == 1 {
+                if op >= dcap {
+                    return -1;
+                }
+                dst[op] = b;
+                op = op + 1;
+            } else {
+                if 3 > dcap - op {
+                    return -1;
+                }
+                dst[op] = 37;
+                dst[op + 1] = to_hex_upper(b >> 4);
+                dst[op + 2] = to_hex_upper(b & 15);
+                op = op + 3;
+            }
+            i = i + 1;
+        }
+    }
+    return op as i64;
+}
+
+// Strict RFC 3986 percent-decoder.
+// Returns written byte count >= 0, -1 if dst capacity is insufficient, -2 on malformed %XX.
+@no_recursion
+export "C" fn url_percent_decode(src: [u8], inout dst: [u8]) -> i64 {
+    let slen: usize = src.len;
+    let dcap: usize = dst.len;
+    var i: usize = 0;
+    var op: usize = 0;
+
+    while i < slen {
+        let b: u8 = src[i];
+        if b == 37 {
+            if 3 > slen - i {
+                return -2;
+            }
+            let hi: i64 = hex_nibble(src[i + 1]);
+            let lo: i64 = hex_nibble(src[i + 2]);
+            if hi < 0 || lo < 0 {
+                return -2;
+            }
+            if op >= dcap {
+                return -1;
+            }
+            dst[op] = (((hi << 4) | lo) & 255) as u8;
+            op = op + 1;
+            i = i + 3;
+        } else {
+            // Bulk-copy contiguous non-'%' run via @copy_slice.
+            let run_start: usize = i;
+            while i < slen && src[i] != 37 {
+                i = i + 1;
+            }
+            let run_len: usize = i - run_start;
+            if run_len > dcap - op {
+                return -1;
+            }
+            @copy_slice(inout dst, op, src, run_start, run_len);
+            op = op + run_len;
+        }
+    }
+    return op as i64;
+}

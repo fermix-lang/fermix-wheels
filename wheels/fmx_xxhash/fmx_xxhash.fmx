@@ -1,0 +1,187 @@
+module fmx_xxhash;
+
+// Pure-Fermix freestanding XXH32 & XXH64 (Cyan4973 xxHash specification).
+// Zero raw(FFI), zero raw(Asm), zero heap, @no_recursion, bounded loops,
+// leveraging dominated interval BCE over 16-byte / 32-byte stripe loops.
+
+const PRIME32_1: u32 = 2654435761;
+const PRIME32_2: u32 = 2246822519;
+const PRIME32_3: u32 = 3266489917;
+const PRIME32_4: u32 = 668265263;
+const PRIME32_5: u32 = 374761393;
+
+const PRIME64_1: u64 = 11400714785074694791;
+const PRIME64_2: u64 = 14029467366897019727;
+const PRIME64_3: u64 = 1609587929392839161;
+const PRIME64_4: u64 = 9650029242287828579;
+const PRIME64_5: u64 = 2870177450012600261;
+
+@no_recursion
+fn rotl32(x: u32, r: u32) -> u32 {
+    return (x << r) | (x >> (32 - r));
+}
+
+@no_recursion
+fn rotl64(x: u64, r: u64) -> u64 {
+    return (x << r) | (x >> (64 - r));
+}
+
+@no_recursion
+fn read_u32_le(buf: [u8], pos: usize) -> u32 {
+    if pos <= buf.len && 4 <= buf.len - pos {
+        let b0: u32 = buf[pos] as u32;
+        let b1: u32 = buf[pos + 1] as u32;
+        let b2: u32 = buf[pos + 2] as u32;
+        let b3: u32 = buf[pos + 3] as u32;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    return 0;
+}
+
+@no_recursion
+fn read_u64_le(buf: [u8], pos: usize) -> u64 {
+    if pos <= buf.len && 8 <= buf.len - pos {
+        let lo: u64 = read_u32_le(buf, pos) as u64;
+        let hi: u64 = read_u32_le(buf, pos + 4) as u64;
+        return lo | (hi << 32);
+    }
+    return 0;
+}
+
+@no_recursion
+fn xxh32_round(acc: u32, lane: u32) -> u32 {
+    var a: u32 = acc + lane * PRIME32_2;
+    a = rotl32(a, 13);
+    return a * PRIME32_1;
+}
+
+@no_recursion
+fn xxh64_round(acc: u64, lane: u64) -> u64 {
+    var a: u64 = acc + lane * PRIME64_2;
+    a = rotl64(a, 31);
+    return a * PRIME64_1;
+}
+
+@no_recursion
+fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    let v: u64 = xxh64_round(0, val);
+    var a: u64 = acc ^ v;
+    return a * PRIME64_1 + PRIME64_4;
+}
+
+@no_recursion
+export "C" fn xxh32(data: [u8], seed: u32) -> u32 {
+    let n: usize = data.len;
+    var p: usize = 0;
+    var h32: u32 = 0;
+
+    if n >= 16 {
+        let limit: usize = n - 16;
+        var v1: u32 = seed + PRIME32_1 + PRIME32_2;
+        var v2: u32 = seed + PRIME32_2;
+        var v3: u32 = seed;
+        var v4: u32 = seed - PRIME32_1;
+
+        while p <= limit {
+            v1 = xxh32_round(v1, read_u32_le(data, p));
+            v2 = xxh32_round(v2, read_u32_le(data, p + 4));
+            v3 = xxh32_round(v3, read_u32_le(data, p + 8));
+            v4 = xxh32_round(v4, read_u32_le(data, p + 12));
+            p = p + 16;
+        }
+
+        h32 = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18);
+    } else {
+        h32 = seed + PRIME32_5;
+    }
+
+    h32 = h32 + (n as u32);
+
+    while p + 4 <= n {
+        h32 = h32 + read_u32_le(data, p) * PRIME32_3;
+        h32 = rotl32(h32, 17) * PRIME32_4;
+        p = p + 4;
+    }
+
+    let rem: usize = n - p;
+    if p <= data.len && rem <= data.len - p {
+        var i: usize = 0;
+        while i < rem {
+            h32 = h32 + (data[p + i] as u32) * PRIME32_5;
+            h32 = rotl32(h32, 11) * PRIME32_1;
+            i = i + 1;
+        }
+    }
+
+    // Avalanche
+    h32 = h32 ^ (h32 >> 15);
+    h32 = h32 * PRIME32_2;
+    h32 = h32 ^ (h32 >> 13);
+    h32 = h32 * PRIME32_3;
+    h32 = h32 ^ (h32 >> 16);
+    return h32;
+}
+
+@no_recursion
+export "C" fn xxh64(data: [u8], seed: u64) -> u64 {
+    let n: usize = data.len;
+    var p: usize = 0;
+    var h64: u64 = 0;
+
+    if n >= 32 {
+        let limit: usize = n - 32;
+        var v1: u64 = seed + PRIME64_1 + PRIME64_2;
+        var v2: u64 = seed + PRIME64_2;
+        var v3: u64 = seed;
+        var v4: u64 = seed - PRIME64_1;
+
+        while p <= limit {
+            v1 = xxh64_round(v1, read_u64_le(data, p));
+            v2 = xxh64_round(v2, read_u64_le(data, p + 8));
+            v3 = xxh64_round(v3, read_u64_le(data, p + 16));
+            v4 = xxh64_round(v4, read_u64_le(data, p + 24));
+            p = p + 32;
+        }
+
+        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        h64 = seed + PRIME64_5;
+    }
+
+    h64 = h64 + (n as u64);
+
+    while p + 8 <= n {
+        let k1: u64 = xxh64_round(0, read_u64_le(data, p));
+        h64 = h64 ^ k1;
+        h64 = rotl64(h64, 27) * PRIME64_1 + PRIME64_4;
+        p = p + 8;
+    }
+
+    if p + 4 <= n {
+        h64 = h64 ^ ((read_u32_le(data, p) as u64) * PRIME64_1);
+        h64 = rotl64(h64, 23) * PRIME64_2 + PRIME64_3;
+        p = p + 4;
+    }
+
+    let rem: usize = n - p;
+    if p <= data.len && rem <= data.len - p {
+        var i: usize = 0;
+        while i < rem {
+            h64 = h64 ^ ((data[p + i] as u64) * PRIME64_5);
+            h64 = rotl64(h64, 11) * PRIME64_1;
+            i = i + 1;
+        }
+    }
+
+    // Avalanche
+    h64 = h64 ^ (h64 >> 33);
+    h64 = h64 * PRIME64_2;
+    h64 = h64 ^ (h64 >> 29);
+    h64 = h64 * PRIME64_3;
+    h64 = h64 ^ (h64 >> 32);
+    return h64;
+}
