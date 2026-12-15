@@ -46,6 +46,12 @@
 | [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | 内存 / 分配器 | 零堆裸机对齐 `BumpArena`（支持作用域快照 `arena_mark`/`arena_restore`）与 64 槽世代 `SlabPool`（防双重释放与悬空句柄） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（对齐、OOM 与世代递增校验） |
 | [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | 集合 / 数据结构 | 零堆 64 槽开放定址哈希表 `HashMap64`（splitmix64 混合、墓碑复用与 FNV-1a 64 位字节切片散列） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（FNV-1a 向量、满表更新与墓碑压测） |
 | [`wheels/fmx_ini_toml`](wheels/fmx_ini_toml/) | 配置 / 解析器 | 零堆分配 INI 与 TOML 子集配置解析器（`[section]`、`key = value`、`#`/`;` 注释、引号转义、零拷贝 `IniSpan` 与 `bool`/`i64` 解码） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（段键检索 + 6 类畸形语法拦截） |
+| [`wheels/fmx_net_pkt`](wheels/fmx_net_pkt/) | 网络 / 解析器 | 零堆裸机 Ethernet II、ARP、IPv4、UDP 与 TCP 报文头解析器及 RFC 1071 反码校验和（`net_inet_checksum`、`net_parse_*`） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（RFC 1071 向量 + 协议头长度/版本/IHL 边界校验） |
+| [`wheels/fmx_time`](wheels/fmx_time/) | 时间 / 日历 | 零堆 Howard Hinnant UTC 公历与 Unix 时间戳互转（覆盖 1970–9999 闰年与 Y2038 安全 `i64`）及 RFC 3339（`YYYY-MM-DDTHH:MM:SSZ`）格式化/解析 | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（1970/2000/Y2038/9999 往返 + 非闰年 2 月 29 日拦截） |
+| [`wheels/fmx_cli_args`](wheels/fmx_cli_args/) | 命令行 / 解析器 | 零堆裸机命令行字节流词法器，支持 `--key=value`、`--flag`、`-k`、`--` 终止符及单/双引号参数切片 | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（混合参数/引号/`--` 终止符 + 未闭合引号/尾随垃圾拦截） |
+| [`wheels/fmx_sort`](wheels/fmx_sort/) | 算法 / 排序检索 | 零堆原地迭代堆排序（`sort_i64_heap`）、插入排序（`sort_i64_insertion`）、`is_sorted_i64` 与防溢出二分查找（`bsearch_i64`、`lower_bound_i64`、`upper_bound_i64`） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`INT64_MIN`/`MAX`、重复键与 256 元素压测） |
+| [`wheels/fmx_path`](wheels/fmx_path/) | 文件系统 / 路径 | 零堆能力安全路径归一化（`path_normalize`、`path_dirname`、`path_basename`、`path_ext`、`path_has_traversal`），拒绝 `..` 逃逸、环境根目录 `/` 与 NUL 字节 | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（路径归一化、隐藏文件扩展名与越权/NUL 拦截） |
+| [`wheels/fmx_csv`](wheels/fmx_csv/) | 解析器 / 数据 | 零堆 RFC 4180 流式 CSV 行/字段迭代器（`csv_next_field`、`csv_unescape_field`），支持引号字段、双引号 `""` 转义与 CRLF/LF 换行 | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（多行 CRLF/LF/嵌换行字段 + 畸形引号/裸 CR 拦截） |
 
 ## FMXPKG 标准化打包与索引
 

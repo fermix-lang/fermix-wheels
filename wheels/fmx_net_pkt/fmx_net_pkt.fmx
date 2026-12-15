@@ -1,0 +1,245 @@
+module fmx_net_pkt;
+
+// Pure-Fermix zero-alloc freestanding network packet header parsers
+// (Ethernet II, ARP, IPv4, UDP, TCP) and RFC 1071 Internet checksum.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const NET_OK: i64 = 0;
+const NET_ERR_SHORT: i64 = -1;
+const NET_ERR_VERSION: i64 = -2;
+const NET_ERR_IHL: i64 = -3;
+const NET_ERR_LENGTH: i64 = -4;
+const NET_ERR_PROTOCOL: i64 = -5;
+
+pub frozen struct EthHeader {
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    ethertype: u16,
+    payload_off: u16,
+    payload_len: u32,
+}
+
+pub frozen struct ArpHeader {
+    htype: u16,
+    ptype: u16,
+    hlen: u8,
+    plen: u8,
+    oper: u16,
+    sha: [u8; 6],
+    tha: [u8; 6],
+    spa: u32,
+    tpa: u32,
+}
+
+pub frozen struct Ipv4Header {
+    version: u8,
+    ihl: u8,
+    dscp_ecn: u8,
+    protocol: u8,
+    total_len: u16,
+    ident: u16,
+    flags_frag: u16,
+    ttl: u8,
+    reserved: u8,
+    hdr_checksum: u16,
+    pad: u16,
+    src_ip: u32,
+    dst_ip: u32,
+    payload_off: u32,
+    payload_len: u32,
+}
+
+pub frozen struct UdpHeader {
+    src_port: u16,
+    dst_port: u16,
+    length: u16,
+    checksum: u16,
+    payload_off: u32,
+    payload_len: u32,
+}
+
+pub frozen struct TcpHeader {
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    data_off: u8,
+    flags: u8,
+    window: u16,
+    checksum: u16,
+    urgent_ptr: u16,
+    payload_off: u32,
+    payload_len: u32,
+}
+
+@no_recursion
+fn read_be16(buf: [u8], off: usize) -> u16 {
+    let hi: u32 = (buf[off] as u32) << 8;
+    let lo: u32 = buf[off + 1] as u32;
+    return (hi | lo) as u16;
+}
+
+@no_recursion
+fn read_be32(buf: [u8], off: usize) -> u32 {
+    let b0: u32 = (buf[off] as u32) << 24;
+    let b1: u32 = (buf[off + 1] as u32) << 16;
+    let b2: u32 = (buf[off + 2] as u32) << 8;
+    let b3: u32 = buf[off + 3] as u32;
+    return b0 | b1 | b2 | b3;
+}
+
+@no_recursion
+export "C" fn net_inet_checksum(data: [u8]) -> u16 {
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while i + 1 < data.len {
+        let word: u64 = ((data[i] as u64) << 8) | (data[i + 1] as u64);
+        sum = sum + word;
+        i = i + 2;
+    }
+    if i < data.len {
+        let last_word: u64 = (data[i] as u64) << 8;
+        sum = sum + last_word;
+    }
+    loop(max = 8) {
+        let carry: u64 = sum >> 16;
+        if carry == 0 {
+            break;
+        }
+        sum = (sum & 65535) + carry;
+    }
+    return ((sum ^ 65535) & 65535) as u16;
+}
+
+@no_recursion
+export "C" fn net_parse_eth(pkt: [u8], inout out_hdr: EthHeader) -> i64 {
+    if pkt.len < 14 {
+        return NET_ERR_SHORT;
+    }
+    var i: usize = 0;
+    while i < 6 {
+        out_hdr.dst_mac[i] = pkt[i];
+        out_hdr.src_mac[i] = pkt[6 + i];
+        i = i + 1;
+    }
+    out_hdr.ethertype = read_be16(pkt, 12);
+    out_hdr.payload_off = 14;
+    out_hdr.payload_len = (pkt.len - 14) as u32;
+    return NET_OK;
+}
+
+@no_recursion
+export "C" fn net_parse_arp(pkt: [u8], inout out_hdr: ArpHeader) -> i64 {
+    if pkt.len < 28 {
+        return NET_ERR_SHORT;
+    }
+    let htype: u16 = read_be16(pkt, 0);
+    let ptype: u16 = read_be16(pkt, 2);
+    let hlen: u8 = pkt[4];
+    let plen: u8 = pkt[5];
+    let oper: u16 = read_be16(pkt, 6);
+    if hlen != 6 || plen != 4 {
+        return NET_ERR_PROTOCOL;
+    }
+    out_hdr.htype = htype;
+    out_hdr.ptype = ptype;
+    out_hdr.hlen = hlen;
+    out_hdr.plen = plen;
+    out_hdr.oper = oper;
+    var i: usize = 0;
+    while i < 6 {
+        out_hdr.sha[i] = pkt[8 + i];
+        out_hdr.tha[i] = pkt[18 + i];
+        i = i + 1;
+    }
+    out_hdr.spa = read_be32(pkt, 14);
+    out_hdr.tpa = read_be32(pkt, 24);
+    return NET_OK;
+}
+
+@no_recursion
+export "C" fn net_parse_ipv4(pkt: [u8], inout out_hdr: Ipv4Header) -> i64 {
+    if pkt.len < 20 {
+        return NET_ERR_SHORT;
+    }
+    let ver_ihl: u8 = pkt[0];
+    let version: u8 = (ver_ihl >> 4) & 15;
+    let ihl: u8 = ver_ihl & 15;
+    if version != 4 {
+        return NET_ERR_VERSION;
+    }
+    if ihl < 5 {
+        return NET_ERR_IHL;
+    }
+    let hdr_bytes: usize = (ihl as usize) * 4;
+    if hdr_bytes > pkt.len {
+        return NET_ERR_SHORT;
+    }
+    let total_len: u16 = read_be16(pkt, 2);
+    let total_usize: usize = total_len as usize;
+    if total_usize < hdr_bytes || total_usize > pkt.len {
+        return NET_ERR_LENGTH;
+    }
+    out_hdr.version = version;
+    out_hdr.ihl = ihl;
+    out_hdr.dscp_ecn = pkt[1];
+    out_hdr.total_len = total_len;
+    out_hdr.ident = read_be16(pkt, 4);
+    out_hdr.flags_frag = read_be16(pkt, 6);
+    out_hdr.ttl = pkt[8];
+    out_hdr.protocol = pkt[9];
+    out_hdr.reserved = 0;
+    out_hdr.hdr_checksum = read_be16(pkt, 10);
+    out_hdr.pad = 0;
+    out_hdr.src_ip = read_be32(pkt, 12);
+    out_hdr.dst_ip = read_be32(pkt, 16);
+    out_hdr.payload_off = hdr_bytes as u32;
+    out_hdr.payload_len = (total_usize - hdr_bytes) as u32;
+    return NET_OK;
+}
+
+@no_recursion
+export "C" fn net_parse_udp(pkt: [u8], inout out_hdr: UdpHeader) -> i64 {
+    if pkt.len < 8 {
+        return NET_ERR_SHORT;
+    }
+    let length: u16 = read_be16(pkt, 4);
+    let len_usize: usize = length as usize;
+    if len_usize < 8 || len_usize > pkt.len {
+        return NET_ERR_LENGTH;
+    }
+    out_hdr.src_port = read_be16(pkt, 0);
+    out_hdr.dst_port = read_be16(pkt, 2);
+    out_hdr.length = length;
+    out_hdr.checksum = read_be16(pkt, 6);
+    out_hdr.payload_off = 8;
+    out_hdr.payload_len = (len_usize - 8) as u32;
+    return NET_OK;
+}
+
+@no_recursion
+export "C" fn net_parse_tcp(pkt: [u8], inout out_hdr: TcpHeader) -> i64 {
+    if pkt.len < 20 {
+        return NET_ERR_SHORT;
+    }
+    let data_off: u8 = (pkt[12] >> 4) & 15;
+    if data_off < 5 {
+        return NET_ERR_IHL;
+    }
+    let hdr_bytes: usize = (data_off as usize) * 4;
+    if hdr_bytes > pkt.len {
+        return NET_ERR_SHORT;
+    }
+    out_hdr.src_port = read_be16(pkt, 0);
+    out_hdr.dst_port = read_be16(pkt, 2);
+    out_hdr.seq_num = read_be32(pkt, 4);
+    out_hdr.ack_num = read_be32(pkt, 8);
+    out_hdr.data_off = data_off;
+    out_hdr.flags = pkt[13];
+    out_hdr.window = read_be16(pkt, 14);
+    out_hdr.checksum = read_be16(pkt, 16);
+    out_hdr.urgent_ptr = read_be16(pkt, 18);
+    out_hdr.payload_off = hdr_bytes as u32;
+    out_hdr.payload_len = (pkt.len - hdr_bytes) as u32;
+    return NET_OK;
+}

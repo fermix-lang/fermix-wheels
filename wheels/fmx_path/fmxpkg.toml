@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_path"
+version = "0.1.0"
+kind = "library"
+category = "filesystem"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Zero-alloc capability-safe freestanding path normalization, dirname/basename/ext, and traversal/NUL rejection"
+
+[entrypoints]
+source = "fmx_path.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

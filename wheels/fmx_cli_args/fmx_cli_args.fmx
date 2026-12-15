@@ -1,0 +1,249 @@
+module fmx_cli_args;
+
+// Pure-Fermix zero-alloc freestanding command-line byte-stream tokenizer.
+// Supports --key=value, --flag, -k, -- terminator, and single/double-quoted tokens.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const CLI_EOF: i64 = 0;
+const CLI_OK: i64 = 1;
+const CLI_ERR_UNCLOSED_QUOTE: i64 = -1;
+const CLI_ERR_EMPTY_KEY: i64 = -2;
+const CLI_ERR_TRAILING_JUNK: i64 = -3;
+
+const CLI_TOK_EOF: u32 = 0;
+const CLI_TOK_LONG_FLAG: u32 = 1;
+const CLI_TOK_LONG_OPT: u32 = 2;
+const CLI_TOK_SHORT_FLAG: u32 = 3;
+const CLI_TOK_POSITIONAL: u32 = 4;
+const CLI_TOK_TERMINATOR: u32 = 5;
+
+pub frozen struct CliParser {
+    pos: u64,
+    after_terminator: u32,
+    reserved: u32,
+}
+
+pub frozen struct CliToken {
+    kind: u32,
+    quoted: u32,
+    key_start: u64,
+    key_len: u64,
+    val_start: u64,
+    val_len: u64,
+}
+
+@no_recursion
+fn is_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+@no_recursion
+export "C" fn cli_parser_init(inout p: CliParser) -> i64 {
+    p.pos = 0;
+    p.after_terminator = 0;
+    p.reserved = 0;
+    return 0;
+}
+
+@no_recursion
+fn skip_ws(src: [u8], start: usize) -> usize {
+    var i: usize = start;
+    while i < src.len {
+        if !is_ws(src[i]) {
+            break;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+@no_recursion
+fn scan_quoted(src: [u8], open_idx: usize, quote: u8) -> i64 {
+    var i: usize = open_idx + 1;
+    while i < src.len {
+        let b: u8 = src[i];
+        if b == 92 && quote == 34 {
+            // Backslash escape inside double quotes
+            if i + 1 >= src.len {
+                return CLI_ERR_UNCLOSED_QUOTE;
+            }
+            i = i + 2;
+            continue;
+        }
+        if b == quote {
+            return i as i64;
+        }
+        i = i + 1;
+    }
+    return CLI_ERR_UNCLOSED_QUOTE;
+}
+
+@no_recursion
+export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliToken) -> i64 {
+    out_tok.kind = CLI_TOK_EOF;
+    out_tok.quoted = 0;
+    out_tok.key_start = 0;
+    out_tok.key_len = 0;
+    out_tok.val_start = 0;
+    out_tok.val_len = 0;
+
+    if (p.pos as usize) >= src.len {
+        return CLI_EOF;
+    }
+    let start: usize = skip_ws(src, p.pos as usize);
+    if start >= src.len {
+        p.pos = src.len as u64;
+        return CLI_EOF;
+    }
+
+    let first: u8 = src[start];
+
+    // Standalone quoted positional token ("..." or '...')
+    if first == 34 || first == 39 {
+        let close_i64: i64 = scan_quoted(src, start, first);
+        if close_i64 < 0 {
+            return close_i64;
+        }
+        let close_idx: usize = close_i64 as usize;
+        let next_pos: usize = close_idx + 1;
+        if next_pos < src.len && !is_ws(src[next_pos]) {
+            return CLI_ERR_TRAILING_JUNK;
+        }
+        out_tok.kind = CLI_TOK_POSITIONAL;
+        out_tok.quoted = 1;
+        out_tok.key_start = (start + 1) as u64;
+        out_tok.key_len = (close_idx - (start + 1)) as u64;
+        p.pos = next_pos as u64;
+        return CLI_OK;
+    }
+
+    // After "--" terminator, every unquoted token is positional
+    if p.after_terminator != 0 {
+        var end: usize = start;
+        while end < src.len && !is_ws(src[end]) {
+            end = end + 1;
+        }
+        out_tok.kind = CLI_TOK_POSITIONAL;
+        out_tok.key_start = start as u64;
+        out_tok.key_len = (end - start) as u64;
+        p.pos = end as u64;
+        return CLI_OK;
+    }
+
+    // Long option / flag / "--" terminator
+    if first == 45 && start + 1 < src.len && src[start + 1] == 45 {
+        // Check exact "--" terminator
+        if start + 2 == src.len || is_ws(src[start + 2]) {
+            out_tok.kind = CLI_TOK_TERMINATOR;
+            out_tok.key_start = start as u64;
+            out_tok.key_len = 2;
+            p.after_terminator = 1;
+            p.pos = (start + 2) as u64;
+            return CLI_OK;
+        }
+        // Scan key until '=' or whitespace
+        let key_s: usize = start + 2;
+        var k: usize = key_s;
+        var has_eq: bool = false;
+        while k < src.len && !is_ws(src[k]) {
+            if src[k] == 61 {
+                has_eq = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if k == key_s {
+            return CLI_ERR_EMPTY_KEY;
+        }
+        if !has_eq {
+            out_tok.kind = CLI_TOK_LONG_FLAG;
+            out_tok.key_start = key_s as u64;
+            out_tok.key_len = (k - key_s) as u64;
+            p.pos = k as u64;
+            return CLI_OK;
+        }
+        // Parse value after '=' (supports quoted value --key="a b")
+        let val_s: usize = k + 1;
+        if val_s < src.len && (src[val_s] == 34 || src[val_s] == 39) {
+            let quote: u8 = src[val_s];
+            let close_i64: i64 = scan_quoted(src, val_s, quote);
+            if close_i64 < 0 {
+                return close_i64;
+            }
+            let close_idx: usize = close_i64 as usize;
+            let next_pos: usize = close_idx + 1;
+            if next_pos < src.len && !is_ws(src[next_pos]) {
+                return CLI_ERR_TRAILING_JUNK;
+            }
+            out_tok.kind = CLI_TOK_LONG_OPT;
+            out_tok.quoted = 1;
+            out_tok.key_start = key_s as u64;
+            out_tok.key_len = (k - key_s) as u64;
+            out_tok.val_start = (val_s + 1) as u64;
+            out_tok.val_len = (close_idx - (val_s + 1)) as u64;
+            p.pos = next_pos as u64;
+            return CLI_OK;
+        }
+        var val_e: usize = val_s;
+        while val_e < src.len && !is_ws(src[val_e]) {
+            val_e = val_e + 1;
+        }
+        out_tok.kind = CLI_TOK_LONG_OPT;
+        out_tok.key_start = key_s as u64;
+        out_tok.key_len = (k - key_s) as u64;
+        out_tok.val_start = val_s as u64;
+        out_tok.val_len = (val_e - val_s) as u64;
+        p.pos = val_e as u64;
+        return CLI_OK;
+    }
+
+    // Short flag (-k) vs standalone "-" positional
+    if first == 45 && start + 1 < src.len && !is_ws(src[start + 1]) {
+        var end: usize = start + 1;
+        while end < src.len && !is_ws(src[end]) {
+            end = end + 1;
+        }
+        out_tok.kind = CLI_TOK_SHORT_FLAG;
+        out_tok.key_start = (start + 1) as u64;
+        out_tok.key_len = (end - (start + 1)) as u64;
+        p.pos = end as u64;
+        return CLI_OK;
+    }
+
+    // Plain positional argument
+    var end: usize = start;
+    while end < src.len && !is_ws(src[end]) {
+        end = end + 1;
+    }
+    out_tok.kind = CLI_TOK_POSITIONAL;
+    out_tok.key_start = start as u64;
+    out_tok.key_len = (end - start) as u64;
+    p.pos = end as u64;
+    return CLI_OK;
+}
+
+@no_recursion
+export "C" fn cli_count_tokens(src: [u8], inout out_count: u32) -> i64 {
+    var p: CliParser = CliParser.{ pos: 0, after_terminator: 0, reserved: 0 };
+    var tok: CliToken = CliToken.{
+        kind: 0,
+        quoted: 0,
+        key_start: 0,
+        key_len: 0,
+        val_start: 0,
+        val_len: 0,
+    };
+    var count: u32 = 0;
+    while true {
+        let rc: i64 = cli_next_token(src, inout p, inout tok);
+        if rc < 0 {
+            return rc;
+        }
+        if rc == CLI_EOF {
+            break;
+        }
+        count = count + 1;
+    }
+    out_count = count;
+    return 0;
+}

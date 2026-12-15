@@ -1,0 +1,250 @@
+module fmx_path;
+
+// Pure-Fermix zero-alloc capability-safe freestanding path utilities.
+// Normalizes relative paths with zero ambient root assumptions, rejecting
+// leading '/', '..' root escapes, and embedded NUL bytes.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const PATH_OK: i64 = 0;
+const PATH_ERR_NUL: i64 = -1;
+const PATH_ERR_ABSOLUTE: i64 = -2;
+const PATH_ERR_TRAVERSAL: i64 = -3;
+const PATH_ERR_BUF_SMALL: i64 = -4;
+const PATH_ERR_TOO_DEEP: i64 = -5;
+
+const MAX_SEGMENTS: usize = 64;
+
+pub frozen struct PathSpan {
+    start: u64,
+    len: u64,
+}
+
+@no_recursion
+fn has_nul(src: [u8]) -> bool {
+    var i: usize = 0;
+    while i < src.len {
+        if src[i] == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+@no_recursion
+export "C" fn path_has_traversal(src: [u8]) -> i64 {
+    if has_nul(src) {
+        return 1;
+    }
+    if src.len > 0 && src[0] == 47 {
+        return 1;
+    }
+    var depth: i64 = 0;
+    var i: usize = 0;
+    while i < src.len {
+        while i < src.len && src[i] == 47 {
+            i = i + 1;
+        }
+        if i >= src.len {
+            break;
+        }
+        let seg_start: usize = i;
+        while i < src.len && src[i] != 47 {
+            i = i + 1;
+        }
+        let seg_len: usize = i - seg_start;
+        if seg_len == 1 && src[seg_start] == 46 {
+            // "." leaves depth unchanged
+        } else if seg_len == 2 && src[seg_start] == 46 && src[seg_start + 1] == 46 {
+            depth = depth - 1;
+            if depth < 0 {
+                return 1;
+            }
+        } else {
+            depth = depth + 1;
+        }
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
+    if has_nul(src) {
+        return PATH_ERR_NUL;
+    }
+    if src.len > 0 && src[0] == 47 {
+        return PATH_ERR_ABSOLUTE;
+    }
+    var seg_starts: [usize; 64] = [0; 64];
+    var seg_lens: [usize; 64] = [0; 64];
+    var depth: usize = 0;
+
+    var i: usize = 0;
+    while i < src.len {
+        while i < src.len && src[i] == 47 {
+            i = i + 1;
+        }
+        if i >= src.len {
+            break;
+        }
+        let seg_start: usize = i;
+        while i < src.len && src[i] != 47 {
+            i = i + 1;
+        }
+        let seg_len: usize = i - seg_start;
+        if seg_len == 1 && src[seg_start] == 46 {
+            continue;
+        }
+        if seg_len == 2 && src[seg_start] == 46 && src[seg_start + 1] == 46 {
+            if depth == 0 {
+                return PATH_ERR_TRAVERSAL;
+            }
+            depth = depth - 1;
+            continue;
+        }
+        if depth >= MAX_SEGMENTS {
+            return PATH_ERR_TOO_DEEP;
+        }
+        seg_starts[depth] = seg_start;
+        seg_lens[depth] = seg_len;
+        depth = depth + 1;
+    }
+
+    if depth == 0 {
+        if dst.len < 1 {
+            return PATH_ERR_BUF_SMALL;
+        }
+        dst[0] = 46; // "."
+        return 1;
+    }
+
+    var total: usize = 0;
+    var s: usize = 0;
+    while s < depth {
+        if s > 0 {
+            total = total + 1;
+        }
+        total = total + seg_lens[s];
+        s = s + 1;
+    }
+    if total > dst.len {
+        return PATH_ERR_BUF_SMALL;
+    }
+
+    var out_pos: usize = 0;
+    s = 0;
+    while s < depth {
+        if s > 0 {
+            dst[out_pos] = 47;
+            out_pos = out_pos + 1;
+        }
+        let st: usize = seg_starts[s];
+        let ln: usize = seg_lens[s];
+        var k: usize = 0;
+        while k < ln {
+            dst[out_pos] = src[st + k];
+            out_pos = out_pos + 1;
+            k = k + 1;
+        }
+        s = s + 1;
+    }
+    return out_pos as i64;
+}
+
+@no_recursion
+fn trim_trailing_slashes(src: [u8]) -> usize {
+    var end: usize = src.len;
+    while end > 0 && src[end - 1] == 47 {
+        end = end - 1;
+    }
+    return end;
+}
+
+@no_recursion
+export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
+    if has_nul(src) {
+        return PATH_ERR_NUL;
+    }
+    let end: usize = trim_trailing_slashes(src);
+    if end == 0 {
+        out_span.start = 0;
+        out_span.len = 0;
+        return PATH_OK;
+    }
+    var slash_pos: usize = end;
+    var found: bool = false;
+    var i: usize = end;
+    while i > 0 {
+        i = i - 1;
+        if src[i] == 47 {
+            slash_pos = i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        out_span.start = 0;
+        out_span.len = 0;
+        return PATH_OK;
+    }
+    var dir_end: usize = slash_pos;
+    while dir_end > 0 && src[dir_end - 1] == 47 {
+        dir_end = dir_end - 1;
+    }
+    out_span.start = 0;
+    out_span.len = dir_end as u64;
+    return PATH_OK;
+}
+
+@no_recursion
+export "C" fn path_basename(src: [u8], inout out_span: PathSpan) -> i64 {
+    if has_nul(src) {
+        return PATH_ERR_NUL;
+    }
+    let end: usize = trim_trailing_slashes(src);
+    if end == 0 {
+        out_span.start = 0;
+        out_span.len = 0;
+        return PATH_OK;
+    }
+    var i: usize = end;
+    while i > 0 {
+        i = i - 1;
+        if src[i] == 47 {
+            out_span.start = (i + 1) as u64;
+            out_span.len = (end - (i + 1)) as u64;
+            return PATH_OK;
+        }
+    }
+    out_span.start = 0;
+    out_span.len = end as u64;
+    return PATH_OK;
+}
+
+@no_recursion
+export "C" fn path_ext(src: [u8], inout out_span: PathSpan) -> i64 {
+    var base: PathSpan = PathSpan.{ start: 0, len: 0 };
+    let rc: i64 = path_basename(src, inout base);
+    if rc != PATH_OK {
+        return rc;
+    }
+    let b_start: usize = base.start as usize;
+    let b_len: usize = base.len as usize;
+    if b_len <= 1 {
+        out_span.start = 0;
+        out_span.len = 0;
+        return PATH_OK;
+    }
+    var i: usize = b_len;
+    while i > 1 {
+        i = i - 1;
+        if src[b_start + i] == 46 {
+            out_span.start = (b_start + i + 1) as u64;
+            out_span.len = (b_len - (i + 1)) as u64;
+            return PATH_OK;
+        }
+    }
+    out_span.start = 0;
+    out_span.len = 0;
+    return PATH_OK;
+}

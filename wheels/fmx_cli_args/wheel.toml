@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_cli_args"
+category = "cli"
+entry = "fmx_cli_args.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding command-line flag, option, terminator, and quoted positional byte-stream tokenizer"
+abi_header = "lib"

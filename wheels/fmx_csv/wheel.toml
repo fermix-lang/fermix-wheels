@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_csv"
+category = "parsers"
+entry = "fmx_csv.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Zero-alloc freestanding RFC 4180 streaming CSV row/field iterator with quoted fields, doubled quotes, and CRLF/LF"
+abi_header = "lib"

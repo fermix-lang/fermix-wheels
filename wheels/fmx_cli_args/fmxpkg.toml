@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_cli_args"
+version = "0.1.0"
+kind = "library"
+category = "cli"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Zero-alloc freestanding command-line flag, option, terminator, and quoted positional byte-stream tokenizer"
+
+[entrypoints]
+source = "fmx_cli_args.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

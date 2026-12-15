@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_time"
+version = "0.1.0"
+kind = "library"
+category = "time"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Zero-alloc freestanding UTC civil calendar conversion (Howard Hinnant, Y2038-safe i64) and RFC 3339 formatter/parser"
+
+[entrypoints]
+source = "fmx_time.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

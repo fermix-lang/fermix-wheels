@@ -1,0 +1,209 @@
+module fmx_csv;
+
+// Pure-Fermix zero-alloc freestanding RFC 4180 streaming CSV row/field iterator.
+// Supports quoted fields, doubled "" quotes, embedded commas/newlines,
+// CRLF/LF line endings, and strict unclosed-quote / bad-quote rejection.
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const CSV_EOF: i64 = 0;
+const CSV_OK: i64 = 1;
+const CSV_ERR_UNCLOSED_QUOTE: i64 = -1;
+const CSV_ERR_BAD_QUOTE: i64 = -2;
+const CSV_ERR_BARE_CR: i64 = -3;
+const CSV_ERR_BUF_SMALL: i64 = -4;
+
+pub frozen struct CsvReader {
+    pos: u64,
+    row: u32,
+    col: u32,
+    pending_empty: u32,
+    done: u32,
+}
+
+pub frozen struct CsvField {
+    start: u64,
+    len: u64,
+    row: u32,
+    col: u32,
+    quoted: u32,
+    end_of_row: u32,
+}
+
+@no_recursion
+export "C" fn csv_reader_init(inout r: CsvReader) -> i64 {
+    r.pos = 0;
+    r.row = 0;
+    r.col = 0;
+    r.pending_empty = 0;
+    r.done = 0;
+    return 0;
+}
+
+@no_recursion
+export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: CsvField) -> i64 {
+    out_field.start = 0;
+    out_field.len = 0;
+    out_field.row = r.row;
+    out_field.col = r.col;
+    out_field.quoted = 0;
+    out_field.end_of_row = 0;
+
+    if r.done != 0 {
+        return CSV_EOF;
+    }
+
+    let pos: usize = r.pos as usize;
+    if pos >= src.len {
+        if r.pending_empty != 0 {
+            // Trailing comma immediately before EOF produces one empty final field
+            out_field.start = src.len as u64;
+            out_field.len = 0;
+            out_field.end_of_row = 1;
+            r.pending_empty = 0;
+            r.done = 1;
+            r.row = r.row + 1;
+            r.col = 0;
+            return CSV_OK;
+        }
+        r.done = 1;
+        return CSV_EOF;
+    }
+
+    r.pending_empty = 0;
+
+    if src[pos] == 34 {
+        // RFC 4180 quoted field
+        let content_start: usize = pos + 1;
+        var i: usize = content_start;
+        while i < src.len {
+            if src[i] == 34 {
+                if i + 1 < src.len && src[i + 1] == 34 {
+                    // Doubled "" escape inside quoted field
+                    i = i + 2;
+                    continue;
+                }
+                // Closing quote found at i
+                let content_end: usize = i;
+                let after: usize = i + 1;
+                out_field.start = content_start as u64;
+                out_field.len = (content_end - content_start) as u64;
+                out_field.quoted = 1;
+
+                if after >= src.len {
+                    out_field.end_of_row = 1;
+                    r.pos = src.len as u64;
+                    r.done = 1;
+                    r.row = r.row + 1;
+                    r.col = 0;
+                    return CSV_OK;
+                }
+                if src[after] == 44 {
+                    out_field.end_of_row = 0;
+                    r.pos = (after + 1) as u64;
+                    r.col = r.col + 1;
+                    if after + 1 >= src.len {
+                        r.pending_empty = 1;
+                    }
+                    return CSV_OK;
+                }
+                if src[after] == 10 {
+                    out_field.end_of_row = 1;
+                    r.pos = (after + 1) as u64;
+                    r.row = r.row + 1;
+                    r.col = 0;
+                    return CSV_OK;
+                }
+                if src[after] == 13 {
+                    if after + 1 < src.len && src[after + 1] == 10 {
+                        out_field.end_of_row = 1;
+                        r.pos = (after + 2) as u64;
+                        r.row = r.row + 1;
+                        r.col = 0;
+                        return CSV_OK;
+                    }
+                    return CSV_ERR_BARE_CR;
+                }
+                return CSV_ERR_BAD_QUOTE;
+            }
+            i = i + 1;
+        }
+        return CSV_ERR_UNCLOSED_QUOTE;
+    }
+
+    // Unquoted field
+    var i: usize = pos;
+    while i < src.len {
+        let b: u8 = src[i];
+        if b == 34 {
+            return CSV_ERR_BAD_QUOTE;
+        }
+        if b == 44 {
+            out_field.start = pos as u64;
+            out_field.len = (i - pos) as u64;
+            out_field.end_of_row = 0;
+            r.pos = (i + 1) as u64;
+            r.col = r.col + 1;
+            if i + 1 >= src.len {
+                r.pending_empty = 1;
+            }
+            return CSV_OK;
+        }
+        if b == 10 {
+            out_field.start = pos as u64;
+            out_field.len = (i - pos) as u64;
+            out_field.end_of_row = 1;
+            r.pos = (i + 1) as u64;
+            r.row = r.row + 1;
+            r.col = 0;
+            return CSV_OK;
+        }
+        if b == 13 {
+            if i + 1 < src.len && src[i + 1] == 10 {
+                out_field.start = pos as u64;
+                out_field.len = (i - pos) as u64;
+                out_field.end_of_row = 1;
+                r.pos = (i + 2) as u64;
+                r.row = r.row + 1;
+                r.col = 0;
+                return CSV_OK;
+            }
+            return CSV_ERR_BARE_CR;
+        }
+        i = i + 1;
+    }
+
+    // Reached EOF on unquoted field
+    out_field.start = pos as u64;
+    out_field.len = (src.len - pos) as u64;
+    out_field.end_of_row = 1;
+    r.pos = src.len as u64;
+    r.done = 1;
+    r.row = r.row + 1;
+    r.col = 0;
+    return CSV_OK;
+}
+
+@no_recursion
+export "C" fn csv_unescape_field(src: [u8], field: CsvField, inout dst: [u8]) -> i64 {
+    let start: usize = field.start as usize;
+    let flen: usize = field.len as usize;
+    if start > src.len || flen > src.len - start {
+        return CSV_ERR_BUF_SMALL;
+    }
+    var i: usize = 0;
+    var out_pos: usize = 0;
+    while i < flen {
+        if out_pos >= dst.len {
+            return CSV_ERR_BUF_SMALL;
+        }
+        let b: u8 = src[start + i];
+        dst[out_pos] = b;
+        out_pos = out_pos + 1;
+        if field.quoted != 0 && b == 34 && i + 1 < flen && src[start + i + 1] == 34 {
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out_pos as i64;
+}
