@@ -8,14 +8,15 @@ module fmx_lz4;
 //   - Extended lengths: 255-byte chains terminated by a byte < 255
 //   - Backward match offset: 16-bit little-endian (1..=65535)
 //   - Final sequence: literals only (last >= 5 bytes always literals)
+//   - Hot paths use #102 fixed-width LE loads (@load_u16_le, @load_u32_le, @load_u64_le),
+//     wildcopy intrinsics (@copy_8, @copy_16), and @fill_slice.
 
-const MINMATCH: i64 = 4;
-const LASTLITERALS: i64 = 5;
-const MFLIMIT: i64 = 12;
-const MAX_DISTANCE: i64 = 65535;
-const HASH_MULT: i64 = 2654435761;
-const HASH_MASK: i64 = 4095;
-const MASK32: i64 = 4294967295;
+const MINMATCH: usize = 4;
+const LASTLITERALS: usize = 5;
+const MFLIMIT: usize = 12;
+const MAX_DISTANCE: usize = 65535;
+const HASH_MULT: u64 = 2654435761;
+const HASH_MASK: usize = 4095;
 const MAX_BUF: i64 = 66000;
 
 pub enum CodecErr {
@@ -58,77 +59,141 @@ fn codec_err_pos(e: CodecErr) -> i64 {
     };
 }
 
-fn read_u32_le(inout c: Lz4Codec, pos: i64) -> i64 {
-    let b0: i64 = c.src[pos] as i64;
-    let b1: i64 = c.src[pos + 1] as i64;
-    let b2: i64 = c.src[pos + 2] as i64;
-    let b3: i64 = c.src[pos + 3] as i64;
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+// Overflow-free 32-bit Knuth/LZ4 multiplicative hash (12-bit table index 0..4095).
+fn hash4(val: u32) -> usize {
+    let prod: u64 = ((val as u64) * HASH_MULT) & 4294967295;
+    return ((prod >> 20) as usize) & HASH_MASK;
 }
 
-// Overflow-free 32-bit Knuth/LZ4 multiplicative hash (12-bit table index 0..4095).
-fn hash4(val: i64) -> i64 {
-    let lo: i64 = val & 65535;
-    let hi: i64 = (val >> 16) & 65535;
-    let p_lo: i64 = lo * HASH_MULT;
-    let p_hi: i64 = ((hi * HASH_MULT) & 65535) << 16;
-    let prod32: i64 = (p_lo + p_hi) & MASK32;
-    return (prod32 >> 20) & HASH_MASK;
+// Wildcopy non-overlapping literals from c.src to c.dst using @copy_16 / @copy_8 + byte tail.
+fn copy_literals_wild(inout c: Lz4Codec, op_start: usize, src_start: usize, count: usize) -> usize {
+    var op: usize = op_start;
+    var sp: usize = src_start;
+    var rem: usize = count;
+    while rem >= 16 {
+        @copy_16(inout c.dst, op, c.src, sp);
+        sp += 16;
+        op += 16;
+        rem -= 16;
+    }
+    if rem >= 8 {
+        @copy_8(inout c.dst, op, c.src, sp);
+        sp += 8;
+        op += 8;
+        rem -= 8;
+    }
+    while rem > 0 {
+        c.dst[op] = c.src[sp];
+        sp += 1;
+        op += 1;
+        rem -= 1;
+    }
+    return op;
+}
+
+// Copy an LZ4 backward match safely without UB:
+//   - offset == 1: RLE bulk @fill_slice
+//   - offset >= 16: non-overlapping @copy_16 + @copy_8 wildcopy + byte tail
+//   - 8 <= offset < 16: non-overlapping @copy_8 wildcopy + byte tail
+//   - 2 <= offset < 8: overlapping RLE byte-by-byte loop
+fn copy_match_wild(inout c: Lz4Codec, op_start: usize, offset: usize, match_len: usize) -> usize {
+    var op: usize = op_start;
+    var rem: usize = match_len;
+    if offset == 1 {
+        let fill_byte: u8 = c.dst[op - 1];
+        @fill_slice(inout c.dst, op, match_len, fill_byte);
+        return op + match_len;
+    }
+    var mp: usize = op - offset;
+    if offset >= 16 {
+        while rem >= 16 {
+            @copy_16(inout c.dst, op, c.dst, mp);
+            op += 16;
+            mp += 16;
+            rem -= 16;
+        }
+        if rem >= 8 {
+            @copy_8(inout c.dst, op, c.dst, mp);
+            op += 8;
+            mp += 8;
+            rem -= 8;
+        }
+    } else if offset >= 8 {
+        while rem >= 8 {
+            @copy_8(inout c.dst, op, c.dst, mp);
+            op += 8;
+            mp += 8;
+            rem -= 8;
+        }
+    }
+    while rem > 0 {
+        c.dst[op] = c.dst[mp];
+        op += 1;
+        mp += 1;
+        rem -= 1;
+    }
+    return op;
 }
 
 // Core pure-Fermix LZ4 block compressor returning `i64 ! CodecErr`.
-fn lz4_compress_core(inout c: Lz4Codec, src_len: i64, dst_cap: i64) -> i64 ! CodecErr {
-    if src_len < 0 || src_len > MAX_BUF {
-        fail CodecErr.TruncatedInput(src_len);
+fn lz4_compress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i64 ! CodecErr {
+    if src_len_i64 < 0 || src_len_i64 > MAX_BUF {
+        fail CodecErr.TruncatedInput(src_len_i64);
     }
-    if dst_cap < 0 || dst_cap > MAX_BUF {
+    if dst_cap_i64 < 0 || dst_cap_i64 > MAX_BUF {
         fail CodecErr.OutputTooSmall(0);
     }
-    if src_len == 0 {
+    if src_len_i64 == 0 {
         return 0;
     }
 
-    // Hash table storing `pos + 1` (0 = empty slot), initialized via `[0; 4096]`.
-    var htable: [i64; 4096] = [0; 4096];
+    let src_len: usize = src_len_i64 as usize;
+    let dst_cap: usize = dst_cap_i64 as usize;
 
-    var ip: i64 = 0;
-    var anchor: i64 = 0;
-    var op: i64 = 0;
+    // Hash table storing `pos + 1` (0 = empty slot), initialized via `[0; 4096]`.
+    var htable: [u32; 4096] = [0; 4096];
+
+    var ip: usize = 0;
+    var anchor: usize = 0;
+    var op: usize = 0;
 
     if src_len >= MFLIMIT {
-        let mf_limit: i64 = src_len - MFLIMIT;
-        let match_limit: i64 = src_len - LASTLITERALS;
+        let mf_limit: usize = src_len - MFLIMIT;
+        let match_limit: usize = src_len - LASTLITERALS;
 
         // Seed hash table at position 0, start searching at position 1.
-        let h0: i64 = hash4(read_u32_le(inout c, 0));
+        let h0: usize = hash4(@load_u32_le(c.src, 0)) & 4095;
         htable[h0] = 1;
         ip = 1;
 
         while ip <= mf_limit {
             // Find next 4-byte match with standard LZ4 skip-acceleration.
             var found: i64 = 0;
-            var ref_pos: i64 = 0;
-            var search_nb: i64 = 64;
+            var ref_pos: usize = 0;
+            var search_nb: usize = 64;
 
             while ip <= mf_limit && found == 0 {
-                let cur_u32: i64 = read_u32_le(inout c, ip);
-                let h: i64 = hash4(cur_u32);
-                let entry: i64 = htable[h];
-                htable[h] = ip + 1;
+                let cur_u32: u32 = @load_u32_le(c.src, ip);
+                let h: usize = hash4(cur_u32) & 4095;
+                let entry: u32 = htable[h];
+                htable[h] = (ip + 1) as u32;
 
                 if entry > 0 {
-                    let cand: i64 = entry - 1;
-                    let dist: i64 = ip - cand;
-                    if dist > 0 && dist <= MAX_DISTANCE && read_u32_le(inout c, cand) == cur_u32 {
+                    let cand: usize = (entry - 1) as usize;
+                    if ip > cand && ip - cand <= MAX_DISTANCE && @load_u32_le(c.src, cand) == cur_u32 {
                         ref_pos = cand;
                         found = 1;
                     }
                 }
 
                 if found == 0 {
-                    let step: i64 = search_nb >> 6;
-                    search_nb = search_nb + 1;
-                    ip = ip + step;
+                    let step: usize = search_nb >> 6;
+                    search_nb += 1;
+                    if step > src_len - ip {
+                        ip = src_len;
+                    } else {
+                        ip += step;
+                    }
                 }
             }
 
@@ -136,172 +201,179 @@ fn lz4_compress_core(inout c: Lz4Codec, src_len: i64, dst_cap: i64) -> i64 ! Cod
                 // No more matches before mf_limit; exit to emit final literals.
                 ip = src_len;
             } else {
-                // Extend match forward up to match_limit (preserving LASTLITERALS).
-                var match_len: i64 = MINMATCH;
-                while ip + match_len < match_limit && c.src[ref_pos + match_len] == c.src[ip + match_len] {
-                    match_len = match_len + 1;
+                // Extend match forward 8 bytes at a time via @load_u64_le + byte tail.
+                var cmp_ip: usize = ip + MINMATCH;
+                var cmp_ref: usize = ref_pos + MINMATCH;
+                while cmp_ip + 8 <= match_limit {
+                    if @load_u64_le(c.src, cmp_ref) != @load_u64_le(c.src, cmp_ip) {
+                        break;
+                    }
+                    cmp_ip += 8;
+                    cmp_ref += 8;
                 }
+                while cmp_ip < match_limit && c.src[cmp_ref] == c.src[cmp_ip] {
+                    cmp_ip += 1;
+                    cmp_ref += 1;
+                }
+                let match_len: usize = cmp_ip - ip;
 
-                let lit_len: i64 = ip - anchor;
-                let ml_base: i64 = match_len - MINMATCH;
+                let lit_len: usize = ip - anchor;
+                let ml_base: usize = match_len - MINMATCH;
 
-                var lit_tok: i64 = lit_len;
+                var lit_tok: usize = lit_len;
                 if lit_tok > 15 {
                     lit_tok = 15;
                 }
-                var ml_tok: i64 = ml_base;
+                var ml_tok: usize = ml_base;
                 if ml_tok > 15 {
                     ml_tok = 15;
                 }
 
                 // Emit token byte.
                 if op >= dst_cap {
-                    fail CodecErr.OutputTooSmall(op + 1);
+                    fail CodecErr.OutputTooSmall((op + 1) as i64);
                 }
                 c.dst[op] = (((lit_tok << 4) | ml_tok) & 255) as u8;
-                op = op + 1;
+                op += 1;
 
                 // Emit extended literal length bytes.
                 if lit_len >= 15 {
-                    var rem_lit: i64 = lit_len - 15;
+                    var rem_lit: usize = lit_len - 15;
                     while rem_lit >= 255 {
                         if op >= dst_cap {
-                            fail CodecErr.OutputTooSmall(op + 1);
+                            fail CodecErr.OutputTooSmall((op + 1) as i64);
                         }
                         c.dst[op] = 255 as u8;
-                        op = op + 1;
-                        rem_lit = rem_lit - 255;
+                        op += 1;
+                        rem_lit -= 255;
                     }
                     if op >= dst_cap {
-                        fail CodecErr.OutputTooSmall(op + 1);
+                        fail CodecErr.OutputTooSmall((op + 1) as i64);
                     }
                     c.dst[op] = (rem_lit & 255) as u8;
-                    op = op + 1;
+                    op += 1;
                 }
 
-                // Copy literals.
-                if op + lit_len > dst_cap {
-                    fail CodecErr.OutputTooSmall(op + lit_len);
+                // Copy literals via @copy_16/@copy_8 wildcopy.
+                if lit_len > dst_cap - op {
+                    fail CodecErr.OutputTooSmall((op + lit_len) as i64);
                 }
-                var li: i64 = 0;
-                while li < lit_len {
-                    c.dst[op] = c.src[anchor + li];
-                    op = op + 1;
-                    li = li + 1;
+                if lit_len > 0 {
+                    op = copy_literals_wild(inout c, op, anchor, lit_len);
                 }
 
                 // Emit 16-bit little-endian match offset.
-                if op + 2 > dst_cap {
-                    fail CodecErr.OutputTooSmall(op + 2);
+                if 2 > dst_cap - op {
+                    fail CodecErr.OutputTooSmall((op + 2) as i64);
                 }
-                let offset: i64 = ip - ref_pos;
+                let offset: usize = ip - ref_pos;
                 c.dst[op] = (offset & 255) as u8;
                 c.dst[op + 1] = ((offset >> 8) & 255) as u8;
-                op = op + 2;
+                op += 2;
 
                 // Emit extended match length bytes.
                 if ml_base >= 15 {
-                    var rem_ml: i64 = ml_base - 15;
+                    var rem_ml: usize = ml_base - 15;
                     while rem_ml >= 255 {
                         if op >= dst_cap {
-                            fail CodecErr.OutputTooSmall(op + 1);
+                            fail CodecErr.OutputTooSmall((op + 1) as i64);
                         }
                         c.dst[op] = 255 as u8;
-                        op = op + 1;
-                        rem_ml = rem_ml - 255;
+                        op += 1;
+                        rem_ml -= 255;
                     }
                     if op >= dst_cap {
-                        fail CodecErr.OutputTooSmall(op + 1);
+                        fail CodecErr.OutputTooSmall((op + 1) as i64);
                     }
                     c.dst[op] = (rem_ml & 255) as u8;
-                    op = op + 1;
+                    op += 1;
                 }
 
-                ip = ip + match_len;
+                ip += match_len;
                 anchor = ip;
 
                 // Update hash table just before next search position (standard LZ4).
                 if ip <= mf_limit && ip >= 2 {
-                    let h_prev: i64 = hash4(read_u32_le(inout c, ip - 2));
-                    htable[h_prev] = ip - 1;
+                    let h_prev: usize = hash4(@load_u32_le(c.src, ip - 2)) & 4095;
+                    htable[h_prev] = (ip - 1) as u32;
                 }
             }
         }
     }
 
     // Emit final literals sequence (no offset, no match).
-    let last_lit: i64 = src_len - anchor;
-    var last_tok: i64 = last_lit;
+    let last_lit: usize = src_len - anchor;
+    var last_tok: usize = last_lit;
     if last_tok > 15 {
         last_tok = 15;
     }
 
     if op >= dst_cap {
-        fail CodecErr.OutputTooSmall(op + 1);
+        fail CodecErr.OutputTooSmall((op + 1) as i64);
     }
     c.dst[op] = ((last_tok << 4) & 255) as u8;
-    op = op + 1;
+    op += 1;
 
     if last_lit >= 15 {
-        var rem_last: i64 = last_lit - 15;
+        var rem_last: usize = last_lit - 15;
         while rem_last >= 255 {
             if op >= dst_cap {
-                fail CodecErr.OutputTooSmall(op + 1);
+                fail CodecErr.OutputTooSmall((op + 1) as i64);
             }
             c.dst[op] = 255 as u8;
-            op = op + 1;
-            rem_last = rem_last - 255;
+            op += 1;
+            rem_last -= 255;
         }
         if op >= dst_cap {
-            fail CodecErr.OutputTooSmall(op + 1);
+            fail CodecErr.OutputTooSmall((op + 1) as i64);
         }
         c.dst[op] = (rem_last & 255) as u8;
-        op = op + 1;
+        op += 1;
     }
 
-    if op + last_lit > dst_cap {
-        fail CodecErr.OutputTooSmall(op + last_lit);
+    if last_lit > dst_cap - op {
+        fail CodecErr.OutputTooSmall((op + last_lit) as i64);
     }
-    var fi: i64 = 0;
-    while fi < last_lit {
-        c.dst[op] = c.src[anchor + fi];
-        op = op + 1;
-        fi = fi + 1;
+    if last_lit > 0 {
+        op = copy_literals_wild(inout c, op, anchor, last_lit);
     }
 
-    return op;
+    return op as i64;
 }
 
 // Core pure-Fermix LZ4 block decompressor returning `i64 ! CodecErr`.
-fn lz4_decompress_core(inout c: Lz4Codec, src_len: i64, dst_cap: i64) -> i64 ! CodecErr {
-    if src_len < 0 || src_len > MAX_BUF {
-        fail CodecErr.TruncatedInput(src_len);
+fn lz4_decompress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i64 ! CodecErr {
+    if src_len_i64 < 0 || src_len_i64 > MAX_BUF {
+        fail CodecErr.TruncatedInput(src_len_i64);
     }
-    if dst_cap < 0 || dst_cap > MAX_BUF {
+    if dst_cap_i64 < 0 || dst_cap_i64 > MAX_BUF {
         fail CodecErr.OutputTooSmall(0);
     }
-    if src_len == 0 {
+    if src_len_i64 == 0 {
         return 0;
     }
 
-    var ip: i64 = 0;
-    var op: i64 = 0;
+    let src_len: usize = src_len_i64 as usize;
+    let dst_cap: usize = dst_cap_i64 as usize;
+
+    var ip: usize = 0;
+    var op: usize = 0;
 
     while ip < src_len {
-        let token: i64 = c.src[ip] as i64;
-        ip = ip + 1;
+        let token: usize = c.src[ip] as usize;
+        ip += 1;
 
         // Decode literal length.
-        var lit_len: i64 = (token >> 4) & 15;
+        var lit_len: usize = (token >> 4) & 15;
         if lit_len == 15 {
             var more: i64 = 1;
             while more == 1 {
                 if ip >= src_len {
-                    fail CodecErr.TruncatedInput(ip);
+                    fail CodecErr.TruncatedInput(ip as i64);
                 }
-                let ext: i64 = c.src[ip] as i64;
-                ip = ip + 1;
-                lit_len = lit_len + ext;
+                let ext: usize = c.src[ip] as usize;
+                ip += 1;
+                lit_len += ext;
                 if ext < 255 {
                     more = 0;
                 }
@@ -309,81 +381,69 @@ fn lz4_decompress_core(inout c: Lz4Codec, src_len: i64, dst_cap: i64) -> i64 ! C
         }
 
         // Validate input and output bounds for literals.
-        if ip + lit_len > src_len {
-            fail CodecErr.TruncatedInput(ip);
+        if lit_len > src_len - ip {
+            fail CodecErr.TruncatedInput(ip as i64);
         }
-        if op + lit_len > dst_cap {
-            fail CodecErr.OutputTooSmall(op + lit_len);
+        if lit_len > dst_cap - op {
+            fail CodecErr.OutputTooSmall((op + lit_len) as i64);
         }
 
-        // Copy literals.
-        var li: i64 = 0;
-        while li < lit_len {
-            c.dst[op] = c.src[ip];
-            ip = ip + 1;
-            op = op + 1;
-            li = li + 1;
+        // Copy literals via @copy_16/@copy_8 wildcopy.
+        if lit_len > 0 {
+            op = copy_literals_wild(inout c, op, ip, lit_len);
+            ip += lit_len;
         }
 
         // Standard LZ4 end-of-block check: last sequence ends right after literals.
         if ip == src_len {
             if (token & 15) != 0 {
-                fail CodecErr.CorruptMatch(ip);
+                fail CodecErr.CorruptMatch(ip as i64);
             }
-            return op;
+            return op as i64;
         }
 
-        // Read 16-bit little-endian match offset.
-        if ip + 2 > src_len {
-            fail CodecErr.TruncatedInput(ip);
+        // Read 16-bit little-endian match offset via @load_u16_le.
+        if 2 > src_len - ip {
+            fail CodecErr.TruncatedInput(ip as i64);
         }
-        let off_lo: i64 = c.src[ip] as i64;
-        let off_hi: i64 = c.src[ip + 1] as i64;
-        ip = ip + 2;
-        let offset: i64 = off_lo | (off_hi << 8);
+        let offset: usize = @load_u16_le(c.src, ip) as usize;
+        ip += 2;
 
         if offset == 0 || offset > op {
-            fail CodecErr.InvalidOffset(ip - 2);
+            fail CodecErr.InvalidOffset((ip - 2) as i64);
         }
 
         // Decode match length.
-        var match_len: i64 = (token & 15) + MINMATCH;
+        var match_len: usize = (token & 15) + MINMATCH;
         if (token & 15) == 15 {
             var more_m: i64 = 1;
             while more_m == 1 {
                 if ip >= src_len {
-                    fail CodecErr.TruncatedInput(ip);
+                    fail CodecErr.TruncatedInput(ip as i64);
                 }
-                let ext_m: i64 = c.src[ip] as i64;
-                ip = ip + 1;
-                match_len = match_len + ext_m;
+                let ext_m: usize = c.src[ip] as usize;
+                ip += 1;
+                match_len += ext_m;
                 if ext_m < 255 {
                     more_m = 0;
                 }
             }
         }
 
-        if op + match_len > dst_cap {
-            fail CodecErr.OutputTooSmall(op + match_len);
+        if match_len > dst_cap - op {
+            fail CodecErr.OutputTooSmall((op + match_len) as i64);
         }
 
-        // Copy match byte-by-byte (supports overlapping RLE matches where offset < match_len).
-        var match_pos: i64 = op - offset;
-        var mi: i64 = 0;
-        while mi < match_len {
-            c.dst[op] = c.dst[match_pos];
-            op = op + 1;
-            match_pos = match_pos + 1;
-            mi = mi + 1;
-        }
+        // Copy match via RLE fill, @copy_16/@copy_8 wildcopy, or safe overlap loop.
+        op = copy_match_wild(inout c, op, offset, match_len);
 
         // Standard LZ4 requires a trailing literal sequence after every match.
         if ip >= src_len {
-            fail CodecErr.CorruptMatch(ip);
+            fail CodecErr.CorruptMatch(ip as i64);
         }
     }
 
-    return op;
+    return op as i64;
 }
 
 export "C" fn lz4_compress_bound(src_len: i64) -> i64 {
