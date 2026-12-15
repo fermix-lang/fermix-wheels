@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_pid_fixed"
+version = "0.1.0"
+kind = "library"
+category = "control"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Freestanding HLS-compatible saturating anti-windup Q16.16 fixed-point PID controller with bump-less mode switch and derivative-on-measurement"
+
+[entrypoints]
+source = "fmx_pid_fixed.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c99", "c23"]

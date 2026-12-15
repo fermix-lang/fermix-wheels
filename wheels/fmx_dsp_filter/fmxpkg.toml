@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_dsp_filter"
+version = "0.1.0"
+kind = "library"
+category = "dsp"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Freestanding HLS-compatible Q15/Q31 fixed-point FIR and IIR biquad filter kernels using @sat_mul/@sat_add and bounded loop(max = N)"
+
+[entrypoints]
+source = "fmx_dsp_filter.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c99", "c23"]

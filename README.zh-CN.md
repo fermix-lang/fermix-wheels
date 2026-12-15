@@ -56,6 +56,9 @@
 | [`wheels/fmx_xxhash`](wheels/fmx_xxhash/) | 哈希 / 校验和 | 零堆裸机 XXH32 与 XXH64 高速非加密校验和（`xxh32`、`xxh64`），结合支配区间 BCE 优化 16B/32B 分条循环 | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（Cyan4973 0..222B 规范向量 + ASCII） |
 | [`wheels/fmx_bitset`](wheels/fmx_bitset/) | 容器 / 分配器 | 零堆切片式位图与页帧位图分配器（`bitset_clear_all`、`bitset_set_all`、`bitset_popcount`、`bitset_find_first_zero`/`one`、`bitset_set_range`、`bitset_and_into`/`or_into`），采用 `@fill_slice` 与支配区间 BCE | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（批量填充、SWAR popcount、区间/越界/按位门禁） |
 | [`wheels/fmx_url`](wheels/fmx_url/) | 网络 / 解析器 | 零堆 RFC 3986 URI/URL 解析器（`url_parse`，支持 IPv6 `[::1]` 与端口校验）及严格百分号编解码器（`url_percent_encode`、`url_percent_decode`，采用 `@copy_slice`） | `fermix1 check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（IPv6/端口/查询/片段 + 百分号往返 + 10 项对抗拦截） |
+| [`wheels/fmx_dsp_filter`](wheels/fmx_dsp_filter/) | FPGA / DSP 信号处理 | 裸机 HLS 兼容 Q15/Q31 定点 FIR 与直接 I 型 IIR 二阶节（Biquad）滤波内核（`dsp_fir_q15_*`、`dsp_fir_q31_*`、`dsp_biquad_q15_*`、`dsp_biquad_q31_*`），采用 `@sat_mul`/`@sat_add`/`@sat_clamp` 与有界 `loop(max = N)` | `fermix1 check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（冲激/阶跃响应、饱和钳位与 `post_shift` 门禁） |
+| [`wheels/fmx_axi_stream`](wheels/fmx_axi_stream/) | FPGA / 互连总线 | 裸机 HLS 兼容 AMBA 4 AXI4-Stream `@packed frozen struct` 拍/帧封装（`AxisBeat64` 15B、`AxisFrameHeader` 11B）、TLAST/TKEEP 字节掩码打包、有界零堆 `AxisFifo32` 与双寄存器 `AxisSkidBuf` 反压流水 | `fermix1 check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`@packed` 布局、帧往返、FIFO 溢出与 Skid Buffer 周期门禁） |
+| [`wheels/fmx_pid_fixed`](wheels/fmx_pid_fixed/) | FPGA / 实时控制 | 裸机 HLS 兼容饱和抗积分饱和 Q16.16 定点 PID 控制器（`pid_q16_*`），支持条件积分抗饱和、测量值微分（防设定值阶跃微分冲击）、无扰动 MANUAL<->AUTO 切换与有界批量步进 | `fermix1 check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（零微分冲击、抗饱和、无扰切换与闭环收敛门禁） |
 
 ## FMXPKG 标准化打包与索引
 

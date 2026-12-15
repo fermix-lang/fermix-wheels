@@ -1,0 +1,243 @@
+module fmx_pid_fixed;
+
+// Pure-Fermix freestanding Q16.16 fixed-point PID controller for FPGA/HLS & real-time control.
+// Features:
+// - Saturating Q16.16 arithmetic using @sat_mul / @sat_add / @sat_sub / @sat_clamp.
+// - Clamping anti-windup (conditional integration when output is saturated).
+// - Derivative-on-measurement (immune to derivative kick on setpoint steps).
+// - Bump-less MANUAL <-> AUTO mode switching.
+// - Bounded batch control loop via `loop(max = 1024)`.
+
+const Q16_ONE: i64 = 65536;
+const Q16_HALF: i64 = 32768;
+const I32_MIN_64: i64 = -2147483648;
+const I32_MAX_64: i64 = 2147483647;
+const MAX_BATCH: usize = 1024;
+
+const PID_MODE_MANUAL: u8 = 0;
+const PID_MODE_AUTO: u8 = 1;
+
+const OK: i64 = 0;
+const ERR_INVALID_DT: i64 = -1;
+const ERR_INVALID_LIMITS: i64 = -2;
+const ERR_INVALID_MODE: i64 = -3;
+const ERR_LEN_MISMATCH: i64 = -4;
+const ERR_BATCH_TOO_LARGE: i64 = -5;
+
+pub frozen struct PidQ16State {
+    kp: i32,
+    ki: i32,
+    kd: i32,
+    dt: i32,
+    out_min: i32,
+    out_max: i32,
+    integrator: i32,
+    prev_meas: i32,
+    last_out: i32,
+    mode: u8,
+    initialized: u8,
+}
+
+@no_recursion
+fn sat_i32(v: i64) -> i32 {
+    return @sat_clamp.[i64](v, I32_MIN_64, I32_MAX_64) as i32;
+}
+
+@no_recursion
+export "C" fn pid_q16_mul_sat(a: i32, b: i32) -> i32 {
+    let prod: i64 = @sat_mul.[i64](a as i64, b as i64);
+    let rounded: i64 = @sat_add.[i64](prod, Q16_HALF);
+    return sat_i32(rounded >> 16);
+}
+
+@no_recursion
+fn q16_div_sat(num: i32, den: i32) -> i32 {
+    if den == 0 {
+        if num > 0 {
+            return I32_MAX_64 as i32;
+        }
+        if num < 0 {
+            return I32_MIN_64 as i32;
+        }
+        return 0;
+    }
+    let scaled: i64 = @sat_mul.[i64](num as i64, Q16_ONE);
+    let q: i64 = scaled / (den as i64);
+    return sat_i32(q);
+}
+
+@no_recursion
+export "C" fn pid_q16_init(
+    inout st: PidQ16State,
+    kp: i32,
+    ki: i32,
+    kd: i32,
+    dt: i32,
+    out_min: i32,
+    out_max: i32,
+) -> i64 {
+    if dt <= 0 {
+        return ERR_INVALID_DT;
+    }
+    if out_min > out_max {
+        return ERR_INVALID_LIMITS;
+    }
+    st = PidQ16State.{
+        kp: kp,
+        ki: ki,
+        kd: kd,
+        dt: dt,
+        out_min: out_min,
+        out_max: out_max,
+        integrator: 0,
+        prev_meas: 0,
+        last_out: @sat_clamp.[i32](0, out_min, out_max),
+        mode: PID_MODE_AUTO,
+        initialized: 0,
+    };
+    return OK;
+}
+
+@no_recursion
+export "C" fn pid_q16_reset(inout st: PidQ16State) {
+    st.integrator = 0;
+    st.prev_meas = 0;
+    st.last_out = @sat_clamp.[i32](0, st.out_min, st.out_max);
+    st.initialized = 0;
+}
+
+@no_recursion
+export "C" fn pid_q16_set_tunings(
+    inout st: PidQ16State,
+    kp: i32,
+    ki: i32,
+    kd: i32,
+    dt: i32,
+) -> i64 {
+    if dt <= 0 {
+        return ERR_INVALID_DT;
+    }
+    st.kp = kp;
+    st.ki = ki;
+    st.kd = kd;
+    st.dt = dt;
+    return OK;
+}
+
+@no_recursion
+export "C" fn pid_q16_set_limits(inout st: PidQ16State, out_min: i32, out_max: i32) -> i64 {
+    if out_min > out_max {
+        return ERR_INVALID_LIMITS;
+    }
+    st.out_min = out_min;
+    st.out_max = out_max;
+    st.integrator = @sat_clamp.[i32](st.integrator, out_min, out_max);
+    st.last_out = @sat_clamp.[i32](st.last_out, out_min, out_max);
+    return OK;
+}
+
+// Bump-less mode switch between MANUAL (0) and AUTO (1).
+// On MANUAL -> AUTO transition, pre-loads integrator to clamped manual_out and
+// prev_meas to current_meas so output is continuous with zero derivative kick.
+@no_recursion
+export "C" fn pid_q16_set_mode(
+    inout st: PidQ16State,
+    new_mode: u8,
+    current_meas: i32,
+    manual_out: i32,
+) -> i64 {
+    if new_mode != PID_MODE_MANUAL && new_mode != PID_MODE_AUTO {
+        return ERR_INVALID_MODE;
+    }
+    let clamped_manual: i32 = @sat_clamp.[i32](manual_out, st.out_min, st.out_max);
+    if st.mode == PID_MODE_MANUAL && new_mode == PID_MODE_AUTO {
+        st.integrator = clamped_manual;
+        st.prev_meas = current_meas;
+        st.last_out = clamped_manual;
+        st.initialized = 1;
+    } else if new_mode == PID_MODE_MANUAL {
+        st.last_out = clamped_manual;
+    }
+    st.mode = new_mode;
+    return OK;
+}
+
+@no_recursion
+export "C" fn pid_q16_step(
+    inout st: PidQ16State,
+    setpoint: i32,
+    meas: i32,
+    manual_out: i32,
+) -> i32 {
+    if st.mode == PID_MODE_MANUAL {
+        let clamped: i32 = @sat_clamp.[i32](manual_out, st.out_min, st.out_max);
+        st.prev_meas = meas;
+        st.last_out = clamped;
+        st.initialized = 1;
+        return clamped;
+    }
+
+    let err: i32 = @sat_sub.[i32](setpoint, meas);
+    let p_term: i32 = pid_q16_mul_sat(st.kp, err);
+
+    // Derivative-on-measurement: d_term = -kd * (meas - prev_meas) / dt
+    var d_term: i32 = 0;
+    if st.initialized != 0 {
+        let d_meas: i32 = @sat_sub.[i32](meas, st.prev_meas);
+        let rate: i32 = q16_div_sat(d_meas, st.dt);
+        let kd_rate: i32 = pid_q16_mul_sat(st.kd, rate);
+        d_term = @sat_sub.[i32](0, kd_rate);
+    }
+
+    // Integral increment: i_delta = ki * err * dt
+    let ki_err: i32 = pid_q16_mul_sat(st.ki, err);
+    let i_delta: i32 = pid_q16_mul_sat(ki_err, st.dt);
+
+    // Conditional integration (anti-windup): freeze integrator if saturated and pushing further out
+    let pd: i32 = @sat_add.[i32](p_term, d_term);
+    let pre_u: i32 = @sat_add.[i32](pd, st.integrator);
+    var allow_int: u8 = 1;
+    if pre_u >= st.out_max && i_delta > 0 {
+        allow_int = 0;
+    }
+    if pre_u <= st.out_min && i_delta < 0 {
+        allow_int = 0;
+    }
+    if allow_int != 0 {
+        let next_i: i32 = @sat_add.[i32](st.integrator, i_delta);
+        st.integrator = @sat_clamp.[i32](next_i, st.out_min, st.out_max);
+    }
+
+    let raw_u: i32 = @sat_add.[i32](pd, st.integrator);
+    let u: i32 = @sat_clamp.[i32](raw_u, st.out_min, st.out_max);
+
+    st.prev_meas = meas;
+    st.last_out = u;
+    st.initialized = 1;
+    return u;
+}
+
+@no_recursion
+export "C" fn pid_q16_step_batch(
+    inout st: PidQ16State,
+    setpoints: [i32],
+    meas: [i32],
+    inout outs: [i32],
+) -> i64 {
+    if setpoints.len != meas.len || setpoints.len != outs.len {
+        return ERR_LEN_MISMATCH;
+    }
+    if setpoints.len > MAX_BATCH {
+        return ERR_BATCH_TOO_LARGE;
+    }
+    var i: usize = 0;
+    loop(max = 1024) {
+        if i >= setpoints.len {
+            break;
+        }
+        let man: i32 = st.last_out;
+        outs[i] = pid_q16_step(inout st, setpoints[i], meas[i], man);
+        i += 1;
+    }
+    return i as i64;
+}
