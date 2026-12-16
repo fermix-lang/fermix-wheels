@@ -23,8 +23,8 @@ HOST_C_SOURCE = r"""
 #include <string.h>
 #include "fmx_can_c99.h"
 
-void fermix_trap(uint32_t code) {
-    fprintf(stderr, "fermix_trap(%u)\n", code);
+void fermix_trap_code(uint32_t code) {
+    fprintf(stderr, "fermix_trap_code(%u)\n", code);
     abort();
 }
 

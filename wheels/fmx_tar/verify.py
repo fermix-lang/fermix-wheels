@@ -51,8 +51,8 @@ def make_host_c(archive_bytes: bytes) -> str:
 #include <string.h>
 #include "fmx_tar_c99.h"
 
-void fermix_trap(uint32_t code) {{
-    fprintf(stderr, "fermix_trap(%u)\\n", code);
+void fermix_trap_code(uint32_t code) {{
+    fprintf(stderr, "fermix_trap_code(%u)\\n", code);
     abort();
 }}
 

@@ -20,9 +20,9 @@ HOST_C_SOURCE = r"""
 
 #include "fmx_protobuf_wire_lib.h"
 
-void fermix_trap(uint32_t code) {
+void fermix_trap_code(uint32_t code) {
     (void)code;
-    assert(0 && "unexpected fermix_trap");
+    assert(0 && "unexpected fermix_trap_code");
 }
 
 int main(void) {
