@@ -42,34 +42,34 @@ int main(void) {
     /* 2. Insert 32 entries -> fill table to capacity */
     for (uint64_t k = 1U; k <= 32U; k++) {
         __fmx_res_i64_KvErr pr = kv_put(st, k * 100U, (int64_t)(k * 7U));
-        assert(!pr.is_err && pr.ok == (int64_t)k);
+        assert(pr.is_ok && pr.u.ok == (int64_t)k);
     }
     assert(kv_len(st) == 32U);
 
     /* 3. 33rd unique key must fail with KvErr_TableFull */
     __fmx_res_i64_KvErr full_r = kv_put(st, 99999U, 123);
-    assert(full_r.is_err && full_r.err == KvErr_TableFull);
+    assert(!full_r.is_ok && full_r.u.err == KvErr_TableFull);
 
     /* 4. Overwrite existing key succeeds even when full */
     __fmx_res_i64_KvErr upd_r = kv_put(st, 500U, 5555);
-    assert(!upd_r.is_err && upd_r.ok == 32);
+    assert(upd_r.is_ok && upd_r.u.ok == 32);
 
     /* 5. Lookup existing + missing keys */
     __fmx_res_i64_KvErr g5 = kv_get(st, 500U);
-    assert(!g5.is_err && g5.ok == 5555);
+    assert(g5.is_ok && g5.u.ok == 5555);
     __fmx_res_i64_KvErr g32 = kv_get(st, 3200U);
-    assert(!g32.is_err && g32.ok == 224);
+    assert(g32.is_ok && g32.u.ok == 224);
     __fmx_res_i64_KvErr gmiss = kv_get(st, 777777U);
-    assert(gmiss.is_err && gmiss.err == KvErr_NotFound);
+    assert(!gmiss.is_ok && gmiss.u.err == KvErr_NotFound);
 
     /* 6. Delete + tombstone reuse */
     __fmx_res_i64_KvErr del_r = kv_delete(st, 500U);
-    assert(!del_r.is_err && del_r.ok == 31);
-    assert(kv_get(st, 500U).is_err);
+    assert(del_r.is_ok && del_r.u.ok == 31);
+    assert(!kv_get(st, 500U).is_ok);
     __fmx_res_i64_KvErr reuse_r = kv_put(st, 99999U, 4242);
-    assert(!reuse_r.is_err && reuse_r.ok == 32);
+    assert(reuse_r.is_ok && reuse_r.u.ok == 32);
     __fmx_res_i64_KvErr gnew = kv_get(st, 99999U);
-    assert(!gnew.is_err && gnew.ok == 4242);
+    assert(gnew.is_ok && gnew.u.ok == 4242);
 
     free(st);
     printf("[fmx_kv_handle] PASS: FMX1 opaque handle (size=%lluB) + fallible ! KvErr ABI\n",

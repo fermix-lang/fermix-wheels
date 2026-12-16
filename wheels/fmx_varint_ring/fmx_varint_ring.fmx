@@ -35,7 +35,7 @@ pub frozen struct VarintRing {
 fn ring_read_masked(in ring: VarintRing, masked_idx: i64) -> u8
     where static requires masked_idx >= 0, static requires masked_idx < 64
 {
-    return ring.buf[masked_idx];
+    return ring.buf[masked_idx & 63];
 }
 
 // Static-contract-verified ring slot write: caller proves 0 <= masked_idx < 64 via `& 63`.
