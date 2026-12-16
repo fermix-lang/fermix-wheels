@@ -20,3 +20,9 @@ python3 scripts/verify_governance.py
 python3 -m unittest discover -s tests -v
 python3 scripts/verify_wheels.py
 ```
+
+## 3. 组织级圆桌治理与 Trae 云端 4-Lane 认领协议
+
+- **Doc Tavern 圆桌治理**：文档、门禁、测试与工程治理评审统一遵循组织级 [Doc Tavern 圆桌协议](https://github.com/fermix-lang/.github/blob/main/governance/doc-tavern/README.md)，所有结论须以可复现命令与真实输出为依据。
+- **Trae 云端 4-Lane 认领协议**：无人值守 Agent 仅可认领带 `agent:ready` 标签的 Issue；开工前须先贴上对应通道标签 `lane:agent-1`..`lane:agent-4` 与 `status:in-progress` 以避免多路冲突；严禁触碰标记 `human:architecture` 的架构决策项；涉及无种子 / 纯源码路线任务须显式标注 `track:no-seed`。
+- **Trae Hook 监工**：本仓通过 `.trae/hooks.json` 与 [`scripts/trae_hook_guard.py`](scripts/trae_hook_guard.py) 在 `SessionStart` / `PreToolUse` / `Stop` 强制执行上述红线与北京时间闲时门禁。
