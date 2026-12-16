@@ -30,8 +30,8 @@ static uint8_t *heap_copy(const uint8_t *src, size_t n) {
     return p;
 }
 
-void fermix_trap(uint32_t code) {
-    fprintf(stderr, "fermix_trap(%u)\n", code);
+void fermix_trap_code(uint32_t code) {
+    fprintf(stderr, "fermix_trap_code(%u)\n", code);
     abort();
 }
 

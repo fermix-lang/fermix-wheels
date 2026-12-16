@@ -29,8 +29,8 @@ static void append_crc(uint8_t *buf, uint16_t payload_len) {
     buf[payload_len + 1] = (uint8_t)((crc >> 8) & 0xFFu);
 }
 
-void fermix_trap(uint32_t code) {
-    fprintf(stderr, "fermix_trap(%u)\n", code);
+void fermix_trap_code(uint32_t code) {
+    fprintf(stderr, "fermix_trap_code(%u)\n", code);
     abort();
 }
 
