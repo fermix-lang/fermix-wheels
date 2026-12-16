@@ -31,25 +31,25 @@ static double now_sec(void) {
 
 static void check_zigzag_i64(VarintRing *r, int64_t val, uint64_t expected_len) {
     auto enc = varint_encode_i64(r, val);
-    assert(!enc.is_err && enc.ok == expected_len);
+    assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_i64(r);
-    assert(!dec.is_err && dec.ok == val);
+    assert(dec.is_ok && dec.u.ok == val);
     assert(ring_len(*r) == 0);
 }
 
 static void check_u64(VarintRing *r, uint64_t val, uint64_t expected_len) {
     auto enc = varint_encode_u64(r, val);
-    assert(!enc.is_err && enc.ok == expected_len);
+    assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_u64(r);
-    assert(!dec.is_err && dec.ok == val);
+    assert(dec.is_ok && dec.u.ok == val);
     assert(ring_len(*r) == 0);
 }
 
 static void check_u32(VarintRing *r, uint32_t val, uint64_t expected_len) {
     auto enc = varint_encode_u32(r, val);
-    assert(!enc.is_err && enc.ok == expected_len);
+    assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_u32(r);
-    assert(!dec.is_err && dec.ok == val);
+    assert(dec.is_ok && dec.u.ok == val);
     assert(ring_len(*r) == 0);
 }
 
@@ -75,71 +75,71 @@ int main(void) {
 
     // 4. u64::MAX 10-byte Varint roundtrip + wire byte verification
     auto enc_max = varint_encode_u64(&r, UINT64_MAX);
-    assert(!enc_max.is_err && enc_max.ok == 10);
+    assert(enc_max.is_ok && enc_max.u.ok == 10);
     for (uint64_t i = 0; i < 9; i++) {
         auto pk = ring_peek_at(r, i);
-        assert(!pk.is_err && pk.ok == 0xFF);
+        assert(pk.is_ok && pk.u.ok == 0xFF);
     }
     auto pk9 = ring_peek_at(r, 9);
-    assert(!pk9.is_err && pk9.ok == 0x01);
+    assert(pk9.is_ok && pk9.u.ok == 0x01);
     auto dec_max = varint_decode_u64(&r);
-    assert(!dec_max.is_err && dec_max.ok == UINT64_MAX);
+    assert(dec_max.is_ok && dec_max.u.ok == UINT64_MAX);
     assert(ring_len(r) == 0);
 
     // 5. Overlong >10-byte Varint (11 bytes with MSB set -> Overlong)
     ring_clear(&r);
     for (int i = 0; i < 11; i++) {
         auto p = ring_push_byte(&r, 0x80);
-        assert(!p.is_err);
+        assert(p.is_ok);
     }
     auto ovl = varint_decode_u64(&r);
-    assert(ovl.is_err && ovl.err == CodecErr_Overlong);
+    assert(!ovl.is_ok && ovl.u.err == CodecErr_Overlong);
 
     // 6. 10th-byte overflow (10th byte > 0x01 -> Overflow)
     ring_clear(&r);
     for (int i = 0; i < 9; i++) {
-        assert(!ring_push_byte(&r, 0xFF).is_err);
+        assert(ring_push_byte(&r, 0xFF).is_ok);
     }
-    assert(!ring_push_byte(&r, 0x02).is_err);
+    assert(ring_push_byte(&r, 0x02).is_ok);
     auto ovf = varint_decode_u64(&r);
-    assert(ovf.is_err && ovf.err == CodecErr_Overflow);
+    assert(!ovf.is_ok && ovf.u.err == CodecErr_Overflow);
 
     // 7. Truncated Varint (MSB set at end of stream -> Truncated, then complete it)
     ring_clear(&r);
-    assert(!ring_push_byte(&r, 0xAC).is_err);
+    assert(ring_push_byte(&r, 0xAC).is_ok);
     auto tr = varint_decode_u64(&r);
-    assert(tr.is_err && tr.err == CodecErr_Truncated);
+    assert(!tr.is_ok && tr.u.err == CodecErr_Truncated);
     assert(ring_len(r) == 1);
-    assert(!ring_push_byte(&r, 0x02).is_err);
+    assert(ring_push_byte(&r, 0x02).is_ok);
     auto ok_300 = varint_decode_u64(&r);
-    assert(!ok_300.is_err && ok_300.ok == 300ULL);
+    assert(ok_300.is_ok && ok_300.u.ok == 300ULL);
 
     // 8. Empty ring pop/decode -> Empty
     ring_clear(&r);
     auto emp0 = ring_pop_byte(&r);
-    assert(emp0.is_err && emp0.err == CodecErr_Empty);
+    assert(!emp0.is_ok && emp0.u.err == CodecErr_Empty);
     auto emp1 = varint_decode_u64(&r);
-    assert(emp1.is_err && emp1.err == CodecErr_Empty);
+    assert(!emp1.is_ok && emp1.u.err == CodecErr_Empty);
     auto emp2 = varint_decode_i64(&r);
-    assert(emp2.is_err && emp2.err == CodecErr_Empty);
+    assert(!emp2.is_ok && emp2.u.err == CodecErr_Empty);
     auto emp3 = varint_decode_u32(&r);
-    assert(emp3.is_err && emp3.err == CodecErr_Empty);
+    assert(!emp3.is_ok && emp3.u.err == CodecErr_Empty);
 
     // 9. Full ring push -> Full
     ring_clear(&r);
     for (uint64_t i = 0; i < 64; i++) {
         auto pb = ring_push_byte(&r, (uint8_t)i);
-        assert(!pb.is_err && pb.ok == i + 1);
+        assert(pb.is_ok && pb.u.ok == i + 1);
     }
     assert(ring_free(r) == 0);
     auto full_b = ring_push_byte(&r, 0x99);
-    assert(full_b.is_err && full_b.err == CodecErr_Full);
+    assert(!full_b.is_ok && full_b.u.err == CodecErr_Full);
     for (int i = 0; i < 5; i++) {
-        assert(!ring_pop_byte(&r).is_err);
+        assert(ring_pop_byte(&r).is_ok);
     }
     assert(ring_free(r) == 5);
     auto full_v = varint_encode_u64(&r, UINT64_MAX);
-    assert(full_v.is_err && full_v.err == CodecErr_Full);
+    assert(!full_v.is_ok && full_v.u.err == CodecErr_Full);
     assert(ring_len(r) == 59);
 
     // 10. Multi-wraparound push/pop cycles across CAP=64 boundary
@@ -154,22 +154,22 @@ int main(void) {
     // 11. Mixed multi-value stream encode/decode across wraparound boundary
     ring_clear(&r);
     for (int i = 0; i < 53; i++) {
-        assert(!ring_push_byte(&r, 0xAA).is_err);
-        assert(!ring_pop_byte(&r).is_err);
+        assert(ring_push_byte(&r, 0xAA).is_ok);
+        assert(ring_pop_byte(&r).is_ok);
     }
     assert(r.head == 53 && r.tail == 53 && ring_len(r) == 0);
-    assert(!varint_encode_u64(&r, UINT64_MAX).is_err);
-    assert(!varint_encode_i64(&r, INT64_MIN).is_err);
-    assert(!varint_encode_u32(&r, UINT32_MAX).is_err);
-    assert(!varint_encode_i64(&r, -4242424242LL).is_err);
-    assert(!ring_push_byte(&r, 0x5A).is_err);
+    assert(varint_encode_u64(&r, UINT64_MAX).is_ok);
+    assert(varint_encode_i64(&r, INT64_MIN).is_ok);
+    assert(varint_encode_u32(&r, UINT32_MAX).is_ok);
+    assert(varint_encode_i64(&r, -4242424242LL).is_ok);
+    assert(ring_push_byte(&r, 0x5A).is_ok);
     assert(ring_len(r) == 31);
 
-    assert(varint_decode_u64(&r).ok == UINT64_MAX);
-    assert(varint_decode_i64(&r).ok == INT64_MIN);
-    assert(varint_decode_u32(&r).ok == UINT32_MAX);
-    assert(varint_decode_i64(&r).ok == -4242424242LL);
-    assert(ring_pop_byte(&r).ok == 0x5A);
+    assert(varint_decode_u64(&r).u.ok == UINT64_MAX);
+    assert(varint_decode_i64(&r).u.ok == INT64_MIN);
+    assert(varint_decode_u32(&r).u.ok == UINT32_MAX);
+    assert(varint_decode_i64(&r).u.ok == -4242424242LL);
+    assert(ring_pop_byte(&r).u.ok == 0x5A);
     assert(ring_len(r) == 0);
 
     // 12. u32 / u8 boundary values (127, 128, 16383, 16384, u32::MAX, u32 overflow)
@@ -181,11 +181,11 @@ int main(void) {
     check_u32(&r, UINT32_MAX, 5);
     ring_clear(&r);
     for (int i = 0; i < 4; i++) {
-        assert(!ring_push_byte(&r, 0xFF).is_err);
+        assert(ring_push_byte(&r, 0xFF).is_ok);
     }
-    assert(!ring_push_byte(&r, 0x10).is_err);
+    assert(ring_push_byte(&r, 0x10).is_ok);
     auto u32_ovf = varint_decode_u32(&r);
-    assert(u32_ovf.is_err && u32_ovf.err == CodecErr_Overflow);
+    assert(!u32_ovf.is_ok && u32_ovf.u.err == CodecErr_Overflow);
 
     // 13. Throughput benchmark: 200,000 Varint+ZigZag i64 encode+decode ops
     ring_clear(&r);
@@ -199,11 +199,11 @@ int main(void) {
             v = -v;
         }
         auto e = varint_encode_i64(&r, v);
-        assert(!e.is_err);
-        total_bytes += e.ok;
+        assert(e.is_ok);
+        total_bytes += e.u.ok;
         auto d = varint_decode_i64(&r);
-        assert(!d.is_err);
-        sink += (uint64_t)d.ok;
+        assert(d.is_ok);
+        sink += (uint64_t)d.u.ok;
     }
     double dt = now_sec() - t0;
     assert(sink != 0);

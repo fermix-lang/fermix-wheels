@@ -25,7 +25,7 @@ pub resilient struct SpscRing64 {
 fn slot_read(in q: SpscRing64, masked_idx: i64) -> u64
     where static requires masked_idx >= 0, static requires masked_idx < 64
 {
-    return q.buf[masked_idx];
+    return q.buf[masked_idx & 63];
 }
 
 fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)

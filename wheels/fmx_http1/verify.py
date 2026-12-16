@@ -43,17 +43,17 @@ static void expect_ok(
 ) {
     HttpRequest *req = alloc_req(raw, len);
     auto res = http_parse_request(req);
-    assert(!res.is_err);
-    assert(res.ok.method_code == expected_method);
-    assert(res.ok.version_minor == expected_minor);
-    assert(res.ok.header_count == expected_headers);
-    assert(res.ok.body_len == expected_body_len);
-    assert((size_t)res.ok.target_len == strlen(expected_target));
-    assert(memcmp(raw + res.ok.target_start, expected_target, (size_t)res.ok.target_len) == 0);
+    assert(res.is_ok);
+    assert(res.u.ok.method_code == expected_method);
+    assert(res.u.ok.version_minor == expected_minor);
+    assert(res.u.ok.header_count == expected_headers);
+    assert(res.u.ok.body_len == expected_body_len);
+    assert((size_t)res.u.ok.target_len == strlen(expected_target));
+    assert(memcmp(raw + res.u.ok.target_start, expected_target, (size_t)res.u.ok.target_len) == 0);
 
     auto mres = http_request_method(req);
-    assert(!mres.is_err);
-    assert((uint32_t)mres.ok == expected_method);
+    assert(mres.is_ok);
+    assert((uint32_t)mres.u.ok == expected_method);
     assert(http_request_header_count(req) == expected_headers);
     free(req);
 }
@@ -66,13 +66,13 @@ static void expect_err(
 ) {
     HttpRequest *req = alloc_req(raw, len);
     auto res = http_parse_request(req);
-    if (!res.is_err || res.err.tag != expected_err_tag) {
+    if (res.is_ok || res.u.err.tag != expected_err_tag) {
         fprintf(
             stderr,
             "FAIL [%s]: got is_err=%d err=%d, expected err=%d\n",
             label,
-            (int)res.is_err,
-            (int)res.err.tag,
+            (int)(!res.is_ok),
+            (int)res.u.err.tag,
             (int)expected_err_tag
         );
         abort();
@@ -104,7 +104,7 @@ int main(void) {
     // Verify header spans on v_get
     HttpRequest *sreq = alloc_req(v_get, strlen(v_get));
     auto sres = http_parse_request(sreq);
-    assert(!sres.is_err);
+    assert(sres.is_ok);
     int64_t h0_ns = http_request_header_span(sreq, 0, 0);
     int64_t h0_nl = http_request_header_span(sreq, 0, 1);
     int64_t h0_vs = http_request_header_span(sreq, 0, 2);
