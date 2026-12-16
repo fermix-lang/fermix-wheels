@@ -1,0 +1,594 @@
+module fmx_ttf;
+
+// Pure-Fermix zero-alloc TrueType (.ttf) font table parser and simple glyph
+// outline extractor. Parses the Offset Table, head, maxp, hhea, hmtx, cmap
+// format 4, loca and glyf tables with strict table/offset bounds validation.
+
+pub const TTF_OK: i64 = 0;
+pub const TTF_ERR_HEADER: i64 = -1;
+pub const TTF_ERR_SFNT: i64 = -2;
+pub const TTF_ERR_DIR: i64 = -3;
+pub const TTF_ERR_TABLE: i64 = -4;
+pub const TTF_ERR_MISSING: i64 = -5;
+pub const TTF_ERR_HEAD: i64 = -6;
+pub const TTF_ERR_MAXP: i64 = -7;
+pub const TTF_ERR_HMTX: i64 = -8;
+pub const TTF_ERR_LOCA: i64 = -9;
+pub const TTF_ERR_CMAP: i64 = -10;
+pub const TTF_ERR_GID: i64 = -20;
+pub const TTF_ERR_COMPOSITE: i64 = -21;
+pub const TTF_ERR_GLYPH: i64 = -22;
+pub const TTF_ERR_METRICS: i64 = -23;
+pub const TTF_ERR_NOT_FOUND: i64 = -30;
+
+pub frozen struct TtfInfo {
+    num_tables: u32,
+    units_per_em: u32,
+    num_glyphs: u32,
+    index_to_loc_format: u32,
+    num_hmetrics: u32,
+    head_off: u32,
+    head_len: u32,
+    maxp_off: u32,
+    maxp_len: u32,
+    hhea_off: u32,
+    hhea_len: u32,
+    cmap_off: u32,
+    cmap_len: u32,
+    cmap4_sub: u32,
+    cmap4_len: u32,
+    cmap4_seg: u32,
+    loca_off: u32,
+    loca_len: u32,
+    glyf_off: u32,
+    glyf_len: u32,
+    hmtx_off: u32,
+    hmtx_len: u32,
+}
+
+pub frozen struct TtfPoint {
+    x: i32,
+    y: i32,
+    on_curve: u32,
+}
+
+pub frozen struct TtfOutline {
+    num_contours: u32,
+    num_points: u32,
+    points: [TtfPoint; 256],
+    end_pts: [u16; 64],
+}
+
+@no_recursion
+fn rd_be16(data: [u8], off: usize) -> u32 {
+    let hi: u32 = data[off] as u32;
+    let lo: u32 = data[off + 1] as u32;
+    return (hi << 8) | lo;
+}
+
+@no_recursion
+fn rd_be32(data: [u8], off: usize) -> u32 {
+    let b0: u32 = data[off] as u32;
+    let b1: u32 = data[off + 1] as u32;
+    let b2: u32 = data[off + 2] as u32;
+    let b3: u32 = data[off + 3] as u32;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+@no_recursion
+fn rd_be_i16(data: [u8], off: usize) -> i32 {
+    let v: u32 = rd_be16(data, off);
+    if v >= 32768 {
+        return (v as i32) - 65536;
+    }
+    return v as i32;
+}
+
+@no_recursion
+export "C" fn ttf_parse(font: [u8], inout info: TtfInfo) -> i64 {
+    if font.len < 12 {
+        return TTF_ERR_HEADER;
+    }
+    let version: u32 = rd_be32(font, 0);
+    if version != 65536 && version != 1953658213 {
+        return TTF_ERR_SFNT;
+    }
+    let num_tables: u32 = rd_be16(font, 4);
+    if num_tables == 0 || ((num_tables as u64) * 16 + 12) > font.len as u64 {
+        return TTF_ERR_DIR;
+    }
+    info.num_tables = num_tables;
+    info.units_per_em = 0;
+    info.num_glyphs = 0;
+    info.index_to_loc_format = 0;
+    info.num_hmetrics = 0;
+    info.head_off = 0;
+    info.head_len = 0;
+    info.maxp_off = 0;
+    info.maxp_len = 0;
+    info.hhea_off = 0;
+    info.hhea_len = 0;
+    info.cmap_off = 0;
+    info.cmap_len = 0;
+    info.cmap4_sub = 0;
+    info.cmap4_len = 0;
+    info.cmap4_seg = 0;
+    info.loca_off = 0;
+    info.loca_len = 0;
+    info.glyf_off = 0;
+    info.glyf_len = 0;
+    info.hmtx_off = 0;
+    info.hmtx_len = 0;
+
+    var found_head: u32 = 0;
+    var found_maxp: u32 = 0;
+    var found_hhea: u32 = 0;
+    var found_hmtx: u32 = 0;
+    var found_cmap: u32 = 0;
+    var found_loca: u32 = 0;
+    var found_glyf: u32 = 0;
+
+    var i: u32 = 0;
+    while i < num_tables {
+        let rec: usize = 12 + (i as usize) * 16;
+        let tag: u32 = rd_be32(font, rec);
+        let off: u32 = rd_be32(font, rec + 8);
+        let len: u32 = rd_be32(font, rec + 12);
+        if ((off as u64) + (len as u64)) > (font.len as u64) {
+            return TTF_ERR_TABLE;
+        }
+        if tag == 1751474532 {
+            // head
+            info.head_off = off;
+            info.head_len = len;
+            found_head = found_head + 1;
+        } else if tag == 1835104368 {
+            // maxp
+            info.maxp_off = off;
+            info.maxp_len = len;
+            found_maxp = found_maxp + 1;
+        } else if tag == 1751672161 {
+            // hhea
+            info.hhea_off = off;
+            info.hhea_len = len;
+            found_hhea = found_hhea + 1;
+        } else if tag == 1752003704 {
+            // hmtx
+            info.hmtx_off = off;
+            info.hmtx_len = len;
+            found_hmtx = found_hmtx + 1;
+        } else if tag == 1668112752 {
+            // cmap
+            info.cmap_off = off;
+            info.cmap_len = len;
+            found_cmap = found_cmap + 1;
+        } else if tag == 1819239265 {
+            // loca
+            info.loca_off = off;
+            info.loca_len = len;
+            found_loca = found_loca + 1;
+        } else if tag == 1735162214 {
+            // glyf
+            info.glyf_off = off;
+            info.glyf_len = len;
+            found_glyf = found_glyf + 1;
+        }
+        i = i + 1;
+    }
+    if found_head != 1 || found_maxp != 1 || found_hhea != 1 || found_hmtx != 1 ||
+       found_cmap != 1 || found_loca != 1 || found_glyf != 1 {
+        return TTF_ERR_MISSING;
+    }
+
+    // head
+    if info.head_len < 54 {
+        return TTF_ERR_HEAD;
+    }
+    let ho: usize = info.head_off as usize;
+    if rd_be32(font, ho + 12) != 1594834165 {
+        return TTF_ERR_HEAD;
+    }
+    let upem: u32 = rd_be16(font, ho + 18);
+    if upem == 0 || upem > 16384 {
+        return TTF_ERR_HEAD;
+    }
+    info.units_per_em = upem;
+    let locfmt: i32 = rd_be_i16(font, ho + 50);
+    if locfmt != 0 && locfmt != 1 {
+        return TTF_ERR_HEAD;
+    }
+    info.index_to_loc_format = locfmt as u32;
+
+    // maxp
+    if info.maxp_len < 6 {
+        return TTF_ERR_MAXP;
+    }
+    let num_glyphs: u32 = rd_be16(font, (info.maxp_off as usize) + 4);
+    if num_glyphs == 0 || num_glyphs > 4096 {
+        return TTF_ERR_MAXP;
+    }
+    info.num_glyphs = num_glyphs;
+
+    // hhea + hmtx
+    if info.hhea_len < 36 {
+        return TTF_ERR_HMTX;
+    }
+    let num_hm: u32 = rd_be16(font, (info.hhea_off as usize) + 34);
+    if num_hm == 0 || num_hm > num_glyphs {
+        return TTF_ERR_HMTX;
+    }
+    info.num_hmetrics = num_hm;
+    let need_hmtx: u64 = (num_hm as u64) * 4 + ((num_glyphs - num_hm) as u64) * 2;
+    if (info.hmtx_len as u64) < need_hmtx {
+        return TTF_ERR_HMTX;
+    }
+
+    // loca table length and monotonic glyph offsets
+    let entry_size: u64 = 2;
+    var esz: u64 = 4;
+    if info.index_to_loc_format == 0 {
+        esz = entry_size;
+    }
+    let need_loca: u64 = ((num_glyphs as u64) + 1) * esz;
+    if (info.loca_len as u64) < need_loca {
+        return TTF_ERR_LOCA;
+    }
+    var prev_off: u32 = 0;
+    var g: u32 = 0;
+    while g <= num_glyphs {
+        let lo: usize = (info.loca_off as usize) + (g as usize) * (esz as usize);
+        var cur: u32 = 0;
+        if info.index_to_loc_format == 0 {
+            cur = rd_be16(font, lo) * 2;
+        } else {
+            cur = rd_be32(font, lo);
+        }
+        if cur > info.glyf_len || cur < prev_off {
+            return TTF_ERR_LOCA;
+        }
+        prev_off = cur;
+        g = g + 1;
+    }
+
+    // cmap format 4 selection
+    if info.cmap_len < 4 {
+        return TTF_ERR_CMAP;
+    }
+    let co: usize = info.cmap_off as usize;
+    let nsub: u32 = rd_be16(font, co + 2);
+    if ((nsub as u64) * 8 + 4) > info.cmap_len as u64 {
+        return TTF_ERR_CMAP;
+    }
+    var chosen: bool = false;
+    var chosen_sub: u32 = 0;
+    var chosen_plat: u32 = 0;
+    var chosen_enc: u32 = 0;
+    var r: u32 = 0;
+    while r < nsub {
+        let rec: usize = co + 4 + (r as usize) * 8;
+        let plat: u32 = rd_be16(font, rec);
+        let enc: u32 = rd_be16(font, rec + 2);
+        let suboff: u32 = rd_be32(font, rec + 4);
+        if (suboff as u64) + 4 > (info.cmap_len as u64) {
+            return TTF_ERR_CMAP;
+        }
+        let subabs: usize = co + (suboff as usize);
+        let fmt: u32 = rd_be16(font, subabs);
+        if fmt == 4 {
+            let prefer: bool = (plat == 3 && enc == 1) || plat == 0;
+            if !chosen || (prefer && !(chosen_plat == 3 && chosen_enc == 1)) {
+                chosen = true;
+                chosen_sub = suboff;
+                chosen_plat = plat;
+                chosen_enc = enc;
+            }
+        }
+        r = r + 1;
+    }
+    if !chosen {
+        return TTF_ERR_CMAP;
+    }
+    let subabs2: usize = co + (chosen_sub as usize);
+    let flen: u32 = rd_be16(font, subabs2 + 2);
+    if flen < 16 || (chosen_sub as u64) + (flen as u64) > (info.cmap_len as u64) {
+        return TTF_ERR_CMAP;
+    }
+    let seg2: u32 = rd_be16(font, subabs2 + 6);
+    if seg2 == 0 || (seg2 & 1) != 0 {
+        return TTF_ERR_CMAP;
+    }
+    let segs: u32 = seg2 / 2;
+    if (16 + 8 * segs) > flen {
+        return TTF_ERR_CMAP;
+    }
+    var s: u32 = 0;
+    while s < segs {
+        let endc: u32 = rd_be16(font, subabs2 + 14 + (s as usize) * 2);
+        let startc: u32 = rd_be16(font, subabs2 + 16 + (segs as usize) * 2 + (s as usize) * 2);
+        if startc > endc {
+            return TTF_ERR_CMAP;
+        }
+        s = s + 1;
+    }
+    if rd_be16(font, subabs2 + 14 + ((segs - 1) as usize) * 2) != 65535 {
+        return TTF_ERR_CMAP;
+    }
+    info.cmap4_sub = chosen_sub;
+    info.cmap4_len = flen;
+    info.cmap4_seg = segs;
+    return TTF_OK;
+}
+
+@no_recursion
+export "C" fn ttf_glyph_index(font: [u8], in info: TtfInfo, codepoint: u32) -> i64 {
+    if codepoint > 65535 {
+        return TTF_ERR_NOT_FOUND;
+    }
+    let co: usize = info.cmap_off as usize;
+    let sub: usize = co + (info.cmap4_sub as usize);
+    let segs: usize = info.cmap4_seg as usize;
+    let ro_base: usize = sub + 16 + segs * 6;
+    var i: usize = 0;
+    while i < segs {
+        let endc: u32 = rd_be16(font, sub + 14 + i * 2);
+        let startc: u32 = rd_be16(font, sub + 16 + segs * 2 + i * 2);
+        if codepoint <= endc && codepoint >= startc {
+            let delta: u32 = rd_be16(font, sub + 16 + segs * 4 + i * 2);
+            let ro: u32 = rd_be16(font, ro_base + i * 2);
+            var gid: u32 = 0;
+            if ro == 0 {
+                gid = (codepoint + delta) & 65535;
+            } else {
+                let entry_pos: usize = ro_base + i * 2;
+                let idx: usize = entry_pos + (ro as usize) + ((codepoint - startc) as usize) * 2;
+                if idx + 2 > sub + (info.cmap4_len as usize) {
+                    return TTF_ERR_CMAP;
+                }
+                let raw_gid: u32 = rd_be16(font, idx);
+                if raw_gid != 0 {
+                    gid = (raw_gid + delta) & 65535;
+                }
+            }
+            if gid == 0 {
+                return TTF_ERR_NOT_FOUND;
+            }
+            if gid >= info.num_glyphs {
+                return TTF_ERR_NOT_FOUND;
+            }
+            return gid as i64;
+        }
+        i = i + 1;
+    }
+    return TTF_ERR_NOT_FOUND;
+}
+
+@no_recursion
+fn loca_glyph_offset(font: [u8], info: TtfInfo, gid: u32, inout out_off: u32) -> i64 {
+    if gid > info.num_glyphs {
+        return TTF_ERR_GID;
+    }
+    var esz: usize = 4;
+    if info.index_to_loc_format == 0 {
+        esz = 2;
+    }
+    let lo: usize = (info.loca_off as usize) + (gid as usize) * esz;
+    var val: u32 = 0;
+    if info.index_to_loc_format == 0 {
+        val = rd_be16(font, lo) * 2;
+    } else {
+        val = rd_be32(font, lo);
+    }
+    if val > info.glyf_len {
+        return TTF_ERR_LOCA;
+    }
+    out_off = val;
+    return TTF_OK;
+}
+
+@no_recursion
+export "C" fn ttf_glyph_metrics(
+    font: [u8],
+    in info: TtfInfo,
+    gid: u32,
+    inout out_advance: u32,
+    inout out_lsb: i32,
+) -> i64 {
+    if gid >= info.num_glyphs {
+        return TTF_ERR_GID;
+    }
+    let nhm: u32 = info.num_hmetrics;
+    let base: usize = info.hmtx_off as usize;
+    if gid < nhm {
+        let off: usize = base + (gid as usize) * 4;
+        if (off as u64) + 4 > (font.len as u64) {
+            return TTF_ERR_METRICS;
+        }
+        out_advance = rd_be16(font, off);
+        out_lsb = rd_be_i16(font, off + 2);
+    } else {
+        let off: usize = base + ((nhm - 1) as usize) * 4;
+        let loff: usize = base + (nhm as usize) * 4 + ((gid - nhm) as usize) * 2;
+        if ((loff as u64) + 2 > (font.len as u64)) || ((off as u64) + 4 > (font.len as u64)) {
+            return TTF_ERR_METRICS;
+        }
+        out_advance = rd_be16(font, off);
+        out_lsb = rd_be_i16(font, loff);
+    }
+    return TTF_OK;
+}
+
+@no_recursion
+export "C" fn ttf_glyph_outline(
+    font: [u8],
+    in info: TtfInfo,
+    gid: u32,
+    inout out: TtfOutline,
+) -> i64 {
+    out.num_contours = 0;
+    out.num_points = 0;
+    if gid >= info.num_glyphs {
+        return TTF_ERR_GID;
+    }
+    var start_off: u32 = 0;
+    var end_off: u32 = 0;
+    let rc1: i64 = loca_glyph_offset(font, info, gid, inout start_off);
+    if rc1 != TTF_OK {
+        return rc1;
+    }
+    let rc2: i64 = loca_glyph_offset(font, info, gid + 1, inout end_off);
+    if rc2 != TTF_OK {
+        return rc2;
+    }
+    if end_off < start_off {
+        return TTF_ERR_LOCA;
+    }
+    let glen: usize = (end_off - start_off) as usize;
+    if glen == 0 {
+        return TTF_OK;
+    }
+    let gbase: usize = (info.glyf_off as usize) + (start_off as usize);
+    if ((gbase as u64) + (glen as u64)) > (font.len as u64) {
+        return TTF_ERR_GLYPH;
+    }
+    let gend: usize = gbase + glen;
+    if glen < 10 {
+        return TTF_ERR_GLYPH;
+    }
+    let ncont: i32 = rd_be_i16(font, gbase);
+    if ncont < 0 {
+        return TTF_ERR_COMPOSITE;
+    }
+    if ncont > 64 {
+        return TTF_ERR_GLYPH;
+    }
+    if ncont == 0 {
+        out.num_contours = 0;
+        out.num_points = 0;
+        return TTF_OK;
+    }
+    var pos: usize = gbase + 10;
+    var prev_end: i32 = -1;
+    var c: usize = 0;
+    while c < ncont as usize {
+        if pos + 2 > gend {
+            return TTF_ERR_GLYPH;
+        }
+        let ep: u32 = rd_be16(font, pos);
+        pos = pos + 2;
+        if (ep as i32) <= prev_end {
+            return TTF_ERR_GLYPH;
+        }
+        prev_end = ep as i32;
+        out.end_pts[c] = ep as u16;
+        c = c + 1;
+    }
+    let npoints: usize = (prev_end + 1) as usize;
+    if npoints == 0 || npoints > 256 {
+        return TTF_ERR_GLYPH;
+    }
+    if pos + 2 > gend {
+        return TTF_ERR_GLYPH;
+    }
+    let ilen: usize = rd_be16(font, pos) as usize;
+    pos = pos + 2;
+    if pos + ilen > gend {
+        return TTF_ERR_GLYPH;
+    }
+    pos = pos + ilen;
+
+    var flags: [u8; 256] = @zeroed();
+    var fi: usize = 0;
+    while fi < npoints {
+        if pos >= gend {
+            return TTF_ERR_GLYPH;
+        }
+        let fb: u8 = font[pos];
+        pos = pos + 1;
+        flags[fi] = fb;
+        fi = fi + 1;
+        if (fb & 8) != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let rep: usize = font[pos] as usize;
+            pos = pos + 1;
+            var k: usize = 0;
+            while k < rep {
+                if fi >= npoints {
+                    return TTF_ERR_GLYPH;
+                }
+                flags[fi] = fb;
+                fi = fi + 1;
+                k = k + 1;
+            }
+        }
+    }
+
+    var x: i32 = 0;
+    var pi: usize = 0;
+    while pi < npoints {
+        let fl: u8 = flags[pi];
+        var dx: i32 = 0;
+        if (fl & 2) != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let v: i32 = font[pos] as i32;
+            pos = pos + 1;
+            if (fl & 16) != 0 {
+                dx = v;
+            } else {
+                dx = 0 - v;
+            }
+        } else if (fl & 16) != 0 {
+            dx = 0;
+        } else {
+            if pos + 2 > gend {
+                return TTF_ERR_GLYPH;
+            }
+            dx = rd_be_i16(font, pos);
+            pos = pos + 2;
+        }
+        x = x + dx;
+        out.points[pi].x = x;
+        if (fl & 1) != 0 {
+            out.points[pi].on_curve = 1;
+        } else {
+            out.points[pi].on_curve = 0;
+        }
+        pi = pi + 1;
+    }
+
+    var y: i32 = 0;
+    pi = 0;
+    while pi < npoints {
+        let fl2: u8 = flags[pi];
+        var dy: i32 = 0;
+        if (fl2 & 4) != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let v2: i32 = font[pos] as i32;
+            pos = pos + 1;
+            if (fl2 & 32) != 0 {
+                dy = v2;
+            } else {
+                dy = 0 - v2;
+            }
+        } else if (fl2 & 32) != 0 {
+            dy = 0;
+        } else {
+            if pos + 2 > gend {
+                return TTF_ERR_GLYPH;
+            }
+            dy = rd_be_i16(font, pos);
+            pos = pos + 2;
+        }
+        y = y + dy;
+        out.points[pi].y = y;
+        pi = pi + 1;
+    }
+    out.num_contours = ncont as u32;
+    out.num_points = npoints as u32;
+    return TTF_OK;
+}

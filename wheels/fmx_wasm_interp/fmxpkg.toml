@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_wasm_interp"
+version = "0.1.0"
+kind = "library"
+category = "vm"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix zero-alloc WebAssembly MVP subset decoder and stack interpreter with LEB128, section validation and traps"
+
+[entrypoints]
+source = "fmx_wasm_interp.fmx"
+verifier = "verify.py"
+abi_header = "export-h"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

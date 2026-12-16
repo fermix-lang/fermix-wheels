@@ -17,7 +17,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 
-## Wheel Catalog (51 Wheels)
+## Wheel Catalog (59 Wheels)
 
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
@@ -72,6 +72,14 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_interval_tree`](wheels/fmx_interval_tree/) | Collections / Data Structures | Zero-alloc static-pool augmented red-black interval tree with coalescing insert, split remove, overlap query and invariant self-check | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (2500-step model equivalence + RB/max_end/height invariants) |
 | [`wheels/fmx_regex_nfa`](wheels/fmx_regex_nfa/) | Text / Parsing | Deterministic Thompson NFA regex engine with fixed 256-state table, iterative shunting-yard compile and O(N*M) ReDoS-immune matching | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (classes/anchors/escapes + malformed patterns + pathological ReDoS) |
 | [`wheels/fmx_deflate`](wheels/fmx_deflate/) | Compression / Codecs | Zero-alloc freestanding RFC 1951 Deflate decompressor covering stored, fixed Huffman and dynamic Huffman blocks | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (zlib stored/fixed/dynamic vectors + 16 malformed stream rejections) |
+| [`wheels/fmx_ed25519`](wheels/fmx_ed25519/) | Cryptography / Signatures | Zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signer & verifier (SHA-512 + Edwards25519; not assembly-level side-channel audited) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (RFC 8032 vectors + S+L malleability, non-canonical and low-order point rejection) |
+| [`wheels/fmx_aes_gcm`](wheels/fmx_aes_gcm/) | Cryptography / AEAD | Zero-alloc freestanding AES-128/256-GCM AEAD (GHASH + CTR, 96-bit and arbitrary nonces, constant-time tag verification) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (NIST SP 800-38D vectors + AAD/tag/1-bit ciphertext tamper rejection) |
+| [`wheels/fmx_hkdf`](wheels/fmx_hkdf/) | Cryptography / KDF | Zero-alloc freestanding RFC 5869 HKDF-SHA256 Extract + Expand with strict `L > 255 * HashLen` rejection | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (RFC 5869 SHA-256 cases 1-7 + 8160/8161 length boundary gates) |
+| [`wheels/fmx_bplus_pager`](wheels/fmx_bplus_pager/) | Storage / Database | Zero-alloc static page-pool B+ tree with CRC-32 page checksums, node splits, point lookup, range scan, deletion and invariant self-verification | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (200-key split/delete/range + 600-step model + CRC corruption + capacity invariants) |
+| [`wheels/fmx_rv32i_vm`](wheels/fmx_rv32i_vm/) | VM / Emulation | Zero-alloc RISC-V RV32I base integer ISA emulator (all 37 core ops + FENCE/ECALL/EBREAK, 1024-byte fixed memory, x0 hardwired zero, strict traps) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (full instruction matrix + misalign/OOB/illegal traps + sum machine-code program) |
+| [`wheels/fmx_wasm_interp`](wheels/fmx_wasm_interp/) | VM / Sandboxing | Zero-alloc WebAssembly MVP subset decoder and stack interpreter (LEB128, section bounds, i32/i64 arithmetic, block/loop/if/br) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (16 valid programs + stack/div/overflow traps + 18 malformed module rejections) |
+| [`wheels/fmx_png`](wheels/fmx_png/) | Media / Image Codec | Zero-alloc PNG decoder (signature/IHDR/IDAT/IEND + CRC-32, zlib/Deflate inflate, Adler-32, all 5 scanline filters) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (gray/RGB/GA/RGBA multi-filter images + stored/multi-IDAT + 23 malformed chunk/size/truncation rejections) |
+| [`wheels/fmx_ttf`](wheels/fmx_ttf/) | Media / Fonts | Zero-alloc TrueType TTF table parser and simple glyph outline extractor (Offset Table, head/maxp/hhea/hmtx/cmap format 4/loca/glyf) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (long/short-loca fonts + cmap/metrics/outlines + 19 malformed table/offset rejections) |
 
 ## FMXPKG Registry Packaging
 

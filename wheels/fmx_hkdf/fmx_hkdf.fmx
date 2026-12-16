@@ -1,0 +1,358 @@
+module fmx_hkdf;
+
+// Pure-Fermix zero-alloc freestanding RFC 5869 HKDF-SHA256 (Extract + Expand).
+// Zero raw(FFI), zero extern "C", zero heap allocation; all buffers caller-owned.
+
+pub enum HkdfError {
+    Ok,
+    InvalidLength,
+    OutputTooLong,
+}
+
+frozen struct ShaState {
+    h: [i64; 8],
+    buf: [i64; 64],
+    buf_len: i64,
+    total_bytes: i64,
+}
+
+frozen struct HmacState {
+    sha: ShaState,
+    okey: [i64; 64],
+}
+
+@no_recursion
+fn mask32(x: i64) -> i64 {
+    return x & 4294967295;
+}
+
+@no_recursion
+fn rotr32(x: i64, n: i64) -> i64 {
+    let v: i64 = x & 4294967295;
+    return ((v >> n) | (v << (32 - n))) & 4294967295;
+}
+
+@no_recursion
+fn sha_reset(inout st: ShaState) {
+    st.h[0] = 1779033703;
+    st.h[1] = 3144134277;
+    st.h[2] = 1013904242;
+    st.h[3] = 2773480762;
+    st.h[4] = 1359893119;
+    st.h[5] = 2600822924;
+    st.h[6] = 528734635;
+    st.h[7] = 1541459225;
+    st.buf_len = 0;
+    st.total_bytes = 0;
+}
+
+@no_recursion
+fn sha_compress(inout st: ShaState) {
+    var k: [i64; 64] = @zeroed();
+    k[0] = 1116352408;
+    k[1] = 1899447441;
+    k[2] = 3049323471;
+    k[3] = 3921009573;
+    k[4] = 961987163;
+    k[5] = 1508970993;
+    k[6] = 2453635748;
+    k[7] = 2870763221;
+    k[8] = 3624381080;
+    k[9] = 310598401;
+    k[10] = 607225278;
+    k[11] = 1426881987;
+    k[12] = 1925078388;
+    k[13] = 2162078206;
+    k[14] = 2614888103;
+    k[15] = 3248222580;
+    k[16] = 3835390401;
+    k[17] = 4022224774;
+    k[18] = 264347078;
+    k[19] = 604807628;
+    k[20] = 770255983;
+    k[21] = 1249150122;
+    k[22] = 1555081692;
+    k[23] = 1996064986;
+    k[24] = 2554220882;
+    k[25] = 2821834349;
+    k[26] = 2952996808;
+    k[27] = 3210313671;
+    k[28] = 3336571891;
+    k[29] = 3584528711;
+    k[30] = 113926993;
+    k[31] = 338241895;
+    k[32] = 666307205;
+    k[33] = 773529912;
+    k[34] = 1294757372;
+    k[35] = 1396182291;
+    k[36] = 1695183700;
+    k[37] = 1986661051;
+    k[38] = 2177026350;
+    k[39] = 2456956037;
+    k[40] = 2730485921;
+    k[41] = 2820302411;
+    k[42] = 3259730800;
+    k[43] = 3345764771;
+    k[44] = 3516065817;
+    k[45] = 3600352804;
+    k[46] = 4094571909;
+    k[47] = 275423344;
+    k[48] = 430227734;
+    k[49] = 506948616;
+    k[50] = 659060556;
+    k[51] = 883997877;
+    k[52] = 958139571;
+    k[53] = 1322822218;
+    k[54] = 1537002063;
+    k[55] = 1747873779;
+    k[56] = 1955562222;
+    k[57] = 2024104815;
+    k[58] = 2227730452;
+    k[59] = 2361852424;
+    k[60] = 2428436474;
+    k[61] = 2756734187;
+    k[62] = 3204031479;
+    k[63] = 3329325298;
+
+    var w: [i64; 64] = @zeroed();
+    var i: i64 = 0;
+    while i < 16 {
+        let base: i64 = i * 4;
+        let b0: i64 = st.buf[base] & 255;
+        let b1: i64 = st.buf[base + 1] & 255;
+        let b2: i64 = st.buf[base + 2] & 255;
+        let b3: i64 = st.buf[base + 3] & 255;
+        w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        i = i + 1;
+    }
+    i = 16;
+    while i < 64 {
+        let w15: i64 = w[i - 15];
+        let w2: i64 = w[i - 2];
+        let s0: i64 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3);
+        let s1: i64 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10);
+        w[i] = mask32(w[i - 16] + s0 + w[i - 7] + s1);
+        i = i + 1;
+    }
+
+    var a: i64 = st.h[0];
+    var b: i64 = st.h[1];
+    var c: i64 = st.h[2];
+    var d: i64 = st.h[3];
+    var e: i64 = st.h[4];
+    var f: i64 = st.h[5];
+    var g: i64 = st.h[6];
+    var h: i64 = st.h[7];
+
+    i = 0;
+    while i < 64 {
+        let s1: i64 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch: i64 = (e & f) ^ ((e ^ 4294967295) & g);
+        let temp1: i64 = mask32(h + s1 + ch + k[i] + w[i]);
+        let s0: i64 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj: i64 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: i64 = mask32(s0 + maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = mask32(d + temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = mask32(temp1 + temp2);
+        i = i + 1;
+    }
+
+    st.h[0] = mask32(st.h[0] + a);
+    st.h[1] = mask32(st.h[1] + b);
+    st.h[2] = mask32(st.h[2] + c);
+    st.h[3] = mask32(st.h[3] + d);
+    st.h[4] = mask32(st.h[4] + e);
+    st.h[5] = mask32(st.h[5] + f);
+    st.h[6] = mask32(st.h[6] + g);
+    st.h[7] = mask32(st.h[7] + h);
+}
+
+@no_recursion
+fn sha_update_byte(inout st: ShaState, v: i64) {
+    let idx: i64 = st.buf_len;
+    st.buf[idx] = v & 255;
+    st.buf_len = idx + 1;
+    st.total_bytes = st.total_bytes + 1;
+    if st.buf_len == 64 {
+        sha_compress(inout st);
+        st.buf_len = 0;
+    }
+}
+
+@no_recursion
+fn sha_update_slice(inout st: ShaState, data: [u8]) {
+    var i: usize = 0;
+    while i < data.len {
+        sha_update_byte(inout st, data[i] as i64);
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn sha_finalize_bytes(inout st: ShaState, inout out: [u8]) {
+    let total_bits: i64 = st.total_bytes * 8;
+    let idx0: i64 = st.buf_len;
+    st.buf[idx0] = 128;
+    st.buf_len = idx0 + 1;
+    if st.buf_len > 56 {
+        while st.buf_len < 64 {
+            let p: i64 = st.buf_len;
+            st.buf[p] = 0;
+            st.buf_len = p + 1;
+        }
+        sha_compress(inout st);
+        st.buf_len = 0;
+    }
+    while st.buf_len < 56 {
+        let p: i64 = st.buf_len;
+        st.buf[p] = 0;
+        st.buf_len = p + 1;
+    }
+    st.buf[56] = (total_bits >> 56) & 255;
+    st.buf[57] = (total_bits >> 48) & 255;
+    st.buf[58] = (total_bits >> 40) & 255;
+    st.buf[59] = (total_bits >> 32) & 255;
+    st.buf[60] = (total_bits >> 24) & 255;
+    st.buf[61] = (total_bits >> 16) & 255;
+    st.buf[62] = (total_bits >> 8) & 255;
+    st.buf[63] = total_bits & 255;
+    sha_compress(inout st);
+
+    var i: i64 = 0;
+    while i < 8 {
+        let word: i64 = st.h[i];
+        let base: i64 = i * 4;
+        out[base] = ((word >> 24) & 255) as u8;
+        out[base + 1] = ((word >> 16) & 255) as u8;
+        out[base + 2] = ((word >> 8) & 255) as u8;
+        out[base + 3] = (word & 255) as u8;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn hmac_init(inout h: HmacState, key: [u8]) {
+    var k0: [i64; 64] = @zeroed();
+    if key.len > 64 {
+        var ks: ShaState = @zeroed();
+        sha_reset(inout ks);
+        sha_update_slice(inout ks, key);
+        var kd: [u8; 32] = @zeroed();
+        sha_finalize_bytes(inout ks, inout kd);
+        var i: i64 = 0;
+        while i < 32 {
+            k0[i] = kd[i] as i64;
+            i = i + 1;
+        }
+    } else {
+        var i: i64 = 0;
+        while i < key.len as i64 {
+            k0[i] = key[i] as i64;
+            i = i + 1;
+        }
+    }
+    var i2: i64 = 0;
+    while i2 < 64 {
+        h.okey[i2] = k0[i2] ^ 92;
+        i2 = i2 + 1;
+    }
+    sha_reset(inout h.sha);
+    var j: i64 = 0;
+    while j < 64 {
+        sha_update_byte(inout h.sha, k0[j] ^ 54);
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn hmac_update(inout h: HmacState, data: [u8]) {
+    sha_update_slice(inout h.sha, data);
+}
+
+@no_recursion
+fn hmac_finish(inout h: HmacState, inout out: [u8]) {
+    var inner: [u8; 32] = @zeroed();
+    sha_finalize_bytes(inout h.sha, inout inner);
+    sha_reset(inout h.sha);
+    var i: i64 = 0;
+    while i < 64 {
+        sha_update_byte(inout h.sha, h.okey[i]);
+        i = i + 1;
+    }
+    sha_update_slice(inout h.sha, inner);
+    sha_finalize_bytes(inout h.sha, inout out);
+}
+
+@no_recursion
+export "C" fn hkdf_extract(salt: [u8], ikm: [u8], inout prk: [u8]) -> HkdfError {
+    if prk.len != 32 {
+        return HkdfError.InvalidLength;
+    }
+    var zero_salt: [u8; 32] = @zeroed();
+    var h: HmacState = @zeroed();
+    if salt.len == 0 {
+        hmac_init(inout h, zero_salt);
+    } else {
+        hmac_init(inout h, salt);
+    }
+    hmac_update(inout h, ikm);
+    hmac_finish(inout h, inout prk);
+    return HkdfError.Ok;
+}
+
+@no_recursion
+export "C" fn hkdf_expand(prk: [u8], info: [u8], inout okm: [u8]) -> HkdfError {
+    if prk.len != 32 {
+        return HkdfError.InvalidLength;
+    }
+    if okm.len > 8160 {
+        return HkdfError.OutputTooLong;
+    }
+    var t: [u8; 32] = @zeroed();
+    var t_len: usize = 0;
+    var done: usize = 0;
+    var counter: u32 = 1;
+    while done < okm.len {
+        var h: HmacState = @zeroed();
+        hmac_init(inout h, prk);
+        if t_len > 0 {
+            hmac_update(inout h, t);
+        }
+        hmac_update(inout h, info);
+        var ctr_buf: [u8; 1] = @zeroed();
+        ctr_buf[0] = (counter & 255) as u8;
+        hmac_update(inout h, ctr_buf);
+        hmac_finish(inout h, inout t);
+        t_len = 32;
+        var k: usize = 0;
+        while k < 32 && done < okm.len {
+            okm[done] = t[k];
+            done = done + 1;
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return HkdfError.Ok;
+}
+
+@no_recursion
+export "C" fn hkdf_sha256(
+    salt: [u8],
+    ikm: [u8],
+    info: [u8],
+    inout okm: [u8],
+) -> HkdfError {
+    var prk: [u8; 32] = @zeroed();
+    let erc: HkdfError = hkdf_extract(salt, ikm, inout prk);
+    if erc != HkdfError.Ok {
+        return erc;
+    }
+    return hkdf_expand(prk, info, inout okm);
+}

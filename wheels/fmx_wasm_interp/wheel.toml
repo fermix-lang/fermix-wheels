@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_wasm_interp"
+category = "vm"
+entry = "fmx_wasm_interp.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc WebAssembly MVP subset decoder and stack interpreter with LEB128, section validation and traps"

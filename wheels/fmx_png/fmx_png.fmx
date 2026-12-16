@@ -1,0 +1,865 @@
+module fmx_png;
+
+// Pure-Fermix zero-alloc PNG decoder:
+// signature / IHDR / IDAT / IEND parsing, CRC-32 per-chunk verification,
+// zlib + RFC 1951 Deflate decompression (stored, fixed & dynamic Huffman),
+// Adler-32 verification, and reconstruction of all 5 scanline filters.
+
+pub const PNG_OK: i64 = 0;
+pub const PNG_ERR_SIGNATURE: i64 = -1;
+pub const PNG_ERR_IHDR: i64 = -2;
+pub const PNG_ERR_CHUNK_BOUNDS: i64 = -3;
+pub const PNG_ERR_CRC: i64 = -4;
+pub const PNG_ERR_STRUCTURE: i64 = -5;
+pub const PNG_ERR_UNSUPPORTED: i64 = -6;
+pub const PNG_ERR_ZLIB: i64 = -7;
+pub const PNG_ERR_INFLATE: i64 = -8;
+pub const PNG_ERR_ADLER: i64 = -9;
+pub const PNG_ERR_OUTPUT: i64 = -10;
+pub const PNG_ERR_FILTER: i64 = -11;
+pub const PNG_ERR_RAW_SIZE: i64 = -12;
+
+pub frozen struct PngInfo {
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    color_type: u32,
+    channels: u32,
+    interlace: u32,
+    idat_bytes: u32,
+}
+
+frozen struct BitReader {
+    pos: usize,
+    bit: u32,
+}
+
+frozen struct HuffTable {
+    count: [u16; 16],
+    next_code: [u16; 16],
+    group_start: [u16; 16],
+    syms: [u16; 288],
+    max_len: u8,
+    empty: u8,
+}
+
+@no_recursion
+fn read_be32(data: [u8], off: usize) -> u32 {
+    let b0: u32 = data[off] as u32;
+    let b1: u32 = data[off + 1] as u32;
+    let b2: u32 = data[off + 2] as u32;
+    let b3: u32 = data[off + 3] as u32;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+@no_recursion
+fn crc32_range(data: [u8], start: usize, end: usize) -> u32 {
+    var c: u32 = 4294967295;
+    var i: usize = start;
+    while i < end {
+        c = c ^ (data[i] as u32);
+        var b: u32 = 0;
+        while b < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 3988292384;
+            } else {
+                c = c >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return c ^ 4294967295;
+}
+
+@no_recursion
+fn adler32_range(data: [u8], end: usize) -> u32 {
+    var s1: u32 = 1;
+    var s2: u32 = 0;
+    var i: usize = 0;
+    while i < end {
+        s1 = (s1 + (data[i] as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+        i = i + 1;
+    }
+    return (s2 << 16) | s1;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 Deflate inflate (bounded by src_limit)
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn br_read_bit(inout br: BitReader, data: [u8], limit: usize) -> i64 {
+    if br.pos >= limit {
+        return -1;
+    }
+    let v: u32 = ((data[br.pos] as u32) >> br.bit) & 1;
+    br.bit = br.bit + 1;
+    if br.bit == 8 {
+        br.bit = 0;
+        br.pos = br.pos + 1;
+    }
+    return v as i64;
+}
+
+@no_recursion
+fn br_read_n(inout br: BitReader, data: [u8], limit: usize, n: u32) -> i64 {
+    var v: u32 = 0;
+    var i: u32 = 0;
+    while i < n {
+        let b: i64 = br_read_bit(inout br, data, limit);
+        if b < 0 {
+            return -1;
+        }
+        v = v | ((b as u32) << i);
+        i = i + 1;
+    }
+    return v as i64;
+}
+
+@no_recursion
+fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codelen: u32) -> i64 {
+    var i: usize = 0;
+    while i < 16 {
+        tbl.count[i] = 0;
+        tbl.next_code[i] = 0;
+        tbl.group_start[i] = 0;
+        i = i + 1;
+    }
+    tbl.max_len = 0;
+    tbl.empty = 0;
+    var max_len: u8 = 0;
+    i = 0;
+    while i < n {
+        let l: u8 = lens[i];
+        if l > 15 {
+            return -4;
+        }
+        if l > 0 {
+            let lu: usize = l as usize;
+            tbl.count[lu] = tbl.count[lu] + 1;
+            if l > max_len {
+                max_len = l;
+            }
+        }
+        i = i + 1;
+    }
+    tbl.max_len = max_len;
+    if max_len == 0 {
+        if is_dist != 0 {
+            tbl.empty = 1;
+            return 0;
+        }
+        return -4;
+    }
+    var left: i32 = 1;
+    var len: usize = 1;
+    while len <= 15 {
+        left = (left << 1) - (tbl.count[len] as i32);
+        if left < 0 {
+            return -4;
+        }
+        len = len + 1;
+    }
+    if left > 0 {
+        if is_codelen != 0 {
+            return -4;
+        }
+        if max_len != 1 || tbl.count[1] != 1 {
+            return -4;
+        }
+    }
+    var code: u32 = 0;
+    len = 1;
+    while len <= 15 {
+        code = (code + (tbl.count[len - 1] as u32)) << 1;
+        tbl.next_code[len] = code as u16;
+        len = len + 1;
+    }
+    var acc: u16 = 0;
+    len = 1;
+    while len <= 15 {
+        tbl.group_start[len] = acc;
+        acc = acc + tbl.count[len];
+        len = len + 1;
+    }
+    var cursor: [u16; 16] = @zeroed();
+    len = 1;
+    while len <= 15 {
+        cursor[len] = tbl.group_start[len];
+        len = len + 1;
+    }
+    i = 0;
+    while i < n {
+        let l: u8 = lens[i];
+        if l > 0 {
+            let li: usize = l as usize;
+            let p: usize = cursor[li] as usize;
+            if p >= 288 {
+                return -4;
+            }
+            tbl.syms[p] = i as u16;
+            cursor[li] = cursor[li] + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn huff_decode(inout br: BitReader, data: [u8], limit: usize, inout tbl: HuffTable) -> i64 {
+    if tbl.empty != 0 {
+        return -5;
+    }
+    var code: u32 = 0;
+    var len: usize = 1;
+    let maxl: usize = tbl.max_len as usize;
+    while len <= maxl && len <= 15 {
+        let b: i64 = br_read_bit(inout br, data, limit);
+        if b < 0 {
+            return -1;
+        }
+        code = (code << 1) | (b as u32);
+        let nc: u32 = tbl.next_code[len] as u32;
+        let cnt: u32 = tbl.count[len] as u32;
+        if cnt > 0 && code >= nc && code < nc + cnt {
+            let idx: usize = (code - nc) as usize;
+            let p: usize = (tbl.group_start[len] as usize) + idx;
+            if p >= 288 {
+                return -4;
+            }
+            return tbl.syms[p] as i64;
+        }
+        len = len + 1;
+    }
+    return -4;
+}
+
+@no_recursion
+fn read_dynamic(
+    inout br: BitReader,
+    data: [u8],
+    limit: usize,
+    inout lit_tbl: HuffTable,
+    inout dist_tbl: HuffTable,
+) -> i64 {
+    let hlit_raw: i64 = br_read_n(inout br, data, limit, 5);
+    if hlit_raw < 0 {
+        return -1;
+    }
+    let hdist_raw: i64 = br_read_n(inout br, data, limit, 5);
+    if hdist_raw < 0 {
+        return -1;
+    }
+    let hclen_raw: i64 = br_read_n(inout br, data, limit, 4);
+    if hclen_raw < 0 {
+        return -1;
+    }
+    let nlen: usize = (hlit_raw as usize) + 257;
+    let ndist: usize = (hdist_raw as usize) + 1;
+    let ncode: usize = (hclen_raw as usize) + 4;
+    if nlen > 286 || ndist > 30 {
+        return -10;
+    }
+    var order: [u8; 19] = [0; 19];
+    order[0] = 16;
+    order[1] = 17;
+    order[2] = 18;
+    order[3] = 0;
+    order[4] = 8;
+    order[5] = 7;
+    order[6] = 9;
+    order[7] = 6;
+    order[8] = 10;
+    order[9] = 5;
+    order[10] = 11;
+    order[11] = 4;
+    order[12] = 12;
+    order[13] = 3;
+    order[14] = 13;
+    order[15] = 2;
+    order[16] = 14;
+    order[17] = 1;
+    order[18] = 15;
+    var cl_lens: [u8; 19] = [0; 19];
+    var ci: usize = 0;
+    while ci < ncode {
+        let v: i64 = br_read_n(inout br, data, limit, 3);
+        if v < 0 {
+            return -1;
+        }
+        cl_lens[order[ci] as usize] = v as u8;
+        ci = ci + 1;
+    }
+    var cl_tbl: HuffTable = @zeroed();
+    let crc: i64 = build_huff(inout cl_tbl, cl_lens, 19, 0, 1);
+    if crc != 0 {
+        return crc;
+    }
+    var lengths: [u8; 320] = [0; 320];
+    let total: usize = nlen + ndist;
+    var i: usize = 0;
+    while i < total {
+        let sym: i64 = huff_decode(inout br, data, limit, inout cl_tbl);
+        if sym < 0 {
+            return sym;
+        }
+        if sym <= 15 {
+            lengths[i] = sym as u8;
+            i = i + 1;
+        } else if sym == 16 {
+            if i == 0 {
+                return -9;
+            }
+            let prev: u8 = lengths[i - 1];
+            let ex: i64 = br_read_n(inout br, data, limit, 2);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 3;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = prev;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else if sym == 17 {
+            let ex: i64 = br_read_n(inout br, data, limit, 3);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 3;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = 0;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else if sym == 18 {
+            let ex: i64 = br_read_n(inout br, data, limit, 7);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 11;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = 0;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else {
+            return -4;
+        }
+    }
+    if lengths[256] == 0 {
+        return -5;
+    }
+    var lit_lens: [u8; 288] = [0; 288];
+    i = 0;
+    while i < nlen {
+        lit_lens[i] = lengths[i];
+        i = i + 1;
+    }
+    var dist_lens: [u8; 32] = [0; 32];
+    i = 0;
+    while i < ndist {
+        dist_lens[i] = lengths[nlen + i];
+        i = i + 1;
+    }
+    let lrc: i64 = build_huff(inout lit_tbl, lit_lens, 288, 0, 0);
+    if lrc != 0 {
+        return lrc;
+    }
+    let drc: i64 = build_huff(inout dist_tbl, dist_lens, 32, 1, 0);
+    if drc != 0 {
+        return drc;
+    }
+    return 0;
+}
+
+@no_recursion
+fn build_fixed(inout lit_tbl: HuffTable, inout dist_tbl: HuffTable) -> i64 {
+    var ll: [u8; 288] = [0; 288];
+    var i: usize = 0;
+    while i < 144 {
+        ll[i] = 8;
+        i = i + 1;
+    }
+    while i < 256 {
+        ll[i] = 9;
+        i = i + 1;
+    }
+    while i < 280 {
+        ll[i] = 7;
+        i = i + 1;
+    }
+    while i < 288 {
+        ll[i] = 8;
+        i = i + 1;
+    }
+    var dl: [u8; 32] = [0; 32];
+    i = 0;
+    while i < 32 {
+        dl[i] = 5;
+        i = i + 1;
+    }
+    let rc: i64 = build_huff(inout lit_tbl, ll, 288, 0, 0);
+    if rc != 0 {
+        return rc;
+    }
+    return build_huff(inout dist_tbl, dl, 32, 1, 0);
+}
+
+@no_recursion
+fn df_len_base(sym: usize) -> usize {
+    if sym <= 264 {
+        return sym - 254;
+    }
+    if sym == 285 {
+        return 258;
+    }
+    var bases: [usize; 20] = [
+        11, 13, 15, 17, 19, 23, 27, 31, 35, 43,
+        51, 59, 67, 83, 99, 115, 131, 163, 195, 227,
+    ];
+    let idx: usize = sym - 265;
+    if idx < 20 {
+        return bases[idx];
+    }
+    return 3;
+}
+
+@no_recursion
+fn df_len_extra(sym: usize) -> usize {
+    if sym <= 264 {
+        return 0;
+    }
+    if sym == 285 {
+        return 0;
+    }
+    var extras: [usize; 20] = [
+        1, 1, 1, 1, 2, 2, 2, 2, 3, 3,
+        3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+    ];
+    let idx: usize = sym - 265;
+    if idx < 20 {
+        return extras[idx];
+    }
+    return 0;
+}
+
+@no_recursion
+fn df_dist_base(sym: usize) -> usize {
+    var bases: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25,
+        33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+        1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    if sym < 30 {
+        return bases[sym];
+    }
+    return 1;
+}
+
+@no_recursion
+fn df_dist_extra(sym: usize) -> usize {
+    var extras: [usize; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3,
+        4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    if sym < 30 {
+        return extras[sym];
+    }
+    return 0;
+}
+
+@no_recursion
+fn inflate_raw(inout out: [u8], src: [u8], start: usize, limit: usize) -> i64 {
+    var br: BitReader = @zeroed();
+    br.pos = start;
+    br.bit = 0;
+    var out_pos: usize = 0;
+    var final: i64 = 0;
+
+    while final == 0 {
+        let fb: i64 = br_read_bit(inout br, src, limit);
+        if fb < 0 {
+            return -1;
+        }
+        final = fb;
+        let tb: i64 = br_read_n(inout br, src, limit, 2);
+        if tb < 0 {
+            return -1;
+        }
+        let btype: i64 = tb;
+        if btype == 3 {
+            return -2;
+        }
+        if btype == 0 {
+            if br.bit != 0 {
+                br.bit = 0;
+                br.pos = br.pos + 1;
+            }
+            if br.pos > limit || br.pos + 4 > limit {
+                return -1;
+            }
+            let p: usize = br.pos;
+            let lenv: usize = (src[p] as usize) | ((src[p + 1] as usize) << 8);
+            let nlenv: usize = (src[p + 2] as usize) | ((src[p + 3] as usize) << 8);
+            if (lenv ^ 65535) != nlenv {
+                return -3;
+            }
+            br.pos = br.pos + 4;
+            if lenv > limit - br.pos {
+                return -1;
+            }
+            if lenv > out.len - out_pos {
+                return -8;
+            }
+            var k: usize = 0;
+            while k < lenv {
+                out[out_pos + k] = src[br.pos + k];
+                k = k + 1;
+            }
+            out_pos = out_pos + lenv;
+            br.pos = br.pos + lenv;
+        } else {
+            var lit_tbl: HuffTable = @zeroed();
+            var dist_tbl: HuffTable = @zeroed();
+            if btype == 1 {
+                let rc: i64 = build_fixed(inout lit_tbl, inout dist_tbl);
+                if rc != 0 {
+                    return rc;
+                }
+            } else {
+                let rc: i64 = read_dynamic(inout br, src, limit, inout lit_tbl, inout dist_tbl);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            var block_done: bool = false;
+            while !block_done {
+                let sym: i64 = huff_decode(inout br, src, limit, inout lit_tbl);
+                if sym < 0 {
+                    return sym;
+                }
+                if sym < 256 {
+                    if out_pos >= out.len {
+                        return -8;
+                    }
+                    out[out_pos] = sym as u8;
+                    out_pos = out_pos + 1;
+                } else if sym == 256 {
+                    block_done = true;
+                } else if sym <= 285 {
+                    let lsym: usize = sym as usize;
+                    var length: usize = df_len_base(lsym);
+                    let lextra: u32 = df_len_extra(lsym) as u32;
+                    if lextra > 0 {
+                        let eb: i64 = br_read_n(inout br, src, limit, lextra);
+                        if eb < 0 {
+                            return -1;
+                        }
+                        length = length + (eb as usize);
+                    }
+                    let dsym: i64 = huff_decode(inout br, src, limit, inout dist_tbl);
+                    if dsym < 0 {
+                        return dsym;
+                    }
+                    if dsym > 29 {
+                        return -6;
+                    }
+                    let dsi: usize = dsym as usize;
+                    var dist: usize = df_dist_base(dsi);
+                    let dextra: u32 = df_dist_extra(dsi) as u32;
+                    if dextra > 0 {
+                        let db: i64 = br_read_n(inout br, src, limit, dextra);
+                        if db < 0 {
+                            return -1;
+                        }
+                        dist = dist + (db as usize);
+                    }
+                    if dist == 0 || dist > out_pos {
+                        return -7;
+                    }
+                    if length > out.len - out_pos {
+                        return -8;
+                    }
+                    var k2: usize = 0;
+                    while k2 < length {
+                        out[out_pos] = out[out_pos - dist];
+                        out_pos = out_pos + 1;
+                        k2 = k2 + 1;
+                    }
+                } else {
+                    return -5;
+                }
+            }
+        }
+    }
+    return out_pos as i64;
+}
+
+// ---------------------------------------------------------------------------
+// Scanline filters
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p: i32 = a + b - c;
+    var pa: i32 = p - a;
+    if pa < 0 {
+        pa = 0 - pa;
+    }
+    var pb: i32 = p - b;
+    if pb < 0 {
+        pb = 0 - pb;
+    }
+    var pc: i32 = p - c;
+    if pc < 0 {
+        pc = 0 - pc;
+    }
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+@no_recursion
+export "C" fn png_decode(
+    data: [u8],
+    inout pixels: [u8],
+    inout info: PngInfo,
+) -> i64 {
+    if data.len < 8 {
+        return PNG_ERR_SIGNATURE;
+    }
+    if data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71 ||
+       data[4] != 13 || data[5] != 10 || data[6] != 26 || data[7] != 10 {
+        return PNG_ERR_SIGNATURE;
+    }
+    info.width = 0;
+    info.height = 0;
+    info.bit_depth = 0;
+    info.color_type = 0;
+    info.channels = 0;
+    info.interlace = 0;
+    info.idat_bytes = 0;
+
+    var idat: [u8; 4096] = @zeroed();
+    var idat_len: usize = 0;
+    var pos: usize = 8;
+    var seen_ihdr: bool = false;
+    var seen_iend: bool = false;
+    var stride: usize = 0;
+    var raw_size: usize = 0;
+    var total_pixels: usize = 0;
+
+    while !seen_iend {
+        if pos + 12 > data.len {
+            return PNG_ERR_CHUNK_BOUNDS;
+        }
+        let clen_u: u32 = read_be32(data, pos);
+        let clen: usize = clen_u as usize;
+        let type_off: usize = pos + 4;
+        let data_off: usize = pos + 8;
+        let data_end64: u64 = (data_off as u64) + (clen as u64);
+        if data_end64 + 4 > data.len as u64 {
+            return PNG_ERR_CHUNK_BOUNDS;
+        }
+        let data_end: usize = data_end64 as usize;
+        let stored_crc: u32 = read_be32(data, data_end);
+        let calc_crc: u32 = crc32_range(data, type_off, data_end);
+        if stored_crc != calc_crc {
+            return PNG_ERR_CRC;
+        }
+        let t0: u8 = data[type_off];
+        let t1: u8 = data[type_off + 1];
+        let t2: u8 = data[type_off + 2];
+        let t3: u8 = data[type_off + 3];
+
+        if t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 {
+            // IHDR
+            if seen_ihdr || pos != 8 || clen != 13 {
+                return PNG_ERR_IHDR;
+            }
+            seen_ihdr = true;
+            let w: u32 = read_be32(data, data_off);
+            let h: u32 = read_be32(data, data_off + 4);
+            let bd: u32 = data[data_off + 8] as u32;
+            let ct: u32 = data[data_off + 9] as u32;
+            let comp: u32 = data[data_off + 10] as u32;
+            let filt: u32 = data[data_off + 11] as u32;
+            let inter: u32 = data[data_off + 12] as u32;
+            if w == 0 || h == 0 {
+                return PNG_ERR_IHDR;
+            }
+            if bd != 8 || comp != 0 || filt != 0 || inter != 0 {
+                return PNG_ERR_UNSUPPORTED;
+            }
+            var ch: u32 = 0;
+            if ct == 0 {
+                ch = 1;
+            } else if ct == 2 {
+                ch = 3;
+            } else if ct == 4 {
+                ch = 2;
+            } else if ct == 6 {
+                ch = 4;
+            } else {
+                return PNG_ERR_UNSUPPORTED;
+            }
+            let row_bytes64: u64 = (w as u64) * (ch as u64);
+            let raw64: u64 = (row_bytes64 + 1) * (h as u64);
+            let pix64: u64 = row_bytes64 * (h as u64);
+            if raw64 > 8192 || pix64 > 8192 {
+                return PNG_ERR_OUTPUT;
+            }
+            stride = row_bytes64 as usize;
+            raw_size = raw64 as usize;
+            total_pixels = pix64 as usize;
+            info.width = w;
+            info.height = h;
+            info.bit_depth = bd;
+            info.color_type = ct;
+            info.channels = ch;
+            info.interlace = inter;
+        } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            // IDAT
+            if !seen_ihdr {
+                return PNG_ERR_STRUCTURE;
+            }
+            if clen > 4096 - idat_len {
+                return PNG_ERR_OUTPUT;
+            }
+            var k: usize = 0;
+            while k < clen {
+                idat[idat_len + k] = data[data_off + k];
+                k = k + 1;
+            }
+            idat_len = idat_len + clen;
+            info.idat_bytes = idat_len as u32;
+        } else if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
+            // IEND
+            if !seen_ihdr || idat_len == 0 || clen != 0 {
+                return PNG_ERR_STRUCTURE;
+            }
+            seen_iend = true;
+            pos = data_end + 4;
+            if pos != data.len {
+                return PNG_ERR_STRUCTURE;
+            }
+        } else if t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69 {
+            // PLTE: validate length multiple of 3 and in bounds (palette unused)
+            if !seen_ihdr || clen == 0 || (clen % 3) != 0 || clen > 768 {
+                return PNG_ERR_UNSUPPORTED;
+            }
+        } else {
+            if t0 < 97 {
+                return PNG_ERR_UNSUPPORTED;
+            }
+        }
+        if !seen_iend {
+            pos = data_end + 4;
+        }
+    }
+    if !seen_ihdr || !seen_iend || idat_len < 6 {
+        return PNG_ERR_STRUCTURE;
+    }
+    if total_pixels > pixels.len {
+        return PNG_ERR_OUTPUT;
+    }
+    if raw_size > 8192 {
+        return PNG_ERR_OUTPUT;
+    }
+
+    // zlib header
+    let cmf: u32 = idat[0] as u32;
+    let flg: u32 = idat[1] as u32;
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 {
+        return PNG_ERR_ZLIB;
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return PNG_ERR_ZLIB;
+    }
+    if (flg & 32) != 0 {
+        return PNG_ERR_ZLIB;
+    }
+    let zlimit: usize = idat_len - 4;
+    var rawbuf: [u8; 8192] = @zeroed();
+    let rlen: i64 = inflate_raw(inout rawbuf, idat, 2, zlimit);
+    if rlen < 0 {
+        return PNG_ERR_INFLATE;
+    }
+    if (rlen as usize) != raw_size {
+        return PNG_ERR_RAW_SIZE;
+    }
+    let expected_adler: u32 = read_be32(idat, zlimit);
+    if adler32_range(rawbuf, raw_size) != expected_adler {
+        return PNG_ERR_ADLER;
+    }
+
+    // Reconstruct all 5 scanline filter types in place.
+    var bpp: usize = info.channels as usize;
+    var y: usize = 0;
+    while y < info.height as usize {
+        let row_start: usize = y * (stride + 1);
+        let ftype: u32 = rawbuf[row_start] as u32;
+        if ftype > 4 {
+            return PNG_ERR_FILTER;
+        }
+        let row_body: usize = row_start + 1;
+        var i: usize = 0;
+        while i < stride {
+            let cur: u32 = rawbuf[row_body + i] as u32;
+            var left: u32 = 0;
+            var up: u32 = 0;
+            var upleft: u32 = 0;
+            if i >= bpp {
+                left = rawbuf[row_body + i - bpp] as u32;
+                if y > 0 {
+                    upleft = rawbuf[row_start - (stride + 1) + 1 + i - bpp] as u32;
+                }
+            }
+            if y > 0 {
+                up = rawbuf[row_start - (stride + 1) + 1 + i] as u32;
+            }
+            var recon: u32 = cur;
+            if ftype == 1 {
+                recon = (cur + left) & 255;
+            } else if ftype == 2 {
+                recon = (cur + up) & 255;
+            } else if ftype == 3 {
+                recon = (cur + ((left + up) / 2)) & 255;
+            } else if ftype == 4 {
+                let pred: u32 = paeth(left as i32, up as i32, upleft as i32) as u32;
+                recon = (cur + pred) & 255;
+            }
+            rawbuf[row_body + i] = recon as u8;
+            i = i + 1;
+        }
+        // Copy reconstructed scanline into output pixels.
+        var j: usize = 0;
+        let out_off: usize = y * stride;
+        while j < stride {
+            pixels[out_off + j] = rawbuf[row_body + j];
+            j = j + 1;
+        }
+        y = y + 1;
+    }
+    return PNG_OK;
+}
