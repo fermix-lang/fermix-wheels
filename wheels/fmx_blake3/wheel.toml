@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_blake3"
+category = "crypto"
+entry = "fmx_blake3.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc freestanding BLAKE3 hash, keyed hash, derive-key and streaming XOF"

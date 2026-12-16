@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_deflate"
+category = "compression"
+entry = "fmx_deflate.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc freestanding RFC 1951 Deflate decompressor (stored, fixed Huffman, dynamic Huffman)"

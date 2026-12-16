@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""End-to-end verification for pure-Fermix RFC 1055 SLIP + COBS codecs."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+
+WHEEL_DIR = Path(__file__).resolve().parent
+FMX_SRC = WHEEL_DIR / "fmx_slip_cobs.fmx"
+FORBIDDEN_FREESTANDING_RE = re.compile(r"<stdio\.h>|<stdlib\.h>|<string\.h>|\bfprintf\b|\babort\b")
+
+HOST_C_SOURCE = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fmx_slip_cobs_c99.h"
+
+void fermix_trap_code(uint32_t code) {
+    fprintf(stderr, "fermix_trap_code(%u)\n", code);
+    abort();
+}
+
+int main(void) {
+    uint8_t enc[640];
+    uint8_t dec[640];
+
+    /* 1. SLIP RFC 1055 escaping vectors */
+    const uint8_t raw1[] = {
+        0x00, 0x11, 0xC0, 0x22, 0xDB, 0x33, 0xC0, 0xDB, 0xFF
+    };
+    const uint8_t exp1[] = {
+        0x00, 0x11, 0xDB, 0xDC, 0x22, 0xDB, 0xDD, 0x33,
+        0xDB, 0xDC, 0xDB, 0xDD, 0xFF, 0xC0
+    };
+    int64_t n = slip_encode(enc, sizeof(enc), raw1, sizeof(raw1));
+    assert(n == (int64_t)sizeof(exp1));
+    assert(memcmp(enc, exp1, sizeof(exp1)) == 0);
+    n = slip_decode(dec, sizeof(dec), enc, (size_t)n);
+    assert(n == (int64_t)sizeof(raw1));
+    assert(memcmp(dec, raw1, sizeof(raw1)) == 0);
+
+    /* Leading END delimiter accepted for back-to-back framing */
+    uint8_t framed[640];
+    framed[0] = 0xC0;
+    memcpy(framed + 1, exp1, sizeof(exp1));
+    n = slip_decode(dec, sizeof(dec), framed, sizeof(exp1) + 1);
+    assert(n == (int64_t)sizeof(raw1));
+    assert(memcmp(dec, raw1, sizeof(raw1)) == 0);
+
+    /* 2. Zero-length SLIP frame */
+    n = slip_encode(enc, sizeof(enc), raw1, 0);
+    assert(n == 1 && enc[0] == 0xC0);
+    n = slip_decode(dec, sizeof(dec), enc, 1);
+    assert(n == 0);
+    n = slip_decode(dec, sizeof(dec), enc, 0);
+    assert(n == -4);
+
+    /* 3. SLIP full 256-byte round-trip + max boundary checks */
+    uint8_t all[256];
+    for (int i = 0; i < 256; i++) all[i] = (uint8_t)i;
+    int64_t elen = slip_encode(enc, sizeof(enc), all, 256);
+    assert(elen > 256);
+    assert(slip_encode(enc, (size_t)(elen - 1), all, 256) == -1);
+    n = slip_decode(dec, sizeof(dec), enc, (size_t)elen);
+    assert(n == 256 && memcmp(dec, all, 256) == 0);
+    assert(slip_decode(dec, 255, enc, (size_t)elen) == -1);
+
+    /* 4. SLIP adversarial malformed inputs */
+    const uint8_t dangling[] = { 'a', 0xDB };
+    assert(slip_decode(dec, sizeof(dec), dangling, sizeof(dangling)) == -2);
+    const uint8_t bad_esc[] = { 'a', 0xDB, 0x00, 0xC0 };
+    assert(slip_decode(dec, sizeof(dec), bad_esc, sizeof(bad_esc)) == -3);
+    const uint8_t missing_end[] = { 'a', 'b', 'c' };
+    assert(slip_decode(dec, sizeof(dec), missing_end, sizeof(missing_end)) == -4);
+    const uint8_t trailing[] = { 'a', 0xC0, 'b' };
+    assert(slip_decode(dec, sizeof(dec), trailing, sizeof(trailing)) == -5);
+    const uint8_t only_esc_end[] = { 0xDB, 0xC0 };
+    assert(slip_decode(dec, sizeof(dec), only_esc_end, sizeof(only_esc_end)) == -3);
+    assert(slip_encode(enc, 0, raw1, 0) == -1);
+
+    /* 5. COBS standard vectors + implicit zero boundaries */
+    const uint8_t c1_in[] = { 0x00 };
+    const uint8_t c1_exp[] = { 0x01, 0x01 };
+    n = cobs_encode(enc, sizeof(enc), c1_in, sizeof(c1_in));
+    assert(n == 2 && memcmp(enc, c1_exp, 2) == 0);
+    n = cobs_decode(dec, sizeof(dec), enc, (size_t)n);
+    assert(n == 1 && dec[0] == 0x00);
+
+    const uint8_t c2_in[] = { 0x11, 0x22, 0x00, 0x33 };
+    const uint8_t c2_exp[] = { 0x03, 0x11, 0x22, 0x02, 0x33 };
+    n = cobs_encode(enc, sizeof(enc), c2_in, sizeof(c2_in));
+    assert(n == 5 && memcmp(enc, c2_exp, 5) == 0);
+    n = cobs_decode(dec, sizeof(dec), enc, (size_t)n);
+    assert(n == 4 && memcmp(dec, c2_in, 4) == 0);
+
+    n = cobs_encode(enc, sizeof(enc), c2_in, 0);
+    assert(n == 1 && enc[0] == 0x01);
+    n = cobs_decode(dec, sizeof(dec), enc, 1);
+    assert(n == 0);
+
+    /* 6. COBS consistent overhead and max block boundary lengths (254/255/508/509) */
+    uint8_t nz[600];
+    for (size_t i = 0; i < sizeof(nz); i++) nz[i] = (uint8_t)((i % 250) + 1);
+    const size_t lens[] = { 1, 2, 253, 254, 255, 256, 507, 508, 509, 600 };
+    for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); ++k) {
+        size_t len = lens[k];
+        int64_t clen = cobs_encode(enc, sizeof(enc), nz, len);
+        int64_t max_len = (int64_t)len + 1 + (int64_t)((len - 1) / 254);
+        assert(clen == max_len);
+        int64_t dlen = cobs_decode(dec, sizeof(dec), enc, (size_t)clen);
+        assert(dlen == (int64_t)len);
+        assert(memcmp(dec, nz, len) == 0);
+        assert(cobs_encode(enc, (size_t)(clen - 1), nz, len) == -1);
+        assert(cobs_decode(dec, len - 1, enc, (size_t)clen) == -1);
+    }
+
+    /* COBS frames with zeros at block boundaries */
+    uint8_t zpat[600];
+    for (size_t i = 0; i < sizeof(zpat); i++) {
+        zpat[i] = (i % 254 == 0) ? 0x00 : (uint8_t)((i % 251) + 1);
+    }
+    int64_t zl = cobs_encode(enc, sizeof(enc), zpat, sizeof(zpat));
+    assert(zl > 0);
+    n = cobs_decode(dec, sizeof(dec), enc, (size_t)zl);
+    assert(n == (int64_t)sizeof(zpat) && memcmp(dec, zpat, sizeof(zpat)) == 0);
+
+    /* 7. COBS adversarial malformed inputs */
+    const uint8_t emb_zero[] = { 0x02, 0x41, 0x00 };
+    assert(cobs_decode(dec, sizeof(dec), emb_zero, sizeof(emb_zero)) == -2);
+    const uint8_t trunc_block[] = { 0x04, 0x41, 0x42 };
+    assert(cobs_decode(dec, sizeof(dec), trunc_block, sizeof(trunc_block)) == -3);
+    const uint8_t zero_code[] = { 0x00, 0x41 };
+    assert(cobs_decode(dec, sizeof(dec), zero_code, sizeof(zero_code)) == -2);
+    assert(cobs_decode(dec, sizeof(dec), zero_code, 0) == -3);
+    assert(cobs_encode(enc, 0, c2_in, 4) == -1);
+
+    printf("[fmx_slip_cobs] PASS: RFC 1055 SLIP + COBS vectors/roundtrip + adversarial gates");
+    return 0;
+}
+"""
+
+
+def run(cmd: list[str], cwd: Path) -> None:
+    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify fmx_slip_cobs wheel end-to-end.")
+    parser.add_argument("--fermix1", type=Path, required=True)
+    parser.add_argument("--runtime-dir", type=Path, required=True)
+    parser.add_argument("--cc", type=str, default="gcc")
+    args = parser.parse_args()
+
+    cc = shlex.split(args.cc)
+    with tempfile.TemporaryDirectory(prefix="fmx_slip_cobs_") as td:
+        work = Path(td)
+        run([str(args.fermix1), "check", str(FMX_SRC)], cwd=work)
+        for std in ("c89", "c99", "c23"):
+            stem = f"fmx_slip_cobs_{std}"
+            run(
+                [
+                    str(args.fermix1),
+                    "emit",
+                    "--lib",
+                    "--profile=freestanding",
+                    f"--c-std={std}",
+                    str(FMX_SRC),
+                    str(work / stem),
+                ],
+                cwd=work,
+            )
+            c_text = (work / f"{stem}.c").read_text(encoding="utf-8")
+            if FORBIDDEN_FREESTANDING_RE.search(c_text):
+                raise RuntimeError(f"fmx_slip_cobs ({std}) leaked hosted headers/symbols")
+            run(
+                [
+                    *cc,
+                    f"-std={std}",
+                    "-O2",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-c",
+                    str(work / f"{stem}.c"),
+                    "-o",
+                    str(work / f"{stem}.o"),
+                ],
+                cwd=work,
+            )
+
+        host_c = work / "host.c"
+        host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        exe = work / "host"
+        run(
+            [
+                *cc,
+                "-std=c23",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{work}",
+                str(host_c),
+                str(work / "fmx_slip_cobs_c99.c"),
+                "-o",
+                str(exe),
+            ],
+            cwd=work,
+        )
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1"
+        res = subprocess.run([str(exe)], cwd=str(work), capture_output=True, text=True, env=env)
+        print(res.stdout.strip())
+        if res.returncode != 0:
+            raise RuntimeError(f"host failed: {res.stderr}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

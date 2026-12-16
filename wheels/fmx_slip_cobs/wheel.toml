@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_slip_cobs"
+category = "embedded-protocol"
+entry = "fmx_slip_cobs.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc freestanding RFC 1055 SLIP and COBS serial link frame codecs"

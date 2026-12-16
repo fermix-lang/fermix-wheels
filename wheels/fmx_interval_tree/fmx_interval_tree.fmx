@@ -1,0 +1,839 @@
+module fmx_interval_tree;
+
+// Pure-Fermix zero-alloc static-pool augmented red-black interval tree.
+// Intervals are half-open [start, end). Inserts coalesce overlapping/adjacent
+// ranges; removes split/trim ranges; queries prune by subtree max_end.
+// Every mutation maintains red-black and augmented max_end invariants.
+
+const IT_CAP: usize = 128;
+
+const BLACK: u8 = 1;
+const RED: u8 = 0;
+
+pub frozen struct IntervalTree {
+    root: i32,
+    count: u32,
+    start: [u64; 128],
+    end: [u64; 128],
+    max_end: [u64; 128],
+    left: [i32; 128],
+    right: [i32; 128],
+    parent: [i32; 128],
+    color: [u8; 128],
+    used: [u8; 128],
+}
+
+pub frozen struct IntervalResult {
+    found: u32,
+    count: u32,
+    start: u64,
+    end: u64,
+}
+
+@no_recursion
+export "C" fn it_init(inout t: IntervalTree) {
+    t.root = -1;
+    t.count = 0;
+    var i: usize = 0;
+    while i < IT_CAP {
+        t.start[i] = 0;
+        t.end[i] = 0;
+        t.max_end[i] = 0;
+        t.left[i] = -1;
+        t.right[i] = -1;
+        t.parent[i] = -1;
+        t.color[i] = BLACK;
+        t.used[i] = 0;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn color_of(t: IntervalTree, x: i32) -> u8 {
+    if x < 0 {
+        return BLACK;
+    }
+    return t.color[x as usize];
+}
+
+@no_recursion
+fn alloc_node(inout t: IntervalTree, s: u64, e: u64) -> i32 {
+    var i: usize = 0;
+    while i < IT_CAP {
+        if t.used[i] == 0 {
+            t.used[i] = 1;
+            t.start[i] = s;
+            t.end[i] = e;
+            t.max_end[i] = e;
+            t.left[i] = -1;
+            t.right[i] = -1;
+            t.parent[i] = -1;
+            t.color[i] = RED;
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+@no_recursion
+fn rotate_left(inout t: IntervalTree, x: i32) {
+    let xi: usize = x as usize;
+    let y: i32 = t.right[xi];
+    if y < 0 {
+        return;
+    }
+    let yi: usize = y as usize;
+    let b: i32 = t.left[yi];
+    t.right[xi] = b;
+    if b >= 0 {
+        t.parent[b as usize] = x;
+    }
+    let px: i32 = t.parent[xi];
+    t.parent[yi] = px;
+    if px < 0 {
+        t.root = y;
+    } else if t.left[px as usize] == x {
+        t.left[px as usize] = y;
+    } else {
+        t.right[px as usize] = y;
+    }
+    t.left[yi] = x;
+    t.parent[xi] = y;
+}
+
+@no_recursion
+fn rotate_right(inout t: IntervalTree, x: i32) {
+    let xi: usize = x as usize;
+    let y: i32 = t.left[xi];
+    if y < 0 {
+        return;
+    }
+    let yi: usize = y as usize;
+    let b: i32 = t.right[yi];
+    t.left[xi] = b;
+    if b >= 0 {
+        t.parent[b as usize] = x;
+    }
+    let px: i32 = t.parent[xi];
+    t.parent[yi] = px;
+    if px < 0 {
+        t.root = y;
+    } else if t.left[px as usize] == x {
+        t.left[px as usize] = y;
+    } else {
+        t.right[px as usize] = y;
+    }
+    t.right[yi] = x;
+    t.parent[xi] = y;
+}
+
+@no_recursion
+fn insert_fixup(inout t: IntervalTree, z_in: i32) {
+    var z: i32 = z_in;
+    while t.parent[z as usize] >= 0 && color_of(t, t.parent[z as usize]) == RED {
+        let p: i32 = t.parent[z as usize];
+        let pi: usize = p as usize;
+        let g: i32 = t.parent[pi];
+        let gi: usize = g as usize;
+        if t.left[gi] == p {
+            let u: i32 = t.right[gi];
+            if color_of(t, u) == RED {
+                t.color[pi] = BLACK;
+                t.color[u as usize] = BLACK;
+                t.color[gi] = RED;
+                z = g;
+            } else {
+                if t.right[pi] == z {
+                    z = p;
+                    rotate_left(inout t, z);
+                    // re-read parent/grandparent after rotation
+                    let p2: i32 = t.parent[z as usize];
+                    let g2: i32 = t.parent[p2 as usize];
+                    t.color[p2 as usize] = BLACK;
+                    t.color[g2 as usize] = RED;
+                    rotate_right(inout t, g2);
+                } else {
+                    t.color[pi] = BLACK;
+                    t.color[gi] = RED;
+                    rotate_right(inout t, g);
+                }
+            }
+        } else {
+            let u: i32 = t.left[gi];
+            if color_of(t, u) == RED {
+                t.color[pi] = BLACK;
+                t.color[u as usize] = BLACK;
+                t.color[gi] = RED;
+                z = g;
+            } else {
+                if t.left[pi] == z {
+                    z = p;
+                    rotate_right(inout t, z);
+                    let p2: i32 = t.parent[z as usize];
+                    let g2: i32 = t.parent[p2 as usize];
+                    t.color[p2 as usize] = BLACK;
+                    t.color[g2 as usize] = RED;
+                    rotate_left(inout t, g2);
+                } else {
+                    t.color[pi] = BLACK;
+                    t.color[gi] = RED;
+                    rotate_left(inout t, g);
+                }
+            }
+        }
+    }
+    t.color[t.root as usize] = BLACK;
+}
+
+@no_recursion
+fn insert_node(inout t: IntervalTree, z: i32) {
+    let zi: usize = z as usize;
+    if t.root < 0 {
+        t.root = z;
+        t.parent[zi] = -1;
+        t.color[zi] = BLACK;
+        t.count = t.count + 1;
+        return;
+    }
+    var y: i32 = -1;
+    var x: i32 = t.root;
+    while x >= 0 {
+        y = x;
+        let xi: usize = x as usize;
+        if t.start[zi] < t.start[xi] {
+            x = t.left[xi];
+        } else {
+            x = t.right[xi];
+        }
+    }
+    t.parent[zi] = y;
+    let yi: usize = y as usize;
+    if t.start[zi] < t.start[yi] {
+        t.left[yi] = z;
+    } else {
+        t.right[yi] = z;
+    }
+    t.count = t.count + 1;
+    insert_fixup(inout t, z);
+}
+
+@no_recursion
+fn transplant(inout t: IntervalTree, u: i32, v: i32) {
+    let ui: usize = u as usize;
+    let pu: i32 = t.parent[ui];
+    if pu < 0 {
+        t.root = v;
+    } else if t.left[pu as usize] == u {
+        t.left[pu as usize] = v;
+    } else {
+        t.right[pu as usize] = v;
+    }
+    if v >= 0 {
+        t.parent[v as usize] = pu;
+    }
+}
+
+@no_recursion
+fn tree_minimum(t: IntervalTree, x_in: i32) -> i32 {
+    var x: i32 = x_in;
+    while t.left[x as usize] >= 0 {
+        x = t.left[x as usize];
+    }
+    return x;
+}
+
+@no_recursion
+fn delete_fixup(inout t: IntervalTree, x_in: i32, xp_in: i32, left_in: bool) {
+    var x: i32 = x_in;
+    var xp: i32 = xp_in;
+    var is_left: bool = left_in;
+    while x != t.root && color_of(t, x) == BLACK {
+        if xp < 0 {
+            break;
+        }
+        let xpi: usize = xp as usize;
+        if is_left {
+            var w: i32 = t.right[xpi];
+            if color_of(t, w) == RED {
+                t.color[w as usize] = BLACK;
+                t.color[xpi] = RED;
+                rotate_left(inout t, xp);
+                w = t.right[xpi];
+            }
+            if w < 0 {
+                x = xp;
+                xp = t.parent[x as usize];
+                if xp >= 0 {
+                    is_left = t.left[xp as usize] == x;
+                }
+            } else {
+                let wi: usize = w as usize;
+                if color_of(t, t.left[wi]) == BLACK && color_of(t, t.right[wi]) == BLACK {
+                    t.color[wi] = RED;
+                    x = xp;
+                    xp = t.parent[x as usize];
+                    if xp >= 0 {
+                        is_left = t.left[xp as usize] == x;
+                    }
+                } else {
+                    if color_of(t, t.right[wi]) == BLACK {
+                        let wl: i32 = t.left[wi];
+                        if wl >= 0 {
+                            t.color[wl as usize] = BLACK;
+                        }
+                        t.color[wi] = RED;
+                        rotate_right(inout t, w);
+                        w = t.right[xpi];
+                    }
+                    let wi2: usize = w as usize;
+                    t.color[wi2] = t.color[xpi];
+                    t.color[xpi] = BLACK;
+                    let wr: i32 = t.right[wi2];
+                    if wr >= 0 {
+                        t.color[wr as usize] = BLACK;
+                    }
+                    rotate_left(inout t, xp);
+                    x = t.root;
+                    xp = -1;
+                }
+            }
+        } else {
+            var w: i32 = t.left[xpi];
+            if color_of(t, w) == RED {
+                t.color[w as usize] = BLACK;
+                t.color[xpi] = RED;
+                rotate_right(inout t, xp);
+                w = t.left[xpi];
+            }
+            if w < 0 {
+                x = xp;
+                xp = t.parent[x as usize];
+                if xp >= 0 {
+                    is_left = t.left[xp as usize] == x;
+                }
+            } else {
+                let wi: usize = w as usize;
+                if color_of(t, t.left[wi]) == BLACK && color_of(t, t.right[wi]) == BLACK {
+                    t.color[wi] = RED;
+                    x = xp;
+                    xp = t.parent[x as usize];
+                    if xp >= 0 {
+                        is_left = t.left[xp as usize] == x;
+                    }
+                } else {
+                    if color_of(t, t.left[wi]) == BLACK {
+                        let wr0: i32 = t.right[wi];
+                        if wr0 >= 0 {
+                            t.color[wr0 as usize] = BLACK;
+                        }
+                        t.color[wi] = RED;
+                        rotate_left(inout t, w);
+                        w = t.left[xpi];
+                    }
+                    let wi2: usize = w as usize;
+                    t.color[wi2] = t.color[xpi];
+                    t.color[xpi] = BLACK;
+                    let wl: i32 = t.left[wi2];
+                    if wl >= 0 {
+                        t.color[wl as usize] = BLACK;
+                    }
+                    rotate_right(inout t, xp);
+                    x = t.root;
+                    xp = -1;
+                }
+            }
+        }
+    }
+    if x >= 0 {
+        t.color[x as usize] = BLACK;
+    }
+}
+
+@no_recursion
+fn delete_node(inout t: IntervalTree, z: i32) {
+    let zi: usize = z as usize;
+    let lz: i32 = t.left[zi];
+    let rz: i32 = t.right[zi];
+    let z_was_left: bool = t.parent[zi] >= 0 && t.left[t.parent[zi] as usize] == z;
+    var x: i32 = -1;
+    var xp: i32 = -1;
+    var x_left: bool = false;
+    var y_color: u8 = t.color[zi];
+
+    if lz < 0 {
+        x = rz;
+        xp = t.parent[zi];
+        x_left = z_was_left;
+        transplant(inout t, z, rz);
+    } else if rz < 0 {
+        x = lz;
+        xp = t.parent[zi];
+        x_left = z_was_left;
+        transplant(inout t, z, lz);
+    } else {
+        let y: i32 = tree_minimum(t, rz);
+        let yi: usize = y as usize;
+        let py: i32 = t.parent[yi];
+        y_color = t.color[yi];
+        if py == z {
+            transplant(inout t, z, y);
+            t.left[yi] = lz;
+            t.parent[lz as usize] = y;
+            x = t.right[yi];
+            xp = y;
+            x_left = false;
+            if x >= 0 {
+                t.parent[x as usize] = y;
+            }
+        } else {
+            let yr: i32 = t.right[yi];
+            x = yr;
+            xp = py;
+            x_left = true;
+            transplant(inout t, y, yr);
+            t.right[yi] = rz;
+            t.parent[rz as usize] = y;
+            transplant(inout t, z, y);
+            t.left[yi] = lz;
+            t.parent[lz as usize] = y;
+        }
+        t.color[yi] = t.color[zi];
+    }
+
+    if y_color == BLACK {
+        delete_fixup(inout t, x, xp, x_left);
+    }
+    t.used[zi] = 0;
+    t.left[zi] = -1;
+    t.right[zi] = -1;
+    t.parent[zi] = -1;
+    t.color[zi] = BLACK;
+    t.count = t.count - 1;
+}
+
+@no_recursion
+fn recompute_max(inout t: IntervalTree) {
+    var order: [i32; 128] = [0; 128];
+    var stack: [i32; 128] = [0; 128];
+    var sp: usize = 0;
+    var on: usize = 0;
+    if t.root >= 0 {
+        stack[sp] = t.root;
+        sp = sp + 1;
+    }
+    while sp > 0 {
+        sp = sp - 1;
+        let u: i32 = stack[sp];
+        order[on] = u;
+        on = on + 1;
+        let ui: usize = u as usize;
+        let l: i32 = t.left[ui];
+        let r: i32 = t.right[ui];
+        if l >= 0 && sp < IT_CAP {
+            stack[sp] = l;
+            sp = sp + 1;
+        }
+        if r >= 0 && sp < IT_CAP {
+            stack[sp] = r;
+            sp = sp + 1;
+        }
+    }
+    var k: usize = on;
+    while k > 0 {
+        k = k - 1;
+        let u: i32 = order[k];
+        let ui: usize = u as usize;
+        var m: u64 = t.end[ui];
+        let l: i32 = t.left[ui];
+        if l >= 0 && t.max_end[l as usize] > m {
+            m = t.max_end[l as usize];
+        }
+        let r: i32 = t.right[ui];
+        if r >= 0 && t.max_end[r as usize] > m {
+            m = t.max_end[r as usize];
+        }
+        t.max_end[ui] = m;
+    }
+}
+
+@no_recursion
+fn find_merge_node(t: IntervalTree, ns: u64, ne: u64) -> i32 {
+    var stack: [i32; 128] = [0; 128];
+    var sp: usize = 0;
+    if t.root >= 0 {
+        stack[sp] = t.root;
+        sp = sp + 1;
+    }
+    while sp > 0 {
+        sp = sp - 1;
+        let x: i32 = stack[sp];
+        let xi: usize = x as usize;
+        if t.max_end[xi] < ns {
+            continue;
+        }
+        let l: i32 = t.left[xi];
+        let r: i32 = t.right[xi];
+        if l >= 0 && sp < IT_CAP {
+            stack[sp] = l;
+            sp = sp + 1;
+        }
+        if r >= 0 && sp < IT_CAP {
+            stack[sp] = r;
+            sp = sp + 1;
+        }
+        if t.start[xi] <= ne && t.end[xi] >= ns {
+            return x;
+        }
+    }
+    return -1;
+}
+
+@no_recursion
+fn find_overlap_node(t: IntervalTree, qs: u64, qe: u64) -> i32 {
+    var stack: [i32; 128] = [0; 128];
+    var sp: usize = 0;
+    if t.root >= 0 {
+        stack[sp] = t.root;
+        sp = sp + 1;
+    }
+    while sp > 0 {
+        sp = sp - 1;
+        let x: i32 = stack[sp];
+        let xi: usize = x as usize;
+        if t.max_end[xi] <= qs {
+            continue;
+        }
+        let l: i32 = t.left[xi];
+        let r: i32 = t.right[xi];
+        if l >= 0 && sp < IT_CAP {
+            stack[sp] = l;
+            sp = sp + 1;
+        }
+        if r >= 0 && sp < IT_CAP {
+            stack[sp] = r;
+            sp = sp + 1;
+        }
+        if t.start[xi] < qe && t.end[xi] > qs {
+            return x;
+        }
+    }
+    return -1;
+}
+
+@no_recursion
+export "C" fn it_add(inout t: IntervalTree, s: u64, e: u64) -> i64 {
+    if s >= e {
+        return -1;
+    }
+    var ns: u64 = s;
+    var ne: u64 = e;
+    while true {
+        let z: i32 = find_merge_node(t, ns, ne);
+        if z < 0 {
+            break;
+        }
+        let zi: usize = z as usize;
+        if t.start[zi] < ns {
+            ns = t.start[zi];
+        }
+        if t.end[zi] > ne {
+            ne = t.end[zi];
+        }
+        delete_node(inout t, z);
+        recompute_max(inout t);
+    }
+    if t.count as usize >= IT_CAP {
+        recompute_max(inout t);
+        return -2;
+    }
+    let znew: i32 = alloc_node(inout t, ns, ne);
+    if znew < 0 {
+        recompute_max(inout t);
+        return -2;
+    }
+    insert_node(inout t, znew);
+    recompute_max(inout t);
+    return 0;
+}
+
+@no_recursion
+export "C" fn it_remove(inout t: IntervalTree, s: u64, e: u64) -> i64 {
+    if s >= e {
+        return -1;
+    }
+    var affected: i64 = 0;
+    while true {
+        let z: i32 = find_overlap_node(t, s, e);
+        if z < 0 {
+            break;
+        }
+        let zi: usize = z as usize;
+        let os: u64 = t.start[zi];
+        let oe: u64 = t.end[zi];
+        let keep_left: bool = os < s;
+        let keep_right: bool = oe > e;
+        if keep_left && keep_right && (t.count as usize) >= IT_CAP {
+            recompute_max(inout t);
+            return -2;
+        }
+        delete_node(inout t, z);
+        affected = affected + 1;
+        if keep_left {
+            let zl: i32 = alloc_node(inout t, os, s);
+            if zl < 0 {
+                recompute_max(inout t);
+                return -2;
+            }
+            insert_node(inout t, zl);
+        }
+        if keep_right {
+            let zr: i32 = alloc_node(inout t, e, oe);
+            if zr < 0 {
+                recompute_max(inout t);
+                return -2;
+            }
+            insert_node(inout t, zr);
+        }
+        recompute_max(inout t);
+    }
+    recompute_max(inout t);
+    return affected;
+}
+
+@no_recursion
+export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResult {
+    var res: IntervalResult = @zeroed();
+    if qs >= qe {
+        return res;
+    }
+    var stack: [i32; 128] = [0; 128];
+    var sp: usize = 0;
+    if t.root >= 0 {
+        stack[sp] = t.root;
+        sp = sp + 1;
+    }
+    while sp > 0 {
+        sp = sp - 1;
+        let x: i32 = stack[sp];
+        let xi: usize = x as usize;
+        if t.max_end[xi] <= qs {
+            continue;
+        }
+        let l: i32 = t.left[xi];
+        let r: i32 = t.right[xi];
+        if l >= 0 && sp < IT_CAP {
+            stack[sp] = l;
+            sp = sp + 1;
+        }
+        if r >= 0 && sp < IT_CAP {
+            stack[sp] = r;
+            sp = sp + 1;
+        }
+        if t.start[xi] < qe && t.end[xi] > qs {
+            if res.found == 0 {
+                res.found = 1;
+                res.start = t.start[xi];
+                res.end = t.end[xi];
+            }
+            res.count = res.count + 1;
+        }
+    }
+    return res;
+}
+
+@no_recursion
+export "C" fn it_height(inout t: IntervalTree) -> u32 {
+    if t.root < 0 {
+        return 0;
+    }
+    var sn: [i32; 128] = [0; 128];
+    var sd: [u32; 128] = [0; 128];
+    var sp: usize = 0;
+    sn[0] = t.root;
+    sd[0] = 1;
+    sp = 1;
+    var best: u32 = 0;
+    while sp > 0 {
+        sp = sp - 1;
+        let u: i32 = sn[sp];
+        let d: u32 = sd[sp];
+        if d > best {
+            best = d;
+        }
+        let ui: usize = u as usize;
+        let l: i32 = t.left[ui];
+        let r: i32 = t.right[ui];
+        if l >= 0 && sp < IT_CAP {
+            sn[sp] = l;
+            sd[sp] = d + 1;
+            sp = sp + 1;
+        }
+        if r >= 0 && sp < IT_CAP {
+            sn[sp] = r;
+            sd[sp] = d + 1;
+            sp = sp + 1;
+        }
+    }
+    return best;
+}
+
+@no_recursion
+export "C" fn it_validate(inout t: IntervalTree) -> u32 {
+    // 1. Root/usage consistency and basic node checks
+    var used_count: u32 = 0;
+    var i: usize = 0;
+    while i < IT_CAP {
+        if t.used[i] != 0 {
+            used_count = used_count + 1;
+            if t.start[i] >= t.end[i] {
+                return 3;
+            }
+            if t.color[i] != RED && t.color[i] != BLACK {
+                return 4;
+            }
+        }
+        i = i + 1;
+    }
+    if t.root < 0 {
+        if t.count != 0 || used_count != 0 {
+            return 7;
+        }
+        return 0;
+    }
+    let ri: usize = t.root as usize;
+    if t.used[ri] == 0 || t.parent[ri] != -1 || t.color[ri] != BLACK {
+        return 1;
+    }
+
+    // 2. Iterative in-order traversal: BST order, parent links, red-red, count
+    var stack: [i32; 128] = [0; 128];
+    var sp: usize = 0;
+    var cur: i32 = t.root;
+    var visited: u32 = 0;
+    var have_prev: bool = false;
+    var prev_start: u64 = 0;
+    while cur >= 0 || sp > 0 {
+        while cur >= 0 {
+            if sp >= IT_CAP {
+                return 7;
+            }
+            stack[sp] = cur;
+            sp = sp + 1;
+            cur = t.left[cur as usize];
+        }
+        sp = sp - 1;
+        let u: i32 = stack[sp];
+        let ui: usize = u as usize;
+        if t.used[ui] == 0 {
+            return 1;
+        }
+        if have_prev && !(prev_start < t.start[ui]) {
+            return 2;
+        }
+        prev_start = t.start[ui];
+        have_prev = true;
+        visited = visited + 1;
+        let l: i32 = t.left[ui];
+        let r: i32 = t.right[ui];
+        if l >= 0 && t.parent[l as usize] != u {
+            return 1;
+        }
+        if r >= 0 && t.parent[r as usize] != u {
+            return 1;
+        }
+        if t.color[ui] == RED {
+            if color_of(t, l) == RED || color_of(t, r) == RED {
+                return 4;
+            }
+        }
+        cur = r;
+    }
+    if visited != t.count || visited != used_count {
+        return 7;
+    }
+
+    // 3. Post-order max_end augmentation check
+    var order: [i32; 128] = [0; 128];
+    var dstk: [i32; 128] = [0; 128];
+    var osp: usize = 0;
+    var on: usize = 0;
+    dstk[0] = t.root;
+    osp = 1;
+    while osp > 0 {
+        osp = osp - 1;
+        let u: i32 = dstk[osp];
+        order[on] = u;
+        on = on + 1;
+        let ui: usize = u as usize;
+        let l: i32 = t.left[ui];
+        let r: i32 = t.right[ui];
+        if l >= 0 && osp < IT_CAP {
+            dstk[osp] = l;
+            osp = osp + 1;
+        }
+        if r >= 0 && osp < IT_CAP {
+            dstk[osp] = r;
+            osp = osp + 1;
+        }
+    }
+    var k: usize = on;
+    while k > 0 {
+        k = k - 1;
+        let u: i32 = order[k];
+        let ui: usize = u as usize;
+        var m: u64 = t.end[ui];
+        let l: i32 = t.left[ui];
+        if l >= 0 && t.max_end[l as usize] > m {
+            m = t.max_end[l as usize];
+        }
+        let r: i32 = t.right[ui];
+        if r >= 0 && t.max_end[r as usize] > m {
+            m = t.max_end[r as usize];
+        }
+        if t.max_end[ui] != m {
+            return 6;
+        }
+    }
+
+    // 4. Black-height uniformity check across all root-to-NIL paths
+    var bn: [i32; 128] = [0; 128];
+    var bb: [i32; 128] = [0; 128];
+    var bsp: usize = 0;
+    bn[0] = t.root;
+    bb[0] = 0;
+    bsp = 1;
+    var leaf_bh: i32 = -1;
+    while bsp > 0 {
+        bsp = bsp - 1;
+        let u: i32 = bn[bsp];
+        let bc: i32 = bb[bsp];
+        let uc: i32 = if t.color[u as usize] == BLACK { 1 } else { 0 };
+        let nbc: i32 = bc + uc;
+        let l: i32 = t.left[u as usize];
+        let r: i32 = t.right[u as usize];
+        if l < 0 {
+            if leaf_bh < 0 {
+                leaf_bh = nbc;
+            } else if leaf_bh != nbc {
+                return 5;
+            }
+        } else if bsp < IT_CAP {
+            bn[bsp] = l;
+            bb[bsp] = nbc;
+            bsp = bsp + 1;
+        }
+        if r < 0 {
+            if leaf_bh < 0 {
+                leaf_bh = nbc;
+            } else if leaf_bh != nbc {
+                return 5;
+            }
+        } else if bsp < IT_CAP {
+            bn[bsp] = r;
+            bb[bsp] = nbc;
+            bsp = bsp + 1;
+        }
+    }
+    return 0;
+}

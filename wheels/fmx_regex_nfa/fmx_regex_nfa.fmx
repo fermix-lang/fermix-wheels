@@ -1,0 +1,871 @@
+module fmx_regex_nfa;
+
+// Pure-Fermix zero-alloc deterministic Thompson NFA regex engine.
+// Fixed-capacity state table (256 states) compiled iteratively via shunting-yard
+// (no recursion). Matching simulates active state sets over input positions,
+// giving O(N * M) worst-case behavior immune to backtracking ReDoS blowups.
+//
+// Syntax: literals, escapes (\n \r \t \\ \. \* \+ \? \( \) \[ \] \| \^ \$ \xHH
+// \d \w \s), '.', character classes [abc] / [^a-z], grouping, '|', '*', '+', '?',
+// and start/end anchors '^' / '$'.
+
+const RX_MAX_STATES: usize = 256;
+const RX_MAX_EDGES: usize = 512;
+const RX_STACK_CAP: usize = 128;
+const RX_BITS_BYTES: usize = 8192;
+
+const K_CHAR: u8 = 0;
+const K_ANY: u8 = 1;
+const K_CLASS: u8 = 2;
+const K_SPLIT: u8 = 3;
+const K_JMP: u8 = 4;
+const K_MATCH: u8 = 5;
+const K_BOL: u8 = 6;
+const K_EOL: u8 = 7;
+
+const OP_ALT: u8 = 1;
+const OP_CONCAT: u8 = 2;
+const OP_LPAREN: u8 = 3;
+
+pub enum RegexErr {
+    Ok,
+    TooManyStates,
+    UnbalancedParen,
+    UnexpectedToken,
+    InvalidClass,
+    InvalidRange,
+    InvalidEscape,
+    PatternTooDeep,
+}
+
+pub frozen struct RegexNfa {
+    start: i32,
+    count: i32,
+    kind: [u8; 256],
+    ch: [u8; 256],
+    out1: [i32; 256],
+    out2: [i32; 256],
+    bits: [u8; 8192],
+    patch_next: [i32; 512],
+}
+
+frozen struct RxStack {
+    fs: [i32; 128],
+    fph: [i32; 128],
+    fpt: [i32; 128],
+    op: [u8; 128],
+    mbase: [i32; 128],
+    fn: i32,
+    on: i32,
+}
+
+@no_recursion
+fn rx_new_state(inout n: RegexNfa, k: u8) -> i32 {
+    if n.count >= 256 {
+        return -1;
+    }
+    let idx: i32 = n.count;
+    let ui: usize = idx as usize;
+    n.kind[ui] = k;
+    n.ch[ui] = 0;
+    n.out1[ui] = -1;
+    n.out2[ui] = -1;
+    n.count = n.count + 1;
+    return idx;
+}
+
+@no_recursion
+fn rx_patch_list(inout n: RegexNfa, head: i32, target: i32) {
+    var e: i32 = head;
+    var guard: i32 = 0;
+    while e >= 0 && guard < 600 {
+        let nx: i32 = n.patch_next[e as usize];
+        let s: usize = (e >> 1) as usize;
+        if (e & 1) == 0 {
+            n.out1[s] = target;
+        } else {
+            n.out2[s] = target;
+        }
+        e = nx;
+        guard = guard + 1;
+    }
+}
+
+@no_recursion
+fn rx_push_primary(inout n: RegexNfa, inout st: RxStack, s: i32) -> RegexErr {
+    if st.fn >= 128 {
+        return RegexErr.PatternTooDeep;
+    }
+    let edge: i32 = s * 2;
+    n.patch_next[edge as usize] = -1;
+    let fi: usize = st.fn as usize;
+    st.fs[fi] = s;
+    st.fph[fi] = edge;
+    st.fpt[fi] = edge;
+    st.fn = st.fn + 1;
+    return RegexErr.Ok;
+}
+
+@no_recursion
+fn rx_apply_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
+    if st.fn < 2 {
+        return RegexErr.UnexpectedToken;
+    }
+    let ri: usize = (st.fn - 1) as usize;
+    let li: usize = (st.fn - 2) as usize;
+    if op == OP_CONCAT {
+        rx_patch_list(inout n, st.fph[li], st.fs[ri]);
+        st.fs[li] = st.fs[li];
+        st.fph[li] = st.fph[ri];
+        st.fpt[li] = st.fpt[ri];
+        st.fn = st.fn - 1;
+        return RegexErr.Ok;
+    }
+    if op == OP_ALT {
+        let sp: i32 = rx_new_state(inout n, K_SPLIT);
+        if sp < 0 {
+            return RegexErr.TooManyStates;
+        }
+        let si: usize = sp as usize;
+        n.out1[si] = st.fs[li];
+        n.out2[si] = st.fs[ri];
+        var head: i32 = st.fph[li];
+        var tail: i32 = st.fpt[li];
+        let rh: i32 = st.fph[ri];
+        let rt: i32 = st.fpt[ri];
+        if head < 0 {
+            head = rh;
+            tail = rt;
+        } else if rh >= 0 {
+            n.patch_next[tail as usize] = rh;
+            tail = rt;
+        }
+        st.fs[li] = sp;
+        st.fph[li] = head;
+        st.fpt[li] = tail;
+        st.fn = st.fn - 1;
+        return RegexErr.Ok;
+    }
+    return RegexErr.UnexpectedToken;
+}
+
+@no_recursion
+fn rx_push_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
+    var pnew: i32 = 1;
+    if op == OP_CONCAT {
+        pnew = 2;
+    }
+    while st.on > 0 {
+        let top: u8 = st.op[(st.on - 1) as usize];
+        if top == OP_LPAREN {
+            break;
+        }
+        var ptop: i32 = 1;
+        if top == OP_CONCAT {
+            ptop = 2;
+        }
+        if ptop < pnew {
+            break;
+        }
+        st.on = st.on - 1;
+        let rc: RegexErr = rx_apply_op(inout n, inout st, top);
+        if rc != RegexErr.Ok {
+            return rc;
+        }
+    }
+    if st.on >= 128 {
+        return RegexErr.PatternTooDeep;
+    }
+    st.op[st.on as usize] = op;
+    st.on = st.on + 1;
+    return RegexErr.Ok;
+}
+
+@no_recursion
+fn rx_hex_val(b: u8) -> i32 {
+    if b >= 48 && b <= 57 {
+        return (b - 48) as i32;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as i32;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as i32;
+    }
+    return -1;
+}
+
+@no_recursion
+fn rx_set_bit(inout n: RegexNfa, s: i32, b: u8) {
+    let base: usize = (s as usize) * 32 + ((b >> 3) as usize);
+    let mask: u8 = (1 as u8) << ((b & 7) as u8);
+    n.bits[base] = n.bits[base] | mask;
+}
+
+@no_recursion
+fn rx_clear_class(inout n: RegexNfa, s: i32) {
+    let base: usize = (s as usize) * 32;
+    var i: usize = 0;
+    while i < 32 {
+        n.bits[base + i] = 0;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn rx_invert_class(inout n: RegexNfa, s: i32) {
+    let base: usize = (s as usize) * 32;
+    var i: usize = 0;
+    while i < 32 {
+        n.bits[base + i] = n.bits[base + i] ^ 255;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn rx_make_shorthand(inout n: RegexNfa, inout st: RxStack, code: u8) -> RegexErr {
+    let s: i32 = rx_new_state(inout n, K_CLASS);
+    if s < 0 {
+        return RegexErr.TooManyStates;
+    }
+    rx_clear_class(inout n, s);
+    if code == 100 {
+        var v: u8 = 48;
+        while v <= 57 {
+            rx_set_bit(inout n, s, v);
+            v = v + 1;
+        }
+    } else if code == 119 {
+        var v: u8 = 48;
+        while v <= 57 {
+            rx_set_bit(inout n, s, v);
+            v = v + 1;
+        }
+        v = 65;
+        while v <= 90 {
+            rx_set_bit(inout n, s, v);
+            v = v + 1;
+        }
+        v = 97;
+        while v <= 122 {
+            rx_set_bit(inout n, s, v);
+            v = v + 1;
+        }
+        rx_set_bit(inout n, s, 95);
+    } else {
+        rx_set_bit(inout n, s, 32);
+        rx_set_bit(inout n, s, 9);
+        rx_set_bit(inout n, s, 10);
+        rx_set_bit(inout n, s, 13);
+        rx_set_bit(inout n, s, 12);
+        rx_set_bit(inout n, s, 11);
+    }
+    return rx_push_primary(inout n, inout st, s);
+}
+
+@no_recursion
+export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
+    n.start = -1;
+    n.count = 0;
+    var ci: usize = 0;
+    while ci < 512 {
+        n.patch_next[ci] = -1;
+        ci = ci + 1;
+    }
+    var st: RxStack = @zeroed();
+    st.fn = 0;
+    st.on = 0;
+
+    var pos: usize = 0;
+    var prev_atom: bool = false;
+    var can_quant: bool = false;
+
+    while pos < pattern.len {
+        let b: u8 = pattern[pos];
+
+        if b == 124 {
+            // '|'
+            pos = pos + 1;
+            let rc: RegexErr = rx_push_op(inout n, inout st, OP_ALT);
+            if rc != RegexErr.Ok {
+                return rc;
+            }
+            prev_atom = false;
+            can_quant = false;
+            continue;
+        }
+
+        if b == 41 {
+            // ')'
+            pos = pos + 1;
+            while st.on > 0 && st.op[(st.on - 1) as usize] != OP_LPAREN {
+                st.on = st.on - 1;
+                let top_op: u8 = st.op[st.on as usize];
+                let rc: RegexErr = rx_apply_op(inout n, inout st, top_op);
+                if rc != RegexErr.Ok {
+                    return rc;
+                }
+            }
+            if st.on <= 0 {
+                return RegexErr.UnbalancedParen;
+            }
+            let mbase: i32 = st.mbase[(st.on - 1) as usize];
+            st.on = st.on - 1;
+            if st.fn == mbase {
+                let es: i32 = rx_new_state(inout n, K_JMP);
+                if es < 0 {
+                    return RegexErr.TooManyStates;
+                }
+                let prc: RegexErr = rx_push_primary(inout n, inout st, es);
+                if prc != RegexErr.Ok {
+                    return prc;
+                }
+            }
+            prev_atom = true;
+            can_quant = true;
+            continue;
+        }
+
+        if b == 42 || b == 43 || b == 63 {
+            // '*', '+', '?'
+            pos = pos + 1;
+            if !can_quant || st.fn <= 0 {
+                return RegexErr.UnexpectedToken;
+            }
+            let fi: usize = (st.fn - 1) as usize;
+            let sp: i32 = rx_new_state(inout n, K_SPLIT);
+            if sp < 0 {
+                return RegexErr.TooManyStates;
+            }
+            let si: usize = sp as usize;
+            let old_start: i32 = st.fs[fi];
+            let old_head: i32 = st.fph[fi];
+            let old_tail: i32 = st.fpt[fi];
+            n.out1[si] = old_start;
+            n.out2[si] = -1;
+            let exit_edge: i32 = sp * 2 + 1;
+            n.patch_next[exit_edge as usize] = -1;
+            if b == 42 {
+                // '*': split entry, body loops back, skip via out2 edge
+                rx_patch_list(inout n, old_head, sp);
+                st.fs[fi] = sp;
+                st.fph[fi] = exit_edge;
+                st.fpt[fi] = exit_edge;
+            } else if b == 43 {
+                // '+': body entry required, then loop at split; exit via out2 edge
+                rx_patch_list(inout n, old_head, sp);
+                st.fs[fi] = old_start;
+                st.fph[fi] = exit_edge;
+                st.fpt[fi] = exit_edge;
+            } else {
+                // '?': body and skip both flow to next
+                if old_head < 0 {
+                    st.fph[fi] = exit_edge;
+                    st.fpt[fi] = exit_edge;
+                } else {
+                    n.patch_next[old_tail as usize] = exit_edge;
+                    st.fpt[fi] = exit_edge;
+                }
+                st.fs[fi] = sp;
+            }
+            can_quant = false;
+            prev_atom = true;
+            continue;
+        }
+
+        if b == 40 {
+            // '('
+            pos = pos + 1;
+            if prev_atom {
+                let crc: RegexErr = rx_push_op(inout n, inout st, OP_CONCAT);
+                if crc != RegexErr.Ok {
+                    return crc;
+                }
+            }
+            if st.on >= 128 {
+                return RegexErr.PatternTooDeep;
+            }
+            st.op[st.on as usize] = OP_LPAREN;
+            st.mbase[st.on as usize] = st.fn;
+            st.on = st.on + 1;
+            prev_atom = false;
+            can_quant = false;
+            continue;
+        }
+
+        // Atom start: insert implicit concatenation if needed
+        if prev_atom {
+            let crc: RegexErr = rx_push_op(inout n, inout st, OP_CONCAT);
+            if crc != RegexErr.Ok {
+                return crc;
+            }
+        }
+
+        if b == 46 {
+            // '.'
+            pos = pos + 1;
+            let s: i32 = rx_new_state(inout n, K_ANY);
+            if s < 0 {
+                return RegexErr.TooManyStates;
+            }
+            let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+            if prc != RegexErr.Ok {
+                return prc;
+            }
+            prev_atom = true;
+            can_quant = true;
+            continue;
+        }
+
+        if b == 94 {
+            // '^'
+            pos = pos + 1;
+            let s: i32 = rx_new_state(inout n, K_BOL);
+            if s < 0 {
+                return RegexErr.TooManyStates;
+            }
+            let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+            if prc != RegexErr.Ok {
+                return prc;
+            }
+            prev_atom = true;
+            can_quant = false;
+            continue;
+        }
+
+        if b == 36 {
+            // '$'
+            pos = pos + 1;
+            let s: i32 = rx_new_state(inout n, K_EOL);
+            if s < 0 {
+                return RegexErr.TooManyStates;
+            }
+            let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+            if prc != RegexErr.Ok {
+                return prc;
+            }
+            prev_atom = true;
+            can_quant = false;
+            continue;
+        }
+
+        if b == 92 {
+            // '\'
+            pos = pos + 1;
+            if pos >= pattern.len {
+                return RegexErr.InvalidEscape;
+            }
+            let e: u8 = pattern[pos];
+            pos = pos + 1;
+            if e == 100 || e == 119 || e == 115 {
+                let rc: RegexErr = rx_make_shorthand(inout n, inout st, e);
+                if rc != RegexErr.Ok {
+                    return rc;
+                }
+                prev_atom = true;
+                can_quant = true;
+                continue;
+            }
+            var chv: u8 = e;
+            if e == 110 {
+                chv = 10;
+            } else if e == 114 {
+                chv = 13;
+            } else if e == 116 {
+                chv = 9;
+            } else if e == 120 {
+                if pos + 2 > pattern.len {
+                    return RegexErr.InvalidEscape;
+                }
+                let h1: i32 = rx_hex_val(pattern[pos]);
+                let h2: i32 = rx_hex_val(pattern[pos + 1]);
+                if h1 < 0 || h2 < 0 {
+                    return RegexErr.InvalidEscape;
+                }
+                chv = (h1 * 16 + h2) as u8;
+                pos = pos + 2;
+            }
+            let s: i32 = rx_new_state(inout n, K_CHAR);
+            if s < 0 {
+                return RegexErr.TooManyStates;
+            }
+            n.ch[s as usize] = chv;
+            let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+            if prc != RegexErr.Ok {
+                return prc;
+            }
+            prev_atom = true;
+            can_quant = true;
+            continue;
+        }
+
+        if b == 91 {
+            // '['
+            pos = pos + 1;
+            let s: i32 = rx_new_state(inout n, K_CLASS);
+            if s < 0 {
+                return RegexErr.TooManyStates;
+            }
+            rx_clear_class(inout n, s);
+            var neg: bool = false;
+            if pos < pattern.len && pattern[pos] == 94 {
+                neg = true;
+                pos = pos + 1;
+            }
+            var items: u32 = 0;
+            var first: bool = true;
+            var closed: bool = false;
+            while pos < pattern.len {
+                let cb: u8 = pattern[pos];
+                if cb == 93 {
+                    if first {
+                        return RegexErr.InvalidClass;
+                    }
+                    pos = pos + 1;
+                    closed = true;
+                    break;
+                }
+                first = false;
+                var c1: i32 = -1;
+                var shorthand: bool = false;
+                if cb == 92 {
+                    pos = pos + 1;
+                    if pos >= pattern.len {
+                        return RegexErr.InvalidEscape;
+                    }
+                    let e: u8 = pattern[pos];
+                    pos = pos + 1;
+                    if e == 100 || e == 119 || e == 115 {
+                        if e == 100 {
+                            var v: u8 = 48;
+                            while v <= 57 {
+                                rx_set_bit(inout n, s, v);
+                                v = v + 1;
+                            }
+                        } else if e == 119 {
+                            var v: u8 = 48;
+                            while v <= 57 {
+                                rx_set_bit(inout n, s, v);
+                                v = v + 1;
+                            }
+                            v = 65;
+                            while v <= 90 {
+                                rx_set_bit(inout n, s, v);
+                                v = v + 1;
+                            }
+                            v = 97;
+                            while v <= 122 {
+                                rx_set_bit(inout n, s, v);
+                                v = v + 1;
+                            }
+                            rx_set_bit(inout n, s, 95);
+                        } else {
+                            rx_set_bit(inout n, s, 32);
+                            rx_set_bit(inout n, s, 9);
+                            rx_set_bit(inout n, s, 10);
+                            rx_set_bit(inout n, s, 13);
+                        }
+                        shorthand = true;
+                    } else if e == 110 {
+                        c1 = 10;
+                    } else if e == 114 {
+                        c1 = 13;
+                    } else if e == 116 {
+                        c1 = 9;
+                    } else if e == 120 {
+                        if pos + 2 > pattern.len {
+                            return RegexErr.InvalidEscape;
+                        }
+                        let h1: i32 = rx_hex_val(pattern[pos]);
+                        let h2: i32 = rx_hex_val(pattern[pos + 1]);
+                        if h1 < 0 || h2 < 0 {
+                            return RegexErr.InvalidEscape;
+                        }
+                        c1 = h1 * 16 + h2;
+                        pos = pos + 2;
+                    } else {
+                        c1 = e as i32;
+                    }
+                } else {
+                    c1 = cb as i32;
+                    pos = pos + 1;
+                }
+                if shorthand {
+                    items = items + 1;
+                    continue;
+                }
+                if c1 < 0 {
+                    return RegexErr.InvalidEscape;
+                }
+                // Range check: c1 '-' c2 when '-' is not the final ']'
+                if pos + 1 < pattern.len && pattern[pos] == 45 && pattern[pos + 1] != 93 {
+                    pos = pos + 1;
+                    var c2: i32 = -1;
+                    let rb: u8 = pattern[pos];
+                    if rb == 92 {
+                        pos = pos + 1;
+                        if pos >= pattern.len {
+                            return RegexErr.InvalidEscape;
+                        }
+                        let e2: u8 = pattern[pos];
+                        pos = pos + 1;
+                        if e2 == 110 {
+                            c2 = 10;
+                        } else if e2 == 114 {
+                            c2 = 13;
+                        } else if e2 == 116 {
+                            c2 = 9;
+                        } else if e2 == 120 {
+                            if pos + 2 > pattern.len {
+                                return RegexErr.InvalidEscape;
+                            }
+                            let h1: i32 = rx_hex_val(pattern[pos]);
+                            let h2: i32 = rx_hex_val(pattern[pos + 1]);
+                            if h1 < 0 || h2 < 0 {
+                                return RegexErr.InvalidEscape;
+                            }
+                            c2 = h1 * 16 + h2;
+                            pos = pos + 2;
+                        } else if e2 == 100 || e2 == 119 || e2 == 115 {
+                            return RegexErr.InvalidRange;
+                        } else {
+                            c2 = e2 as i32;
+                        }
+                    } else {
+                        c2 = rb as i32;
+                        pos = pos + 1;
+                    }
+                    if c2 < 0 {
+                        return RegexErr.InvalidRange;
+                    }
+                    if c1 > c2 {
+                        return RegexErr.InvalidRange;
+                    }
+                    var vv: i32 = c1;
+                    while vv <= c2 {
+                        rx_set_bit(inout n, s, vv as u8);
+                        vv = vv + 1;
+                    }
+                    items = items + 1;
+                } else {
+                    rx_set_bit(inout n, s, c1 as u8);
+                    items = items + 1;
+                }
+            }
+            if !closed || items == 0 {
+                return RegexErr.InvalidClass;
+            }
+            if neg {
+                rx_invert_class(inout n, s);
+            }
+            let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+            if prc != RegexErr.Ok {
+                return prc;
+            }
+            prev_atom = true;
+            can_quant = true;
+            continue;
+        }
+
+        // Ordinary literal byte
+        pos = pos + 1;
+        let s: i32 = rx_new_state(inout n, K_CHAR);
+        if s < 0 {
+            return RegexErr.TooManyStates;
+        }
+        n.ch[s as usize] = b;
+        let prc: RegexErr = rx_push_primary(inout n, inout st, s);
+        if prc != RegexErr.Ok {
+            return prc;
+        }
+        prev_atom = true;
+        can_quant = true;
+    }
+
+    while st.on > 0 {
+        let top: u8 = st.op[(st.on - 1) as usize];
+        if top == OP_LPAREN {
+            return RegexErr.UnbalancedParen;
+        }
+        st.on = st.on - 1;
+        let rc: RegexErr = rx_apply_op(inout n, inout st, top);
+        if rc != RegexErr.Ok {
+            return rc;
+        }
+    }
+    if st.fn > 1 {
+        return RegexErr.UnexpectedToken;
+    }
+
+    let match_s: i32 = rx_new_state(inout n, K_MATCH);
+    if match_s < 0 {
+        return RegexErr.TooManyStates;
+    }
+    if st.fn == 0 {
+        n.start = match_s;
+        return RegexErr.Ok;
+    }
+    rx_patch_list(inout n, st.fph[0], match_s);
+    n.start = st.fs[0];
+    return RegexErr.Ok;
+}
+
+@no_recursion
+fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, in_len: usize) {
+    if start_state < 0 {
+        return;
+    }
+    var stack: [i32; 256] = [0; 256];
+    var sp: usize = 0;
+    stack[0] = start_state;
+    sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let s: i32 = stack[sp];
+        if s < 0 || s >= n.count {
+            continue;
+        }
+        let si: usize = s as usize;
+        if set[si] != 0 {
+            continue;
+        }
+        let k: u8 = n.kind[si];
+        if k == K_SPLIT {
+            set[si] = 2;
+            let o1: i32 = n.out1[si];
+            let o2: i32 = n.out2[si];
+            if o1 >= 0 && sp < 256 {
+                stack[sp] = o1;
+                sp = sp + 1;
+            }
+            if o2 >= 0 && sp < 256 {
+                stack[sp] = o2;
+                sp = sp + 1;
+            }
+        } else if k == K_JMP {
+            set[si] = 2;
+            let o1: i32 = n.out1[si];
+            if o1 >= 0 && sp < 256 {
+                stack[sp] = o1;
+                sp = sp + 1;
+            }
+        } else if k == K_BOL {
+            set[si] = 2;
+            if pos == 0 {
+                let o1: i32 = n.out1[si];
+                if o1 >= 0 && sp < 256 {
+                    stack[sp] = o1;
+                    sp = sp + 1;
+                }
+            }
+        } else if k == K_EOL {
+            set[si] = 2;
+            if pos == in_len {
+                let o1: i32 = n.out1[si];
+                if o1 >= 0 && sp < 256 {
+                    stack[sp] = o1;
+                    sp = sp + 1;
+                }
+            }
+        } else {
+            set[si] = 1;
+        }
+    }
+}
+
+@no_recursion
+fn rx_has_match(n: RegexNfa, set: [u8; 256]) -> bool {
+    var i: usize = 0;
+    while i < n.count as usize {
+        if set[i] == 1 && n.kind[i] == K_MATCH {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+@no_recursion
+fn rx_run(inout n: RegexNfa, input: [u8], full: bool) -> u8 {
+    if n.start < 0 || n.count <= 0 {
+        return 0;
+    }
+    var cur: [u8; 256] = [0; 256];
+    var nxt: [u8; 256] = [0; 256];
+    let start0: i32 = n.start;
+    rx_closure(n, inout cur, start0, 0, input.len);
+
+    var pos: usize = 0;
+    while true {
+        let matched: bool = rx_has_match(n, cur);
+        if !full && matched {
+            return 1;
+        }
+        if pos >= input.len {
+            if full && matched {
+                return 1;
+            }
+            return 0;
+        }
+        var i: usize = 0;
+        while i < 256 {
+            nxt[i] = 0;
+            i = i + 1;
+        }
+        let b: u8 = input[pos];
+        let bit_idx: usize = (b >> 3) as usize;
+        let bit_mask: u8 = (1 as u8) << ((b & 7) as u8);
+        i = 0;
+        while i < n.count as usize {
+            if cur[i] == 1 {
+                let k: u8 = n.kind[i];
+                var go: bool = false;
+                if k == K_CHAR {
+                    if n.ch[i] == b {
+                        go = true;
+                    }
+                } else if k == K_ANY {
+                    go = true;
+                } else if k == K_CLASS {
+                    if (n.bits[i * 32 + bit_idx] & bit_mask) != 0 {
+                        go = true;
+                    }
+                }
+                if go {
+                    let target: i32 = n.out1[i];
+                    if target >= 0 {
+                        rx_closure(n, inout nxt, target, pos + 1, input.len);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if !full {
+            rx_closure(n, inout nxt, start0, pos + 1, input.len);
+        }
+        var j: usize = 0;
+        while j < 256 {
+            cur[j] = nxt[j];
+            j = j + 1;
+        }
+        pos = pos + 1;
+    }
+}
+
+@no_recursion
+export "C" fn regex_search(inout n: RegexNfa, input: [u8]) -> u8 {
+    return rx_run(inout n, input, false);
+}
+
+@no_recursion
+export "C" fn regex_fullmatch(inout n: RegexNfa, input: [u8]) -> u8 {
+    return rx_run(inout n, input, true);
+}
+
+@no_recursion
+export "C" fn regex_state_count(inout n: RegexNfa) -> u32 {
+    if n.count <= 0 {
+        return 0;
+    }
+    return n.count as u32;
+}

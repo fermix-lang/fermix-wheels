@@ -1,0 +1,558 @@
+module fmx_deflate;
+
+// Pure-Fermix zero-alloc freestanding RFC 1951 Deflate decompressor.
+// Supports stored (type 0), fixed Huffman (type 1) and dynamic Huffman (type 2)
+// blocks with strict validation of stored NLEN, over-subscribed/incomplete
+// Huffman trees, code-length repeats, symbols, distances, truncation and output
+// bounds. Errors are negative codes (<0):
+//   -1 truncated stream, -2 invalid block type, -3 stored length mismatch,
+//   -4 invalid Huffman table, -5 invalid literal/length symbol,
+//   -6 invalid distance symbol, -7 distance too far back, -8 output overflow,
+//   -9 code length repeat overflow, -10 invalid dynamic header.
+
+frozen struct BitReader {
+    pos: usize,
+    bit: u32,
+}
+
+frozen struct HuffTable {
+    count: [u16; 16],
+    next_code: [u16; 16],
+    group_start: [u16; 16],
+    syms: [u16; 288],
+    max_len: u8,
+    empty: u8,
+}
+
+const KIND_LITLEN: u32 = 0;
+const KIND_DIST: u32 = 1;
+const KIND_CODELEN: u32 = 2;
+
+@no_recursion
+fn br_read_bit(inout br: BitReader, data: [u8]) -> i64 {
+    if br.pos >= data.len {
+        return -1;
+    }
+    let v: u32 = ((data[br.pos] as u32) >> br.bit) & 1;
+    br.bit = br.bit + 1;
+    if br.bit == 8 {
+        br.bit = 0;
+        br.pos = br.pos + 1;
+    }
+    return v as i64;
+}
+
+@no_recursion
+fn br_read_n(inout br: BitReader, data: [u8], n: u32) -> i64 {
+    var v: u32 = 0;
+    var i: u32 = 0;
+    while i < n {
+        let b: i64 = br_read_bit(inout br, data);
+        if b < 0 {
+            return -1;
+        }
+        v = v | ((b as u32) << i);
+        i = i + 1;
+    }
+    return v as i64;
+}
+
+@no_recursion
+fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, kind: u32) -> i64 {
+    var i: usize = 0;
+    while i < 16 {
+        tbl.count[i] = 0;
+        tbl.next_code[i] = 0;
+        tbl.group_start[i] = 0;
+        i = i + 1;
+    }
+    tbl.max_len = 0;
+    tbl.empty = 0;
+    var max_len: u8 = 0;
+    i = 0;
+    while i < n {
+        let l: u8 = lens[i];
+        if l > 15 {
+            return -4;
+        }
+        if l > 0 {
+            let lu: usize = l as usize;
+            tbl.count[lu] = tbl.count[lu] + 1;
+            if l > max_len {
+                max_len = l;
+            }
+        }
+        i = i + 1;
+    }
+    tbl.max_len = max_len;
+    if max_len == 0 {
+        if kind == KIND_DIST {
+            tbl.empty = 1;
+            return 0;
+        }
+        return -4;
+    }
+    var left: i32 = 1;
+    var len: usize = 1;
+    while len <= 15 {
+        left = (left << 1) - (tbl.count[len] as i32);
+        if left < 0 {
+            return -4;
+        }
+        len = len + 1;
+    }
+    if left > 0 {
+        if kind == KIND_CODELEN {
+            return -4;
+        }
+        if max_len != 1 || tbl.count[1] != 1 {
+            return -4;
+        }
+    }
+
+    var code: u32 = 0;
+    len = 1;
+    while len <= 15 {
+        code = (code + (tbl.count[len - 1] as u32)) << 1;
+        tbl.next_code[len] = code as u16;
+        len = len + 1;
+    }
+
+    var acc: u16 = 0;
+    len = 1;
+    while len <= 15 {
+        tbl.group_start[len] = acc;
+        acc = acc + tbl.count[len];
+        len = len + 1;
+    }
+
+    var cursor: [u16; 16] = [0; 16];
+    len = 1;
+    while len <= 15 {
+        cursor[len] = tbl.group_start[len];
+        len = len + 1;
+    }
+    i = 0;
+    while i < n {
+        let l: u8 = lens[i];
+        if l > 0 {
+            let li: usize = l as usize;
+            let pos: usize = cursor[li] as usize;
+            if pos >= 288 {
+                return -4;
+            }
+            tbl.syms[pos] = i as u16;
+            cursor[li] = cursor[li] + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn huff_decode(inout br: BitReader, data: [u8], inout tbl: HuffTable) -> i64 {
+    if tbl.empty != 0 {
+        return -5;
+    }
+    var code: u32 = 0;
+    var len: usize = 1;
+    let maxl: usize = tbl.max_len as usize;
+    while len <= maxl && len <= 15 {
+        let b: i64 = br_read_bit(inout br, data);
+        if b < 0 {
+            return -1;
+        }
+        code = (code << 1) | (b as u32);
+        let nc: u32 = tbl.next_code[len] as u32;
+        let cnt: u32 = tbl.count[len] as u32;
+        if cnt > 0 && code >= nc && code < nc + cnt {
+            let idx: usize = (code - nc) as usize;
+            let pos: usize = (tbl.group_start[len] as usize) + idx;
+            if pos >= 288 {
+                return -4;
+            }
+            return tbl.syms[pos] as i64;
+        }
+        len = len + 1;
+    }
+    return -4;
+}
+
+@no_recursion
+fn read_dynamic(
+    inout br: BitReader,
+    data: [u8],
+    inout lit_tbl: HuffTable,
+    inout dist_tbl: HuffTable,
+) -> i64 {
+    let hlit_raw: i64 = br_read_n(inout br, data, 5);
+    if hlit_raw < 0 {
+        return -1;
+    }
+    let hdist_raw: i64 = br_read_n(inout br, data, 5);
+    if hdist_raw < 0 {
+        return -1;
+    }
+    let hclen_raw: i64 = br_read_n(inout br, data, 4);
+    if hclen_raw < 0 {
+        return -1;
+    }
+    let nlen: usize = (hlit_raw as usize) + 257;
+    let ndist: usize = (hdist_raw as usize) + 1;
+    let ncode: usize = (hclen_raw as usize) + 4;
+    if nlen > 286 || ndist > 30 {
+        return -10;
+    }
+
+    var order: [u8; 19] = [0; 19];
+    order[0] = 16;
+    order[1] = 17;
+    order[2] = 18;
+    order[3] = 0;
+    order[4] = 8;
+    order[5] = 7;
+    order[6] = 9;
+    order[7] = 6;
+    order[8] = 10;
+    order[9] = 5;
+    order[10] = 11;
+    order[11] = 4;
+    order[12] = 12;
+    order[13] = 3;
+    order[14] = 13;
+    order[15] = 2;
+    order[16] = 14;
+    order[17] = 1;
+    order[18] = 15;
+
+    var cl_lens: [u8; 19] = [0; 19];
+    var ci: usize = 0;
+    while ci < ncode {
+        let v: i64 = br_read_n(inout br, data, 3);
+        if v < 0 {
+            return -1;
+        }
+        cl_lens[order[ci] as usize] = v as u8;
+        ci = ci + 1;
+    }
+    var cl_tbl: HuffTable = @zeroed();
+    let crc: i64 = build_huff(inout cl_tbl, cl_lens, 19, KIND_CODELEN);
+    if crc != 0 {
+        return crc;
+    }
+
+    var lengths: [u8; 320] = [0; 320];
+    let total: usize = nlen + ndist;
+    var i: usize = 0;
+    while i < total {
+        let sym: i64 = huff_decode(inout br, data, inout cl_tbl);
+        if sym < 0 {
+            return sym;
+        }
+        if sym <= 15 {
+            lengths[i] = sym as u8;
+            i = i + 1;
+        } else if sym == 16 {
+            if i == 0 {
+                return -9;
+            }
+            let prev: u8 = lengths[i - 1];
+            let ex: i64 = br_read_n(inout br, data, 2);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 3;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = prev;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else if sym == 17 {
+            let ex: i64 = br_read_n(inout br, data, 3);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 3;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = 0;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else if sym == 18 {
+            let ex: i64 = br_read_n(inout br, data, 7);
+            if ex < 0 {
+                return -1;
+            }
+            let rep: usize = (ex as usize) + 11;
+            if i + rep > total {
+                return -9;
+            }
+            var k: usize = 0;
+            while k < rep {
+                lengths[i] = 0;
+                i = i + 1;
+                k = k + 1;
+            }
+        } else {
+            return -4;
+        }
+    }
+
+    if lengths[256] == 0 {
+        return -5;
+    }
+    var lit_lens: [u8; 288] = [0; 288];
+    i = 0;
+    while i < nlen {
+        lit_lens[i] = lengths[i];
+        i = i + 1;
+    }
+    var dist_lens: [u8; 32] = [0; 32];
+    i = 0;
+    while i < ndist {
+        dist_lens[i] = lengths[nlen + i];
+        i = i + 1;
+    }
+    let lrc: i64 = build_huff(inout lit_tbl, lit_lens, 288, KIND_LITLEN);
+    if lrc != 0 {
+        return lrc;
+    }
+    let drc: i64 = build_huff(inout dist_tbl, dist_lens, 32, KIND_DIST);
+    if drc != 0 {
+        return drc;
+    }
+    return 0;
+}
+
+@no_recursion
+fn build_fixed(inout lit_tbl: HuffTable, inout dist_tbl: HuffTable) -> i64 {
+    var ll: [u8; 288] = [0; 288];
+    var i: usize = 0;
+    while i < 144 {
+        ll[i] = 8;
+        i = i + 1;
+    }
+    while i < 256 {
+        ll[i] = 9;
+        i = i + 1;
+    }
+    while i < 280 {
+        ll[i] = 7;
+        i = i + 1;
+    }
+    while i < 288 {
+        ll[i] = 8;
+        i = i + 1;
+    }
+    var dl: [u8; 32] = [0; 32];
+    i = 0;
+    while i < 32 {
+        dl[i] = 5;
+        i = i + 1;
+    }
+    let rc: i64 = build_huff(inout lit_tbl, ll, 288, KIND_LITLEN);
+    if rc != 0 {
+        return rc;
+    }
+    return build_huff(inout dist_tbl, dl, 32, KIND_DIST);
+}
+
+@no_recursion
+fn df_len_base(sym: usize) -> usize {
+    if sym <= 264 {
+        return sym - 254;
+    }
+    if sym == 285 {
+        return 258;
+    }
+    var bases: [usize; 20] = [
+        11, 13, 15, 17, 19, 23, 27, 31, 35, 43,
+        51, 59, 67, 83, 99, 115, 131, 163, 195, 227,
+    ];
+    let idx: usize = sym - 265;
+    if idx < 20 {
+        return bases[idx];
+    }
+    return 3;
+}
+
+@no_recursion
+fn df_len_extra(sym: usize) -> usize {
+    if sym <= 264 {
+        return 0;
+    }
+    if sym == 285 {
+        return 0;
+    }
+    var extras: [usize; 20] = [
+        1, 1, 1, 1, 2, 2, 2, 2, 3, 3,
+        3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+    ];
+    let idx: usize = sym - 265;
+    if idx < 20 {
+        return extras[idx];
+    }
+    return 0;
+}
+
+@no_recursion
+fn df_dist_base(sym: usize) -> usize {
+    var bases: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25,
+        33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+        1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    if sym < 30 {
+        return bases[sym];
+    }
+    return 1;
+}
+
+@no_recursion
+fn df_dist_extra(sym: usize) -> usize {
+    var extras: [usize; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3,
+        4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    if sym < 30 {
+        return extras[sym];
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn deflate_decompress(inout out: [u8], src: [u8]) -> i64 {
+    var br: BitReader = @zeroed();
+    var out_pos: usize = 0;
+    var final: i64 = 0;
+
+    while final == 0 {
+        let fb: i64 = br_read_bit(inout br, src);
+        if fb < 0 {
+            return -1;
+        }
+        final = fb;
+        let tb: i64 = br_read_n(inout br, src, 2);
+        if tb < 0 {
+            return -1;
+        }
+        let btype: i64 = tb;
+
+        if btype == 3 {
+            return -2;
+        }
+
+        if btype == 0 {
+            if br.bit != 0 {
+                br.bit = 0;
+                br.pos = br.pos + 1;
+            }
+            if br.pos > src.len || br.pos + 4 > src.len {
+                return -1;
+            }
+            let p: usize = br.pos;
+            let lenv: usize = (src[p] as usize) | ((src[p + 1] as usize) << 8);
+            let nlenv: usize = (src[p + 2] as usize) | ((src[p + 3] as usize) << 8);
+            if (lenv ^ 65535) != nlenv {
+                return -3;
+            }
+            br.pos = br.pos + 4;
+            if lenv > src.len - br.pos {
+                return -1;
+            }
+            if lenv > out.len - out_pos {
+                return -8;
+            }
+            var k: usize = 0;
+            while k < lenv {
+                out[out_pos + k] = src[br.pos + k];
+                k = k + 1;
+            }
+            out_pos = out_pos + lenv;
+            br.pos = br.pos + lenv;
+        } else {
+            var lit_tbl: HuffTable = @zeroed();
+            var dist_tbl: HuffTable = @zeroed();
+            if btype == 1 {
+                let rc: i64 = build_fixed(inout lit_tbl, inout dist_tbl);
+                if rc != 0 {
+                    return rc;
+                }
+            } else {
+                let rc: i64 = read_dynamic(inout br, src, inout lit_tbl, inout dist_tbl);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+
+            var block_done: bool = false;
+            while !block_done {
+                let sym: i64 = huff_decode(inout br, src, inout lit_tbl);
+                if sym < 0 {
+                    return sym;
+                }
+                if sym < 256 {
+                    if out_pos >= out.len {
+                        return -8;
+                    }
+                    out[out_pos] = sym as u8;
+                    out_pos = out_pos + 1;
+                } else if sym == 256 {
+                    block_done = true;
+                } else if sym <= 285 {
+                    let lsym: usize = sym as usize;
+                    var length: usize = df_len_base(lsym);
+                    let lextra: u32 = df_len_extra(lsym) as u32;
+                    if lextra > 0 {
+                        let eb: i64 = br_read_n(inout br, src, lextra);
+                        if eb < 0 {
+                            return -1;
+                        }
+                        length = length + (eb as usize);
+                    }
+                    let dsym: i64 = huff_decode(inout br, src, inout dist_tbl);
+                    if dsym < 0 {
+                        return dsym;
+                    }
+                    if dsym > 29 {
+                        return -6;
+                    }
+                    let dsi: usize = dsym as usize;
+                    var dist: usize = df_dist_base(dsi);
+                    let dextra: u32 = df_dist_extra(dsi) as u32;
+                    if dextra > 0 {
+                        let db: i64 = br_read_n(inout br, src, dextra);
+                        if db < 0 {
+                            return -1;
+                        }
+                        dist = dist + (db as usize);
+                    }
+                    if dist == 0 || dist > out_pos {
+                        return -7;
+                    }
+                    if length > out.len - out_pos {
+                        return -8;
+                    }
+                    var k: usize = 0;
+                    while k < length {
+                        out[out_pos] = out[out_pos - dist];
+                        out_pos = out_pos + 1;
+                        k = k + 1;
+                    }
+                } else {
+                    return -5;
+                }
+            }
+        }
+    }
+    return out_pos as i64;
+}
