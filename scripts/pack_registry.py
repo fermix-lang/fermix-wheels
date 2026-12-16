@@ -49,9 +49,13 @@ FMXPKG_HEADER_STRUCT = struct.Struct("<8sIIQII")
 FMXPKG_TOC_STRUCT = struct.Struct("<IIQQII")
 
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+PACKAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX32_RE = re.compile(r"^[0-9a-f]{8}$")
 VALID_CAPABILITIES: frozenset[str] = frozenset(
     {"Asm", "Clock", "FFI", "FS", "IO", "Mem", "Net", "Proc", "Rand", "Sync"}
 )
+VALID_C_STDS: frozenset[str] = frozenset({"c89", "c99", "c23"})
 VALID_KINDS: frozenset[str] = frozenset({"library", "bare-metal", "asset", "tool"})
 EXCLUDED_PACK_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store"})
 
@@ -111,6 +115,71 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
+def validate_relative_posix_path(raw_path: str, context: str) -> str:
+    """Reject absolute, backslash, empty-component, and traversal paths."""
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
+        raise ValueError(f"{context}: invalid relative POSIX path {raw_path!r}")
+    if ":" in raw_path:
+        raise ValueError(f"{context}: path must not contain drive prefixes: {raw_path!r}")
+    parts = raw_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"{context}: path contains empty, '.' or '..' component: {raw_path!r}")
+    return raw_path
+
+
+def normalize_using(raw_using: object, context: str) -> tuple[str, ...]:
+    if not isinstance(raw_using, list) or not all(isinstance(c, str) for c in raw_using):
+        raise ValueError(f"{context}: capabilities.using must be a list of capability strings")
+    using = tuple(c.strip() for c in raw_using)
+    if list(using) != sorted(set(using)):
+        raise ValueError(
+            f"{context}: capabilities.using must be sorted and deduplicated, got {list(using)!r}"
+        )
+    unknown_caps = [c for c in using if c not in VALID_CAPABILITIES]
+    if unknown_caps:
+        raise ValueError(f"{context}: unknown capability name(s): {unknown_caps!r}")
+    return using
+
+
+def normalize_c_stds(raw_stds: object, context: str) -> tuple[str, ...]:
+    if not isinstance(raw_stds, list) or not raw_stds:
+        raise ValueError(f"{context}: capabilities.c_stds must be a non-empty list")
+    if not all(isinstance(s, str) for s in raw_stds):
+        raise ValueError(f"{context}: capabilities.c_stds entries must be strings")
+    c_stds = tuple(s.strip() for s in raw_stds)
+    unknown_std = [s for s in c_stds if s not in VALID_C_STDS]
+    if unknown_std:
+        raise ValueError(f"{context}: unsupported C standard(s): {unknown_std!r}")
+    canonical = tuple(s for s in ("c89", "c99", "c23") if s in c_stds)
+    if c_stds != canonical:
+        raise ValueError(
+            f"{context}: capabilities.c_stds must be deduplicated in canonical "
+            f"c89/c99/c23 order, got {list(c_stds)!r}"
+        )
+    return c_stds
+
+
+def validate_capability_flags(
+    *,
+    using: tuple[str, ...],
+    forbid_raw_ffi: object,
+    freestanding: object,
+    c_stds: tuple[str, ...],
+    context: str,
+) -> tuple[bool, bool]:
+    if not isinstance(forbid_raw_ffi, bool):
+        raise ValueError(f"{context}: capabilities.forbid_raw_ffi must be a boolean")
+    if not isinstance(freestanding, bool):
+        raise ValueError(f"{context}: capabilities.freestanding must be a boolean")
+    if forbid_raw_ffi and "FFI" in using:
+        raise ValueError(
+            f"{context}: forbid_raw_ffi=true cannot declare 'FFI' in capabilities.using"
+        )
+    if not c_stds:
+        raise ValueError(f"{context}: capabilities.c_stds must be non-empty")
+    return forbid_raw_ffi, freestanding
+
+
 def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     pkg = data.get("package")
@@ -133,6 +202,10 @@ def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
         raise ValueError(
             f"{path}: package.name ({name!r}) must match directory name ({directory.name!r})"
         )
+    if not PACKAGE_NAME_RE.match(name):
+        raise ValueError(
+            f"{path}: package.name must match {PACKAGE_NAME_RE.pattern}, got {name!r}"
+        )
 
     version = str(pkg.get("version", "")).strip()
     if not SEMVER_RE.match(version):
@@ -154,37 +227,34 @@ def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
     if not description:
         raise ValueError(f"{path}: missing package.description")
 
-    source = str(ep.get("source", "")).strip()
-    verifier = str(ep.get("verifier", "")).strip()
+    source = validate_relative_posix_path(str(ep.get("source", "")).strip(), f"{path} source")
+    verifier = validate_relative_posix_path(
+        str(ep.get("verifier", "")).strip(), f"{path} verifier"
+    )
     abi_header = str(ep.get("abi_header", "export-h")).strip()
-    if not source or not (directory / source).is_file():
+    resolved_dir = directory.resolve()
+    source_path = (directory / source).resolve()
+    verifier_path = (directory / verifier).resolve()
+    if not source or not source_path.is_file() or not source_path.is_relative_to(resolved_dir):
         raise ValueError(f"{path}: entrypoints.source missing or not found: {source!r}")
-    if not verifier or not (directory / verifier).is_file():
+    if (
+        not verifier
+        or not verifier_path.is_file()
+        or not verifier_path.is_relative_to(resolved_dir)
+    ):
         raise ValueError(f"{path}: entrypoints.verifier missing or not found: {verifier!r}")
     if abi_header not in ("export-h", "lib"):
         raise ValueError(f"{path}: entrypoints.abi_header must be 'export-h' or 'lib'")
 
-    raw_using = caps.get("using")
-    if not isinstance(raw_using, list) or not all(isinstance(c, str) for c in raw_using):
-        raise ValueError(f"{path}: capabilities.using must be a list of capability strings")
-    using = tuple(c.strip() for c in raw_using)
-    if list(using) != sorted(set(using)):
-        raise ValueError(
-            f"{path}: capabilities.using must be sorted and deduplicated, got {list(using)!r}"
-        )
-    unknown_caps = [c for c in using if c not in VALID_CAPABILITIES]
-    if unknown_caps:
-        raise ValueError(f"{path}: unknown capability name(s): {unknown_caps!r}")
-
-    forbid_raw_ffi = bool(caps.get("forbid_raw_ffi", True))
-    if forbid_raw_ffi and "FFI" in using:
-        raise ValueError(f"{path}: forbid_raw_ffi=true cannot declare 'FFI' in capabilities.using")
-
-    freestanding = bool(caps.get("freestanding", True))
-    raw_stds = caps.get("c_stds")
-    if not isinstance(raw_stds, list) or not raw_stds:
-        raise ValueError(f"{path}: capabilities.c_stds must be a non-empty list")
-    c_stds = tuple(str(s).strip() for s in raw_stds)
+    using = normalize_using(caps.get("using"), str(path))
+    c_stds = normalize_c_stds(caps.get("c_stds"), str(path))
+    forbid_raw_ffi, freestanding = validate_capability_flags(
+        using=using,
+        forbid_raw_ffi=caps.get("forbid_raw_ffi", True),
+        freestanding=caps.get("freestanding", True),
+        c_stds=c_stds,
+        context=str(path),
+    )
 
     return FmxPkgManifest(
         format=fmt,
@@ -229,9 +299,12 @@ def collect_package_files(pkg_dir: Path) -> list[tuple[str, bytes]]:
 
 def build_fmxpkg_bytes(files: list[tuple[str, bytes]], flags: int = 0) -> bytes:
     """Build a deterministic, 8-byte-aligned FMXPKG1 binary container."""
+    if not isinstance(flags, int) or isinstance(flags, bool) or not (0 <= flags <= 0xFFFFFFFF):
+        raise ValueError(f"FMXPKG1 flags must be an unsigned 32-bit integer, got {flags!r}")
     sorted_files = sorted(files, key=lambda item: item[0].encode("utf-8"))
     seen_paths: set[str] = set()
     for rel_path, _ in sorted_files:
+        validate_relative_posix_path(rel_path, "FMXPKG entry")
         if rel_path in seen_paths:
             raise ValueError(f"Duplicate package entry path: {rel_path!r}")
         seen_paths.add(rel_path)
@@ -306,6 +379,8 @@ def parse_fmxpkg_bytes(data: bytes) -> tuple[FmxPkgHeader, list[FmxPkgTocEntry]]
         raise ValueError(f"Invalid FMXPKG magic: {magic!r}")
     if version != FMXPKG_FORMAT_VERSION:
         raise ValueError(f"Unsupported FMXPKG version: {version}")
+    if flags != 0:
+        raise ValueError(f"Unsupported non-zero FMXPKG flags: {flags}")
     if total_size != len(data):
         raise ValueError(f"FMXPKG total_size mismatch: header={total_size}, actual={len(data)}")
     if total_size % FMXPKG_PAYLOAD_ALIGNMENT != 0:
@@ -324,36 +399,68 @@ def parse_fmxpkg_bytes(data: bytes) -> tuple[FmxPkgHeader, list[FmxPkgTocEntry]]
 
     entries: list[FmxPkgTocEntry] = []
     prev_path_bytes: bytes | None = None
+    name_spans_end = toc_end
+    payload_spans: list[tuple[int, int, int]] = []
     for idx in range(entry_count):
         off = FMXPKG_HEADER_STRUCT.size + idx * FMXPKG_TOC_STRUCT.size
         name_off, name_len, data_off, data_size, data_crc, entry_flags = (
             FMXPKG_TOC_STRUCT.unpack_from(data, off)
         )
-        if name_off < toc_end or name_off + name_len > total_size:
+        if name_len == 0:
+            raise ValueError(f"TOC entry {idx}: empty entry name")
+        if name_off < toc_end or name_off + name_len >= total_size:
             raise ValueError(f"TOC entry {idx}: name span out of bounds")
         if data_off % FMXPKG_PAYLOAD_ALIGNMENT != 0:
             raise ValueError(f"TOC entry {idx}: payload offset {data_off} is not 8-byte aligned")
+        if data_off < toc_end:
+            raise ValueError(f"TOC entry {idx}: payload overlaps header/TOC")
         if data_off + data_size > total_size:
             raise ValueError(f"TOC entry {idx}: payload span out of bounds")
+        if entry_flags != 0:
+            raise ValueError(f"TOC entry {idx}: reserved entry_flags must be 0")
 
         raw_name = data[name_off : name_off + name_len]
+        if data[name_off + name_len] != 0:
+            raise ValueError(f"TOC entry {idx}: name is not NUL-terminated")
+        if b"\x00" in raw_name:
+            raise ValueError(f"TOC entry {idx}: name contains embedded NUL byte")
         if prev_path_bytes is not None and raw_name <= prev_path_bytes:
             raise ValueError("FMXPKG TOC entries are not strictly sorted in ascending order")
         prev_path_bytes = raw_name
+        name_spans_end = max(name_spans_end, name_off + name_len + 1)
+
+        try:
+            decoded_path = raw_name.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"TOC entry {idx}: invalid UTF-8 name: {exc}") from exc
+        validate_relative_posix_path(decoded_path, f"FMXPKG TOC entry {idx}")
 
         payload = data[data_off : data_off + data_size]
         if ieee_crc32(payload) != data_crc:
             raise ValueError(f"TOC entry {idx}: payload CRC-32 mismatch")
 
+        payload_spans.append((data_off, data_off + data_size, idx))
         entries.append(
             FmxPkgTocEntry(
-                path=raw_name.decode("utf-8"),
+                path=decoded_path,
                 data_offset=data_off,
                 data_size=data_size,
                 data_crc32=data_crc,
                 entry_flags=entry_flags,
             )
         )
+
+    for data_off, _data_end, idx in payload_spans:
+        if data_off < name_spans_end:
+            raise ValueError(f"TOC entry {idx}: payload overlaps string table region")
+    sorted_spans = sorted(payload_spans, key=lambda item: (item[0], item[1]))
+    for (_prev_off, prev_end, prev_idx), (cur_off, _cur_end, cur_idx) in zip(
+        sorted_spans, sorted_spans[1:], strict=False
+    ):
+        if cur_off < prev_end:
+            raise ValueError(
+                f"TOC entries {prev_idx} and {cur_idx} have overlapping payload spans"
+            )
 
     return (
         FmxPkgHeader(
@@ -511,16 +618,32 @@ def verify_dist(dist_dir: Path) -> list[str]:
     if not manifest_path.is_file():
         return [f"Missing {manifest_path}"]
 
+    dist_resolved = dist_dir.resolve()
     sha_map: dict[str, str] = {}
+    prev_rel: str | None = None
     for lineno, raw_line in enumerate(sha_path.read_text(encoding="utf-8").splitlines(), start=1):
         if "  " not in raw_line:
             errors.append(f"SHA256SUMS:{lineno}: malformed checksum line")
             continue
         expected_hash, rel_path = raw_line.split("  ", 1)
-        if len(expected_hash) != 64:
+        if not SHA256_HEX_RE.match(expected_hash):
             errors.append(f"SHA256SUMS:{lineno}: invalid SHA-256 hex digest")
             continue
-        target = dist_dir / rel_path
+        try:
+            validate_relative_posix_path(rel_path, f"SHA256SUMS:{lineno}")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if rel_path in sha_map:
+            errors.append(f"SHA256SUMS:{lineno}: duplicate checksum entry for `{rel_path}`")
+            continue
+        if prev_rel is not None and rel_path.encode("utf-8") <= prev_rel.encode("utf-8"):
+            errors.append(f"SHA256SUMS:{lineno}: entries are not sorted deterministically")
+        prev_rel = rel_path
+        target = (dist_dir / rel_path).resolve()
+        if not target.is_relative_to(dist_resolved):
+            errors.append(f"SHA256SUMS:{lineno}: path escapes dist dir `{rel_path}`")
+            continue
         if not target.is_file():
             errors.append(f"SHA256SUMS:{lineno}: missing file `{rel_path}`")
             continue
@@ -535,10 +658,73 @@ def verify_dist(dist_dir: Path) -> list[str]:
     if "manifest.json" not in sha_map:
         errors.append("SHA256SUMS does not cover manifest.json")
 
+    if dist_dir.is_dir():
+        for path in sorted(dist_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(dist_dir).as_posix()
+            if rel == "SHA256SUMS":
+                continue
+            if (rel == "manifest.json" or rel.startswith("packages/")) and rel not in sha_map:
+                errors.append(f"SHA256SUMS does not cover file `{rel}`")
+
+    manifest_raw = manifest_path.read_bytes()
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return [*errors, f"Invalid manifest.json: {exc}"]
+    if not isinstance(manifest, dict):
+        return [*errors, "manifest.json: top-level value must be an object"]
+
+    canonical_manifest = (
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    if manifest_raw != canonical_manifest:
+        errors.append(
+            "manifest.json: file is not canonical deterministic JSON "
+            "(indent=2, sort_keys=True, trailing newline)"
+        )
+
+    if manifest.get("format") != "FMXPKG/1":
+        errors.append("manifest.json: format must be 'FMXPKG/1'")
+    if manifest.get("schema_version") != 1:
+        errors.append("manifest.json: schema_version must be 1")
+    if manifest.get("repository") != "fermix-lang/fermix-wheels":
+        errors.append("manifest.json: repository must be 'fermix-lang/fermix-wheels'")
+
+    container = manifest.get("container")
+    expected_container: dict[str, Any] = {
+        "checksum": "crc32-ieee",
+        "endianness": "little",
+        "format": "FMXPKG1",
+        "header_bytes": FMXPKG_HEADER_STRUCT.size,
+        "magic": "FMXPKG1\\0",
+        "payload_alignment": FMXPKG_PAYLOAD_ALIGNMENT,
+        "toc_entry_bytes": FMXPKG_TOC_STRUCT.size,
+        "toc_sorted": True,
+        "version": FMXPKG_FORMAT_VERSION,
+    }
+    if not isinstance(container, dict):
+        errors.append("manifest.json: missing container metadata object")
+    else:
+        for key, expected_val in expected_container.items():
+            if container.get(key) != expected_val:
+                errors.append(
+                    f"manifest.json: container.{key} must be {expected_val!r}, "
+                    f"got {container.get(key)!r}"
+                )
+
+    toolchain = manifest.get("toolchain")
+    if not isinstance(toolchain, dict):
+        errors.append("manifest.json: missing toolchain metadata object")
+    else:
+        for key in ("repo", "ref", "bootstrap"):
+            if not isinstance(toolchain.get(key), str) or not toolchain.get(key):
+                errors.append(f"manifest.json: toolchain.{key} must be a non-empty string")
+        if isinstance(toolchain.get("ref"), str) and not re.match(
+            r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", toolchain["ref"]
+        ):
+            errors.append("manifest.json: toolchain.ref must be a 40-char or 64-char commit SHA")
 
     packages = manifest.get("packages")
     if not isinstance(packages, list):
@@ -546,27 +732,200 @@ def verify_dist(dist_dir: Path) -> list[str]:
     if manifest.get("package_count") != len(packages):
         errors.append("manifest.json: package_count mismatch")
 
-    for pkg in packages:
-        artifact = pkg.get("artifact", {})
-        rel = str(artifact.get("filename", ""))
+    seen_names: set[str] = set()
+    seen_artifacts: set[str] = set()
+    prev_pkg_name: str | None = None
+    for pkg_idx, pkg in enumerate(packages):
+        if not isinstance(pkg, dict):
+            errors.append(f"manifest.json: package[{pkg_idx}] must be an object")
+            continue
+        raw_name = pkg.get("name")
+        name: str = raw_name if isinstance(raw_name, str) else ""
+        raw_version = pkg.get("version")
+        version: str = raw_version if isinstance(raw_version, str) else ""
+        pkg_label = f"manifest.json package[{pkg_idx}] ({name!r})"
+        if not PACKAGE_NAME_RE.match(name):
+            errors.append(f"{pkg_label}: invalid package name")
+        elif name in seen_names:
+            errors.append(f"{pkg_label}: duplicate package name")
+        else:
+            seen_names.add(name)
+        if prev_pkg_name is not None and name <= prev_pkg_name:
+            errors.append("manifest.json: packages are not sorted deterministically by name")
+        prev_pkg_name = name
+
+        if not SEMVER_RE.match(version):
+            errors.append(f"{pkg_label}: invalid SemVer version {version!r}")
+        if pkg.get("format") != "FMXPKG/1":
+            errors.append(f"{pkg_label}: format must be 'FMXPKG/1'")
+        if pkg.get("kind") not in VALID_KINDS:
+            errors.append(f"{pkg_label}: unsupported package kind {pkg.get('kind')!r}")
+        for field in ("category", "license", "description"):
+            val = pkg.get(field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{pkg_label}: missing or invalid {field}")
+
+        entrypoints = pkg.get("entrypoints")
+        if not isinstance(entrypoints, dict):
+            errors.append(f"{pkg_label}: missing entrypoints object")
+        else:
+            for field in ("source", "verifier"):
+                val = entrypoints.get(field)
+                if not isinstance(val, str):
+                    errors.append(f"{pkg_label}: entrypoints.{field} must be a string")
+                else:
+                    try:
+                        validate_relative_posix_path(val, f"{pkg_label} entrypoints.{field}")
+                    except ValueError as exc:
+                        errors.append(str(exc))
+            if entrypoints.get("abi_header") not in ("export-h", "lib"):
+                errors.append(f"{pkg_label}: entrypoints.abi_header must be 'export-h' or 'lib'")
+
+        caps = pkg.get("capabilities")
+        if not isinstance(caps, dict):
+            errors.append(f"{pkg_label}: missing capabilities object")
+        else:
+            try:
+                using = normalize_using(caps.get("using"), pkg_label)
+                c_stds = normalize_c_stds(caps.get("c_stds"), pkg_label)
+                validate_capability_flags(
+                    using=using,
+                    forbid_raw_ffi=caps.get("forbid_raw_ffi"),
+                    freestanding=caps.get("freestanding"),
+                    c_stds=c_stds,
+                    context=pkg_label,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        artifact = pkg.get("artifact")
+        if not isinstance(artifact, dict):
+            errors.append(f"{pkg_label}: missing artifact object")
+            continue
+        rel_raw = artifact.get("filename")
+        rel = rel_raw if isinstance(rel_raw, str) else ""
+        if rel != f"packages/{name}-{version}.fmxpkg":
+            errors.append(
+                f"{pkg_label}: artifact.filename must be "
+                f"'packages/{name}-{version}.fmxpkg', got {rel!r}"
+            )
+        if rel in seen_artifacts:
+            errors.append(f"{pkg_label}: duplicate artifact filename {rel!r}")
+        else:
+            seen_artifacts.add(rel)
         if rel not in sha_map:
             errors.append(f"SHA256SUMS missing package artifact `{rel}`")
-            continue
-        if sha_map[rel] != artifact.get("sha256"):
+        artifact_sha = artifact.get("sha256")
+        if not isinstance(artifact_sha, str) or not SHA256_HEX_RE.match(artifact_sha):
+            errors.append(f"{pkg_label}: artifact.sha256 must be a lowercase SHA-256 digest")
+        elif rel in sha_map and sha_map[rel] != artifact_sha:
             errors.append(f"manifest.json SHA-256 disagrees with SHA256SUMS for `{rel}`")
-        artifact_path = dist_dir / rel
+        artifact_crc = artifact.get("crc32")
+        if not isinstance(artifact_crc, str) or not HEX32_RE.match(artifact_crc):
+            errors.append(f"{pkg_label}: artifact.crc32 must be lowercase 8-hex digits")
+        artifact_size = artifact.get("size_bytes")
+        if (
+            not isinstance(artifact_size, int)
+            or isinstance(artifact_size, bool)
+            or artifact_size < 0
+        ):
+            errors.append(f"{pkg_label}: artifact.size_bytes must be a non-negative integer")
+        artifact_entries = artifact.get("entry_count")
+        if (
+            not isinstance(artifact_entries, int)
+            or isinstance(artifact_entries, bool)
+            or artifact_entries < 0
+        ):
+            errors.append(f"{pkg_label}: artifact.entry_count must be a non-negative integer")
+
+        files = pkg.get("files")
+        file_records: list[dict[str, Any]] = []
+        if not isinstance(files, list):
+            errors.append(f"{pkg_label}: files must be a list")
+            files = []
+        else:
+            prev_file_path: str | None = None
+            seen_file_paths: set[str] = set()
+            for f_idx, frec in enumerate(files):
+                if not isinstance(frec, dict):
+                    errors.append(f"{pkg_label}: files[{f_idx}] must be an object")
+                    continue
+                fpath = frec.get("path")
+                if not isinstance(fpath, str):
+                    errors.append(f"{pkg_label}: files[{f_idx}].path must be a string")
+                    continue
+                try:
+                    validate_relative_posix_path(fpath, f"{pkg_label} files[{f_idx}]")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                if fpath in seen_file_paths:
+                    errors.append(f"{pkg_label}: duplicate file entry `{fpath}`")
+                seen_file_paths.add(fpath)
+                if prev_file_path is not None and fpath.encode("utf-8") <= prev_file_path.encode(
+                    "utf-8"
+                ):
+                    errors.append(f"{pkg_label}: files are not sorted deterministically by path")
+                prev_file_path = fpath
+                sha_val = frec.get("sha256")
+                if not isinstance(sha_val, str) or not SHA256_HEX_RE.match(sha_val):
+                    errors.append(f"{pkg_label}: files[{f_idx}].sha256 invalid")
+                crc_val = frec.get("crc32")
+                if not isinstance(crc_val, str) or not HEX32_RE.match(crc_val):
+                    errors.append(f"{pkg_label}: files[{f_idx}].crc32 invalid")
+                size_val = frec.get("size_bytes")
+                if (
+                    not isinstance(size_val, int)
+                    or isinstance(size_val, bool)
+                    or size_val < 0
+                ):
+                    errors.append(f"{pkg_label}: files[{f_idx}].size_bytes invalid")
+                file_records.append(frec)
+
+        if rel not in sha_map:
+            continue
+        artifact_path = (dist_dir / rel).resolve()
+        if not artifact_path.is_relative_to(dist_resolved) or not artifact_path.is_file():
+            continue
+        raw_artifact = artifact_path.read_bytes()
         try:
-            header, entries = parse_fmxpkg_bytes(artifact_path.read_bytes())
+            header, entries = parse_fmxpkg_bytes(raw_artifact)
         except ValueError as exc:
             errors.append(f"Invalid FMXPKG1 container `{rel}`: {exc}")
             continue
-        if f"{header.crc32:08x}" != artifact.get("crc32"):
+        if (
+            isinstance(artifact_size, int)
+            and not isinstance(artifact_size, bool)
+            and header.total_size != artifact_size
+        ):
+            errors.append(f"manifest.json size_bytes mismatch for `{rel}`")
+        if (
+            isinstance(artifact_entries, int)
+            and not isinstance(artifact_entries, bool)
+            and header.entry_count != artifact_entries
+        ):
+            errors.append(f"manifest.json entry_count mismatch for `{rel}`")
+        if f"{header.crc32:08x}" != artifact_crc:
             errors.append(f"manifest.json CRC-32 mismatch for `{rel}`")
-        if header.entry_count != len(pkg.get("files", [])):
+        if header.entry_count != len(file_records):
             errors.append(f"manifest.json file count mismatch for `{rel}`")
-        manifest_paths = [f["path"] for f in pkg.get("files", [])]
+        manifest_paths = [f["path"] for f in file_records if isinstance(f.get("path"), str)]
         if [e.path for e in entries] != manifest_paths:
             errors.append(f"manifest.json file list disagrees with FMXPKG1 TOC for `{rel}`")
+        for entry, frec in zip(entries, file_records, strict=False):
+            payload = raw_artifact[entry.data_offset : entry.data_offset + entry.data_size]
+            if entry.data_size != frec.get("size_bytes"):
+                errors.append(
+                    f"manifest.json size mismatch for `{rel}:{entry.path}`"
+                )
+            if f"{entry.data_crc32:08x}" != frec.get("crc32"):
+                errors.append(
+                    f"manifest.json CRC-32 mismatch for `{rel}:{entry.path}`"
+                )
+            if sha256_bytes(payload) != frec.get("sha256"):
+                errors.append(
+                    f"manifest.json SHA-256 mismatch for `{rel}:{entry.path}`"
+                )
 
     return errors
 

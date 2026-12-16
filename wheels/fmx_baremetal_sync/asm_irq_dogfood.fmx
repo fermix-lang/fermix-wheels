@@ -1,0 +1,64 @@
+module asm_irq_dogfood;
+
+// Companion dogfooding program for fmx_baremetal_sync exercising the remaining
+// P1 bare-metal compiler features:
+// - `@interrupt` handler declaration/definition under `using(Asm)`
+// - `@naked` leaf function restricted to `raw(Asm) { @asm(...); }`
+// - 256-entry x86 IDT vector boundary validation (0 / 255 accept, 256 reject)
+// Zero raw(FFI), zero extern "C", zero heap allocation.
+
+const IRQ_VECTOR_COUNT: u16 = 256;
+const MAX_VECTOR: u16 = 255;
+
+@interrupt
+fn timer_irq_handler() using (Asm) {
+    raw(Asm) {
+        @asm("nop");
+    }
+}
+
+@naked
+fn naked_return() using (Asm) {
+    raw(Asm) {
+        @asm("ret");
+    }
+}
+
+@used
+fn irq_vector_in_range(vector: u16) -> bool {
+    return vector < IRQ_VECTOR_COUNT;
+}
+
+@used
+fn irq_vector_roundtrip(vector: u16) -> i32 {
+    if !irq_vector_in_range(vector) {
+        return -1;
+    }
+    if vector > MAX_VECTOR {
+        return -2;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    if !irq_vector_in_range(0) {
+        return 2;
+    }
+    if !irq_vector_in_range(MAX_VECTOR) {
+        return 3;
+    }
+    if irq_vector_in_range(IRQ_VECTOR_COUNT) {
+        return 4;
+    }
+    if irq_vector_roundtrip(0) != 0 {
+        return 5;
+    }
+    if irq_vector_roundtrip(MAX_VECTOR) != 0 {
+        return 6;
+    }
+    if irq_vector_roundtrip(IRQ_VECTOR_COUNT) != -1 {
+        return 7;
+    }
+    @print("asm_irq_dogfood_passed");
+    return 0;
+}

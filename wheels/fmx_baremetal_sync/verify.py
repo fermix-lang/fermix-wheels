@@ -12,6 +12,7 @@ from pathlib import Path
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_baremetal_sync.fmx"
 E2_DOGFOOD_SRC = WHEEL_DIR / "e2_closures_dogfood.fmx"
+ASM_IRQ_DOGFOOD_SRC = WHEEL_DIR / "asm_irq_dogfood.fmx"
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
@@ -22,6 +23,8 @@ HOST_C_SOURCE = r"""
 #include <string.h>
 
 #include "fmx_baremetal_sync_lib.h"
+
+extern const uint64_t fmx_dogfood_asm_marker;
 
 _Static_assert(sizeof(HwRingDesc) == 11, "HwRingDesc must be 11 bytes packed");
 _Static_assert(_Alignof(HwRingDesc) == 1, "HwRingDesc must have alignment 1");
@@ -116,11 +119,14 @@ int main(void) {
     assert(sync_asm_bswap32(0xFFFFFFFFU) == 0xFFFFFFFFU);
     assert(sync_asm_bswap32(0xDEADBEEFU) == 0xEFBEADDEU);
 
+    // 7. Top-level @global_asm symbol emitted from pure Fermix
+    assert(fmx_dogfood_asm_marker == 0x1122334455667788ULL);
+
     free(lock);
     free(sc);
     printf(
         "[fmx_baremetal_sync] PASS: @align(64) + @packed (11B/16B) + @offset_of/@alignof + "
-        "static var + emit --lib FmxClosure/typedefs + @asm + atomics"
+        "static var + emit --lib FmxClosure/typedefs + @asm + @global_asm + atomics"
     );
     return 0;
 }
@@ -222,7 +228,47 @@ def main() -> int:
         e2_out = run([str(e2_bin)], cwd=work)
         if "e2_closures_e4_caps_asm_dogfood_passed" not in e2_out:
             raise RuntimeError(f"Unexpected E2 dogfood output: {e2_out!r}")
-        print(f"{lib_out} + E2 dogfood OK")
+
+        # Also verify @interrupt / @naked / IDT vector-boundary companion dogfood
+        irq_diag = work / "asm_irq_dogfood.diag"
+        irq_c = work / "asm_irq_dogfood.c"
+        irq_bin = work / "asm_irq_dogfood"
+        run([str(args.fermix1), "check", str(ASM_IRQ_DOGFOOD_SRC), str(irq_diag)], cwd=work)
+        run([str(args.fermix1), "emit", str(ASM_IRQ_DOGFOOD_SRC), str(irq_c)], cwd=work)
+        irq_text = irq_c.read_text(encoding="utf-8")
+        for required_token in (
+            "FMX_INTERRUPT void timer_irq_handler",
+            "FMX_NAKED void naked_return",
+            '__asm__ __volatile__("ret")',
+        ):
+            if required_token not in irq_text:
+                raise RuntimeError(
+                    f"@interrupt/@naked dogfood C missing `{required_token}`:\n{irq_text}"
+                )
+        run(
+            [
+                *cc,
+                "-std=c23",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(irq_c),
+                str(args.runtime_dir / "fermix_std.c"),
+                f"-I{args.runtime_dir}",
+                "-o",
+                str(irq_bin),
+            ],
+            cwd=work,
+        )
+        irq_out = run([str(irq_bin)], cwd=work)
+        if "asm_irq_dogfood_passed" not in irq_out:
+            raise RuntimeError(f"Unexpected @interrupt dogfood output: {irq_out!r}")
+        if "__asm__(\".globl fmx_dogfood_asm_marker" not in emitted_c.read_text(encoding="utf-8"):
+            raise RuntimeError("emit --lib output missing @global_asm marker")
+        print(f"{lib_out} + E2 dogfood + @interrupt/@naked dogfood OK")
     return 0
 
 
