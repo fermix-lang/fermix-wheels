@@ -82,6 +82,50 @@ class FmxPkgBinaryFormatTests(unittest.TestCase):
             pr.parse_fmxpkg_bytes(bytes(unaligned))
 
 
+    def test_fmxpkg1_rejects_nonzero_flags_and_reserved_entry_flags(self) -> None:
+        image = pr.build_fmxpkg_bytes([("a.txt", b"payload")])
+        header = bytearray(image)
+        struct.pack_into("<I", header, 12, 1)
+        struct.pack_into("<I", header, 28, 0)
+        struct.pack_into("<I", header, 28, pr.ieee_crc32(bytes(header)))
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(header))
+
+        entry_flags = bytearray(image)
+        name_off, name_len, data_off, data_size, data_crc, _ = pr.FMXPKG_TOC_STRUCT.unpack_from(
+            entry_flags, 32
+        )
+        pr.FMXPKG_TOC_STRUCT.pack_into(
+            entry_flags, 32, name_off, name_len, data_off, data_size, data_crc, 1
+        )
+        struct.pack_into("<I", entry_flags, 28, 0)
+        struct.pack_into("<I", entry_flags, 28, pr.ieee_crc32(bytes(entry_flags)))
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(entry_flags))
+
+    def test_fmxpkg1_rejects_overlapping_payloads_and_path_traversal(self) -> None:
+        with self.assertRaises(ValueError):
+            pr.build_fmxpkg_bytes([("../escape.fmx", b"x")])
+        with self.assertRaises(ValueError):
+            pr.build_fmxpkg_bytes([("/abs.fmx", b"x")])
+        with self.assertRaises(ValueError):
+            pr.build_fmxpkg_bytes([("dir\\file.fmx", b"x")])
+        with self.assertRaises(ValueError):
+            pr.build_fmxpkg_bytes([("dup.fmx", b"x"), ("dup.fmx", b"y")])
+
+        # Two identical payloads: repoint the second payload onto the first to isolate overlap check
+        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"same"), ("b.txt", b"same")]))
+        a_fields = pr.FMXPKG_TOC_STRUCT.unpack_from(image, 32)
+        a_data_off = a_fields[2]
+        b_fields = list(pr.FMXPKG_TOC_STRUCT.unpack_from(image, 64))
+        b_fields[2] = a_data_off
+        pr.FMXPKG_TOC_STRUCT.pack_into(image, 64, *b_fields)
+        struct.pack_into("<I", image, 28, 0)
+        struct.pack_into("<I", image, 28, pr.ieee_crc32(bytes(image)))
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(image))
+
+
 class FmxPkgManifestAndPackerTests(unittest.TestCase):
     def test_all_repo_wheels_have_valid_fmxpkg_manifests(self) -> None:
         pkgs = pr.discover_fmxpkgs(ROOT)
@@ -146,6 +190,155 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 pr.load_fmxpkg_manifest(bad_ver)
+
+    def test_manifest_validation_rejects_bad_c_stds_bools_and_paths(self) -> None:
+        base = (
+            '[package]\nformat = "FMXPKG/1"\nname = "fmx_demo"\nversion = "0.1.0"\n'
+            'kind = "library"\ncategory = "test"\nlicense = "Apache-2.0"\n'
+            'description = "demo"\n[entrypoints]\n'
+        )
+        caps_ok = (
+            '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
+            'freestanding = true\nc_stds = ["c89", "c99", "c23"]\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "fmx_demo"
+            pkg_dir.mkdir()
+            (pkg_dir / "fmx_demo.fmx").write_text("module fmx_demo;\n", encoding="utf-8")
+            (pkg_dir / "verify.py").write_text("pass\n", encoding="utf-8")
+            manifest = pkg_dir / "fmxpkg.toml"
+
+            manifest.write_text(
+                base
+                + 'source = "../fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
+                + caps_ok,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pr.load_fmxpkg_manifest(manifest)
+
+            manifest.write_text(
+                base.replace('"fmx_demo"', '"Bad-Name"')
+                + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
+                + caps_ok,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pr.load_fmxpkg_manifest(manifest)
+
+            manifest.write_text(
+                base
+                + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
+                + '[capabilities]\nusing = []\nforbid_raw_ffi = "yes"\nfreestanding = true\n'
+                + 'c_stds = ["c23"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pr.load_fmxpkg_manifest(manifest)
+
+            for bad_caps in (
+                '[capabilities]\nusing = ["Mem", "Asm"]\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c89", "c99", "c23"]\n',
+                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c99", "c89"]\n',
+                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c89", "c89"]\n',
+                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c11"]\n',
+                '[capabilities]\nusing = ["Bogus"]\nforbid_raw_ffi = true\n'
+                'freestanding = true\nc_stds = ["c23"]\n',
+            ):
+                manifest.write_text(
+                    base
+                    + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\n'
+                    + 'abi_header = "export-h"\n'
+                    + bad_caps,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    pr.load_fmxpkg_manifest(manifest)
+
+    def test_verify_dist_rejects_checksum_index_and_digest_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_crc32")
+            self.assertEqual(pr.verify_dist(dist), [])
+
+            manifest_path = dist / "manifest.json"
+            sums_path = dist / "SHA256SUMS"
+            original_manifest = manifest_path.read_bytes()
+            original_sums = sums_path.read_bytes()
+
+            def reset() -> None:
+                manifest_path.write_bytes(original_manifest)
+                sums_path.write_bytes(original_sums)
+
+            def update_manifest_sum(raw: bytes) -> None:
+                lines = sums_path.read_text(encoding="utf-8").splitlines()
+                out: list[str] = []
+                for line in lines:
+                    _digest, rel = line.split("  ", 1)
+                    if rel == "manifest.json":
+                        out.append(f"{pr.sha256_bytes(raw)}  manifest.json")
+                    else:
+                        out.append(line)
+                sums_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+            lines = original_sums.decode("utf-8").splitlines(keepends=True)
+            sums_path.write_text("".join([*lines, lines[-1]]), encoding="utf-8")
+            self.assertTrue(any("duplicate checksum entry" in e for e in pr.verify_dist(dist)))
+            reset()
+
+            upper = lines[0]
+            sums_path.write_text(
+                "".join([upper[:64].upper() + upper[64:], *lines[1:]]), encoding="utf-8"
+            )
+            self.assertTrue(any("invalid SHA-256 hex digest" in e for e in pr.verify_dist(dist)))
+            reset()
+
+            sums_path.write_text("".join(reversed(lines)), encoding="utf-8")
+            self.assertTrue(any("not sorted deterministically" in e for e in pr.verify_dist(dist)))
+            reset()
+
+            sums_path.write_text(
+                original_sums.decode("utf-8") + f"{'0' * 64}  ../escape\n", encoding="utf-8"
+            )
+            self.assertTrue(any("'..' component" in e for e in pr.verify_dist(dist)))
+            reset()
+
+            extra = dist / "packages" / "extra.fmxpkg"
+            extra.write_bytes(b"extra")
+            self.assertTrue(any("does not cover file" in e for e in pr.verify_dist(dist)))
+            extra.unlink()
+
+            manifest_obj = json.loads(original_manifest.decode("utf-8"))
+            compact = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
+            manifest_path.write_bytes(compact)
+            update_manifest_sum(compact)
+            self.assertTrue(
+                any("canonical deterministic JSON" in e for e in pr.verify_dist(dist))
+            )
+            reset()
+
+            manifest_obj["packages"][0]["capabilities"]["using"] = ["Mem", "Asm"]
+            bad_caps = (
+                json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            manifest_path.write_bytes(bad_caps)
+            update_manifest_sum(bad_caps)
+            self.assertTrue(any("sorted and deduplicated" in e for e in pr.verify_dist(dist)))
+            reset()
+
+            manifest_obj = json.loads(original_manifest.decode("utf-8"))
+            manifest_obj["packages"][0]["files"][0]["sha256"] = "0" * 64
+            bad_file_sha = (
+                json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            manifest_path.write_bytes(bad_file_sha)
+            update_manifest_sum(bad_file_sha)
+            self.assertTrue(any("SHA-256 mismatch" in e for e in pr.verify_dist(dist)))
+            reset()
+            self.assertEqual(pr.verify_dist(dist), [])
 
     def test_pack_registry_is_byte_for_byte_deterministic_and_verifiable(self) -> None:
         with (

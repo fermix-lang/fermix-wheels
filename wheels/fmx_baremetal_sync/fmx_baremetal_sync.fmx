@@ -24,6 +24,10 @@ const ERR_BUSY: i64 = -1;
 const ERR_UNSTABLE: i64 = -2;
 const ERR_RANGE: i64 = -3;
 
+raw(Asm) {
+    @global_asm(".globl fmx_dogfood_asm_marker\nfmx_dogfood_asm_marker:\n.quad 0x1122334455667788");
+}
+
 @align(64)
 pub frozen struct TicketLock {
     next_ticket: Ticket,
