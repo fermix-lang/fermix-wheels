@@ -125,7 +125,7 @@ export "C" fn axis_tkeep_is_contiguous(tkeep: u8) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_beat_is_last(b: AxisBeat64) -> i64 {
+export "C" fn axis_beat_is_last(in b: AxisBeat64) -> i64 {
     if (b.flags & AXIS_FLAG_TLAST) != 0 {
         return 1;
     }
@@ -133,7 +133,7 @@ export "C" fn axis_beat_is_last(b: AxisBeat64) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_beat_is_valid(b: AxisBeat64) -> i64 {
+export "C" fn axis_beat_is_valid(in b: AxisBeat64) -> i64 {
     if (b.flags & AXIS_FLAG_TVALID) != 0 {
         return 1;
     }
@@ -290,7 +290,7 @@ export "C" fn axis_fifo_init(inout q: AxisFifo32) {
 }
 
 @no_recursion
-export "C" fn axis_fifo_len(q: AxisFifo32) -> u32 {
+export "C" fn axis_fifo_len(in q: AxisFifo32) -> u32 {
     if q.count > AXIS_FIFO_CAP {
         return AXIS_FIFO_CAP;
     }
@@ -298,7 +298,7 @@ export "C" fn axis_fifo_len(q: AxisFifo32) -> u32 {
 }
 
 @no_recursion
-export "C" fn axis_fifo_free(q: AxisFifo32) -> u32 {
+export "C" fn axis_fifo_free(in q: AxisFifo32) -> u32 {
     if q.count >= AXIS_FIFO_CAP {
         return 0;
     }
@@ -374,7 +374,7 @@ export "C" fn axis_skid_init(inout sb: AxisSkidBuf) {
 }
 
 @no_recursion
-export "C" fn axis_skid_in_ready(sb: AxisSkidBuf) -> i64 {
+export "C" fn axis_skid_in_ready(in sb: AxisSkidBuf) -> i64 {
     if sb.skid_valid == 0 {
         return 1;
     }
@@ -382,7 +382,7 @@ export "C" fn axis_skid_in_ready(sb: AxisSkidBuf) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_skid_out_valid(sb: AxisSkidBuf) -> i64 {
+export "C" fn axis_skid_out_valid(in sb: AxisSkidBuf) -> i64 {
     if sb.out_valid != 0 {
         return 1;
     }

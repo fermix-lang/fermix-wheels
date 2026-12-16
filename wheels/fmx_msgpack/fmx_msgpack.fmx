@@ -1,0 +1,453 @@
+module fmx_msgpack;
+
+// Pure-Fermix zero-alloc freestanding MessagePack decoder & bounded validator.
+// Zero raw(FFI), zero extern "C", zero heap, @no_recursion, bounded loops.
+// Covers big-endian integer/float/str/bin/ext headers, fixint/fixmap/fixarray/fixstr,
+// reserved 0xC1 rejection, length-overflow gates, and a fixed 16-level iterative
+// container stack (so adversarial nesting never recurses or overflows the stack).
+
+const MP_MAX_DEPTH: u8 = 16;
+const MP_MAX_CONTAINER_ITEMS: u64 = 64;
+
+pub enum MpKind {
+    Nil,
+    Bool,
+    Uint,
+    Int,
+    Float32,
+    Float64,
+    Str,
+    Bin,
+    Array,
+    Map,
+    Ext,
+    Reserved,
+}
+
+pub enum MpErr {
+    Ok,
+    Truncated,
+    ReservedByte,
+    LengthOverflow,
+    NestingTooDeep,
+    StepBudgetExceeded,
+    TrailingBytes,
+}
+
+pub frozen struct MpHead {
+    kind: MpKind,
+    aux: u64,
+    payload_offset: u32,
+    payload_len: u32,
+    next_offset: u32,
+    err: MpErr,
+}
+
+pub frozen struct MpScanSummary {
+    items: u32,
+    max_depth: u8,
+    consumed: u32,
+    err: MpErr,
+}
+
+@flatten
+fn mp_is_fixint(b: u8) -> bool {
+    return b <= 0x7F || b >= 0xE0;
+}
+
+@no_recursion
+export "C" fn mp_decode_head(buf: [u8], offset: u32) -> MpHead {
+    var out: MpHead = @zeroed();
+    let total: u32 = buf.len as u32;
+    if offset >= total {
+        out.err = MpErr.Truncated;
+        return out;
+    }
+
+    let b: u8 = buf[offset];
+    var pos: u32 = offset + 1;
+
+    // Positive / negative fixint
+    if b <= 0x7F {
+        out.kind = MpKind.Uint;
+        out.aux = b as u64;
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+    if b >= 0xE0 {
+        out.kind = MpKind.Int;
+        out.aux = b as u64;
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // Fixmap 1000xxxx / Fixarray 1001xxxx / Fixstr 101xxxxx
+    if b >= 0x80 && b <= 0x8F {
+        out.kind = MpKind.Map;
+        out.aux = (b & 0x0F) as u64;
+        out.payload_offset = pos;
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+    if b >= 0x90 && b <= 0x9F {
+        out.kind = MpKind.Array;
+        out.aux = (b & 0x0F) as u64;
+        out.payload_offset = pos;
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+    if b >= 0xA0 && b <= 0xBF {
+        let slen: u32 = (b & 0x1F) as u32;
+        if slen > total - pos {
+            out.err = MpErr.LengthOverflow;
+            return out;
+        }
+        out.kind = MpKind.Str;
+        out.payload_offset = pos;
+        out.payload_len = slen;
+        out.next_offset = pos + slen;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    if b == 0xC0 {
+        out.kind = MpKind.Nil;
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+    if b == 0xC1 {
+        out.kind = MpKind.Reserved;
+        out.err = MpErr.ReservedByte;
+        return out;
+    }
+    if b == 0xC2 || b == 0xC3 {
+        out.kind = MpKind.Bool;
+        if b == 0xC3 {
+            out.aux = 1;
+        } else {
+            out.aux = 0;
+        }
+        out.next_offset = pos;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // bin8 / bin16 / bin32
+    if b == 0xC4 || b == 0xC5 || b == 0xC6 {
+        var hdr_bytes: u32 = 1;
+        var plen_u64: u64 = 0;
+        if b == 0xC5 {
+            hdr_bytes = 2;
+        } else if b == 0xC6 {
+            hdr_bytes = 4;
+        }
+        if total - pos < hdr_bytes {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        if hdr_bytes == 1 {
+            plen_u64 = buf[pos] as u64;
+        } else if hdr_bytes == 2 {
+            plen_u64 = (((buf[pos] as u64) << 8) | (buf[pos + 1] as u64));
+        } else {
+            plen_u64 = ((buf[pos] as u64) << 24)
+                | ((buf[pos + 1] as u64) << 16)
+                | ((buf[pos + 2] as u64) << 8)
+                | (buf[pos + 3] as u64);
+        }
+        let start: u32 = pos + hdr_bytes;
+        let rem: u32 = total - start;
+        if plen_u64 > (rem as u64) {
+            out.err = MpErr.LengthOverflow;
+            return out;
+        }
+        let plen: u32 = plen_u64 as u32;
+        out.kind = MpKind.Bin;
+        out.payload_offset = start;
+        out.payload_len = plen;
+        out.next_offset = start + plen;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // ext8 / ext16 / ext32 (payload includes leading type byte)
+    if b == 0xC7 || b == 0xC8 || b == 0xC9 {
+        var hdr_bytes: u32 = 1;
+        var plen_u64: u64 = 0;
+        if b == 0xC8 {
+            hdr_bytes = 2;
+        } else if b == 0xC9 {
+            hdr_bytes = 4;
+        }
+        if total - pos < hdr_bytes {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        if hdr_bytes == 1 {
+            plen_u64 = buf[pos] as u64;
+        } else if hdr_bytes == 2 {
+            plen_u64 = (((buf[pos] as u64) << 8) | (buf[pos + 1] as u64));
+        } else {
+            plen_u64 = ((buf[pos] as u64) << 24)
+                | ((buf[pos + 1] as u64) << 16)
+                | ((buf[pos + 2] as u64) << 8)
+                | (buf[pos + 3] as u64);
+        }
+        let start: u32 = pos + hdr_bytes;
+        let rem: u32 = total - start;
+        if plen_u64 + (1 as u64) > (rem as u64) {
+            out.err = MpErr.LengthOverflow;
+            return out;
+        }
+        let plen: u32 = (plen_u64 as u32) + 1;
+        out.kind = MpKind.Ext;
+        out.payload_offset = start;
+        out.payload_len = plen;
+        out.next_offset = start + plen;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // float32 / float64
+    if b == 0xCA || b == 0xCB {
+        var need: u32 = 4;
+        if b == 0xCB {
+            need = 8;
+        }
+        if total - pos < need {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        if b == 0xCA {
+            out.kind = MpKind.Float32;
+        } else {
+            out.kind = MpKind.Float64;
+        }
+        out.payload_offset = pos;
+        out.payload_len = need;
+        out.next_offset = pos + need;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // uint8/16/32/64 and int8/16/32/64
+    if b >= 0xCC && b <= 0xD3 {
+        var width: u32 = 1;
+        if b == 0xCD || b == 0xD1 {
+            width = 2;
+        } else if b == 0xCE || b == 0xD2 {
+            width = 4;
+        } else if b == 0xCF || b == 0xD3 {
+            width = 8;
+        }
+        if total - pos < width {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        var val: u64 = buf[pos] as u64;
+        if width == 2 {
+            val = ((buf[pos] as u64) << 8) | (buf[pos + 1] as u64);
+        } else if width == 4 {
+            val = ((buf[pos] as u64) << 24)
+                | ((buf[pos + 1] as u64) << 16)
+                | ((buf[pos + 2] as u64) << 8)
+                | (buf[pos + 3] as u64);
+        } else if width == 8 {
+            val = ((buf[pos] as u64) << 56)
+                | ((buf[pos + 1] as u64) << 48)
+                | ((buf[pos + 2] as u64) << 40)
+                | ((buf[pos + 3] as u64) << 32)
+                | ((buf[pos + 4] as u64) << 24)
+                | ((buf[pos + 5] as u64) << 16)
+                | ((buf[pos + 6] as u64) << 8)
+                | (buf[pos + 7] as u64);
+        }
+        if b <= 0xCF {
+            out.kind = MpKind.Uint;
+        } else {
+            out.kind = MpKind.Int;
+        }
+        out.aux = val;
+        out.next_offset = pos + width;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // fixext1/2/4/8/16
+    if b >= 0xD4 && b <= 0xD8 {
+        var data_len: u32 = 1;
+        if b == 0xD5 {
+            data_len = 2;
+        } else if b == 0xD6 {
+            data_len = 4;
+        } else if b == 0xD7 {
+            data_len = 8;
+        } else if b == 0xD8 {
+            data_len = 16;
+        }
+        let plen: u32 = data_len + 1;
+        if plen > total - pos {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        out.kind = MpKind.Ext;
+        out.payload_offset = pos;
+        out.payload_len = plen;
+        out.next_offset = pos + plen;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    // str8/str16/str32/array16/array32/map16/map32
+    if b == 0xD9 || b == 0xDA || b == 0xDB || b == 0xDC || b == 0xDD || b == 0xDE || b == 0xDF {
+        var width: u32 = 2;
+        if b == 0xD9 {
+            width = 1;
+        } else if b == 0xDB || b == 0xDD || b == 0xDF {
+            width = 4;
+        }
+        if total - pos < width {
+            out.err = MpErr.Truncated;
+            return out;
+        }
+        var cnt: u64 = 0;
+        if width == 1 {
+            cnt = buf[pos] as u64;
+        } else if width == 2 {
+            cnt = ((buf[pos] as u64) << 8) | (buf[pos + 1] as u64);
+        } else {
+            cnt = ((buf[pos] as u64) << 24)
+                | ((buf[pos + 1] as u64) << 16)
+                | ((buf[pos + 2] as u64) << 8)
+                | (buf[pos + 3] as u64);
+        }
+        let start: u32 = pos + width;
+        if b == 0xD9 || b == 0xDA || b == 0xDB {
+            let rem: u32 = total - start;
+            if cnt > (rem as u64) {
+                out.err = MpErr.LengthOverflow;
+                return out;
+            }
+            let slen: u32 = cnt as u32;
+            out.kind = MpKind.Str;
+            out.payload_offset = start;
+            out.payload_len = slen;
+            out.next_offset = start + slen;
+            out.err = MpErr.Ok;
+            return out;
+        }
+        if b == 0xDC || b == 0xDD {
+            out.kind = MpKind.Array;
+        } else {
+            out.kind = MpKind.Map;
+        }
+        out.aux = cnt;
+        out.payload_offset = start;
+        out.next_offset = start;
+        out.err = MpErr.Ok;
+        return out;
+    }
+
+    out.kind = MpKind.Reserved;
+    out.err = MpErr.ReservedByte;
+    return out;
+}
+
+@no_recursion
+export "C" fn mp_validate_bounded(buf: [u8]) -> MpScanSummary {
+    var sum: MpScanSummary = @zeroed();
+    let total: u32 = buf.len as u32;
+    if total == 0 {
+        sum.err = MpErr.Truncated;
+        return sum;
+    }
+
+    var stack: [u32; 16] = @zeroed();
+    var depth: u8 = 1;
+    stack[0] = 1;
+    var max_depth: u8 = 1;
+    var pos: u32 = 0;
+    var items: u32 = 0;
+
+    loop(max = 256) {
+        if depth == 0 {
+            break;
+        }
+        if pos >= total {
+            sum.err = MpErr.Truncated;
+            return sum;
+        }
+        let head: MpHead = mp_decode_head(buf, pos);
+        if head.err != MpErr.Ok {
+            sum.err = head.err;
+            return sum;
+        }
+
+        pos = head.next_offset;
+        items = items + 1;
+
+        let top_idx: u8 = depth - 1;
+        stack[top_idx] = stack[top_idx] - 1;
+
+        var children: u64 = 0;
+        var is_container: bool = false;
+        if head.kind == MpKind.Array {
+            if head.aux > MP_MAX_CONTAINER_ITEMS {
+                sum.err = MpErr.LengthOverflow;
+                return sum;
+            }
+            children = head.aux;
+            is_container = true;
+        } else if head.kind == MpKind.Map {
+            if head.aux > (MP_MAX_CONTAINER_ITEMS / 2) {
+                sum.err = MpErr.LengthOverflow;
+                return sum;
+            }
+            children = head.aux * 2;
+            is_container = true;
+        }
+
+        if is_container && children > 0 {
+            if depth >= MP_MAX_DEPTH {
+                sum.err = MpErr.NestingTooDeep;
+                return sum;
+            }
+            stack[depth] = children as u32;
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+        } else {
+            loop(max = 16) {
+                if depth == 0 {
+                    break;
+                }
+                if stack[depth - 1] == 0 {
+                    depth = depth - 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if depth != 0 {
+        sum.err = MpErr.StepBudgetExceeded;
+        return sum;
+    }
+    if pos != total {
+        sum.err = MpErr.TrailingBytes;
+        return sum;
+    }
+
+    sum.items = items;
+    sum.max_depth = max_depth;
+    sum.consumed = pos;
+    sum.err = MpErr.Ok;
+    return sum;
+}

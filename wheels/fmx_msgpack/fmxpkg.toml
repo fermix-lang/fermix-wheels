@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_msgpack"
+version = "0.1.0"
+kind = "library"
+category = "protocols"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix freestanding MessagePack big-endian decoder and bounded iterative container validator with adversarial length/depth gates"
+
+[entrypoints]
+source = "fmx_msgpack.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

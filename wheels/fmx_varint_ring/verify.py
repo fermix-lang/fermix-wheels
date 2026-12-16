@@ -34,7 +34,7 @@ static void check_zigzag_i64(VarintRing *r, int64_t val, uint64_t expected_len) 
     assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_i64(r);
     assert(dec.is_ok && dec.u.ok == val);
-    assert(ring_len(*r) == 0);
+    assert(ring_len(r) == 0);
 }
 
 static void check_u64(VarintRing *r, uint64_t val, uint64_t expected_len) {
@@ -42,7 +42,7 @@ static void check_u64(VarintRing *r, uint64_t val, uint64_t expected_len) {
     assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_u64(r);
     assert(dec.is_ok && dec.u.ok == val);
-    assert(ring_len(*r) == 0);
+    assert(ring_len(r) == 0);
 }
 
 static void check_u32(VarintRing *r, uint32_t val, uint64_t expected_len) {
@@ -50,12 +50,12 @@ static void check_u32(VarintRing *r, uint32_t val, uint64_t expected_len) {
     assert(enc.is_ok && enc.u.ok == expected_len);
     auto dec = varint_decode_u32(r);
     assert(dec.is_ok && dec.u.ok == val);
-    assert(ring_len(*r) == 0);
+    assert(ring_len(r) == 0);
 }
 
 int main(void) {
     VarintRing r = ring_new();
-    assert(ring_len(r) == 0 && ring_free(r) == 64);
+    assert(ring_len(&r) == 0 && ring_free(&r) == 64);
 
     // 1. 0, 1, -1 ZigZag roundtrip
     assert(zigzag_encode_i64(0) == 0ULL);
@@ -77,14 +77,14 @@ int main(void) {
     auto enc_max = varint_encode_u64(&r, UINT64_MAX);
     assert(enc_max.is_ok && enc_max.u.ok == 10);
     for (uint64_t i = 0; i < 9; i++) {
-        auto pk = ring_peek_at(r, i);
+        auto pk = ring_peek_at(&r, i);
         assert(pk.is_ok && pk.u.ok == 0xFF);
     }
-    auto pk9 = ring_peek_at(r, 9);
+    auto pk9 = ring_peek_at(&r, 9);
     assert(pk9.is_ok && pk9.u.ok == 0x01);
     auto dec_max = varint_decode_u64(&r);
     assert(dec_max.is_ok && dec_max.u.ok == UINT64_MAX);
-    assert(ring_len(r) == 0);
+    assert(ring_len(&r) == 0);
 
     // 5. Overlong >10-byte Varint (11 bytes with MSB set -> Overlong)
     ring_clear(&r);
@@ -109,7 +109,7 @@ int main(void) {
     assert(ring_push_byte(&r, 0xAC).is_ok);
     auto tr = varint_decode_u64(&r);
     assert(!tr.is_ok && tr.u.err == CodecErr_Truncated);
-    assert(ring_len(r) == 1);
+    assert(ring_len(&r) == 1);
     assert(ring_push_byte(&r, 0x02).is_ok);
     auto ok_300 = varint_decode_u64(&r);
     assert(ok_300.is_ok && ok_300.u.ok == 300ULL);
@@ -131,16 +131,16 @@ int main(void) {
         auto pb = ring_push_byte(&r, (uint8_t)i);
         assert(pb.is_ok && pb.u.ok == i + 1);
     }
-    assert(ring_free(r) == 0);
+    assert(ring_free(&r) == 0);
     auto full_b = ring_push_byte(&r, 0x99);
     assert(!full_b.is_ok && full_b.u.err == CodecErr_Full);
     for (int i = 0; i < 5; i++) {
         assert(ring_pop_byte(&r).is_ok);
     }
-    assert(ring_free(r) == 5);
+    assert(ring_free(&r) == 5);
     auto full_v = varint_encode_u64(&r, UINT64_MAX);
     assert(!full_v.is_ok && full_v.u.err == CodecErr_Full);
-    assert(ring_len(r) == 59);
+    assert(ring_len(&r) == 59);
 
     // 10. Multi-wraparound push/pop cycles across CAP=64 boundary
     ring_clear(&r);
@@ -157,20 +157,20 @@ int main(void) {
         assert(ring_push_byte(&r, 0xAA).is_ok);
         assert(ring_pop_byte(&r).is_ok);
     }
-    assert(r.head == 53 && r.tail == 53 && ring_len(r) == 0);
+    assert(r.head == 53 && r.tail == 53 && ring_len(&r) == 0);
     assert(varint_encode_u64(&r, UINT64_MAX).is_ok);
     assert(varint_encode_i64(&r, INT64_MIN).is_ok);
     assert(varint_encode_u32(&r, UINT32_MAX).is_ok);
     assert(varint_encode_i64(&r, -4242424242LL).is_ok);
     assert(ring_push_byte(&r, 0x5A).is_ok);
-    assert(ring_len(r) == 31);
+    assert(ring_len(&r) == 31);
 
     assert(varint_decode_u64(&r).u.ok == UINT64_MAX);
     assert(varint_decode_i64(&r).u.ok == INT64_MIN);
     assert(varint_decode_u32(&r).u.ok == UINT32_MAX);
     assert(varint_decode_i64(&r).u.ok == -4242424242LL);
     assert(ring_pop_byte(&r).u.ok == 0x5A);
-    assert(ring_len(r) == 0);
+    assert(ring_len(&r) == 0);
 
     // 12. u32 / u8 boundary values (127, 128, 16383, 16384, u32::MAX, u32 overflow)
     check_u32(&r, 0U, 1);

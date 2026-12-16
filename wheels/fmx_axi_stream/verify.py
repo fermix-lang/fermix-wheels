@@ -57,11 +57,11 @@ int main(void) {
     assert(hdr.beat_count == 3);
     assert(hdr.tid == 3 && hdr.tdest == 7 && hdr.tuser == 0x1234);
 
-    assert(axis_beat_is_valid(beats[0]) == 1 && axis_beat_is_last(beats[0]) == 0);
+    assert(axis_beat_is_valid(&beats[0]) == 1 && axis_beat_is_last(&beats[0]) == 0);
     assert(beats[0].tkeep == 0xFF);
-    assert(axis_beat_is_valid(beats[1]) == 1 && axis_beat_is_last(beats[1]) == 0);
+    assert(axis_beat_is_valid(&beats[1]) == 1 && axis_beat_is_last(&beats[1]) == 0);
     assert(beats[1].tkeep == 0xFF);
-    assert(axis_beat_is_valid(beats[2]) == 1 && axis_beat_is_last(beats[2]) == 1);
+    assert(axis_beat_is_valid(&beats[2]) == 1 && axis_beat_is_last(&beats[2]) == 1);
     assert(beats[2].tkeep == 0x07);
 
     uint8_t unpacked[32] = {0};
@@ -93,15 +93,15 @@ int main(void) {
     // 5. Bounded AxisFifo32 push/pop/full/drain_frame
     AxisFifo32 fifo;
     axis_fifo_init(&fifo);
-    assert(axis_fifo_len(fifo) == 0);
-    assert(axis_fifo_free(fifo) == 32);
+    assert(axis_fifo_len(&fifo) == 0);
+    assert(axis_fifo_free(&fifo) == 32);
     for (int i = 0; i < 3; ++i) {
         assert(axis_fifo_push(&fifo, beats[i]) == 0);
     }
-    assert(axis_fifo_len(fifo) == 3);
+    assert(axis_fifo_len(&fifo) == 3);
     AxisBeat64 drained[8];
     assert(axis_fifo_drain_frame(&fifo, drained, 8) == 3);
-    assert(axis_fifo_len(fifo) == 0);
+    assert(axis_fifo_len(&fifo) == 0);
     assert(axis_unpack_frame(drained, 3, unpacked, 32, &out_len) == 3);
     assert(out_len == 19 && memcmp(payload, unpacked, 19) == 0);
 
@@ -116,15 +116,15 @@ int main(void) {
     AxisSkidBuf sb;
     axis_skid_init(&sb);
     AxisBeat64 out_b = {0};
-    assert(axis_skid_in_ready(sb) == 1 && axis_skid_out_valid(sb) == 0);
+    assert(axis_skid_in_ready(&sb) == 1 && axis_skid_out_valid(&sb) == 0);
 
     // Cycle 1: push beat 0 while downstream stalled (out_ready=0) -> accepted into out_reg
     assert(axis_skid_step(&sb, 1, beats[0], 0, &out_b) == 1);
-    assert(axis_skid_in_ready(sb) == 1 && axis_skid_out_valid(sb) == 1);
+    assert(axis_skid_in_ready(&sb) == 1 && axis_skid_out_valid(&sb) == 1);
 
     // Cycle 2: push beat 1 while still stalled -> accepted into skid_reg, now in_ready=0
     assert(axis_skid_step(&sb, 1, beats[1], 0, &out_b) == 1);
-    assert(axis_skid_in_ready(sb) == 0 && axis_skid_out_valid(sb) == 1);
+    assert(axis_skid_in_ready(&sb) == 0 && axis_skid_out_valid(&sb) == 1);
 
     // Cycle 3: push beat 2 while full & stalled -> rejected (res=0)
     assert(axis_skid_step(&sb, 1, beats[2], 0, &out_b) == 0);
@@ -132,7 +132,7 @@ int main(void) {
     // Cycle 4: downstream ready (out_ready=1) -> emits beat 0, promotes beat 1 to out_reg
     assert(axis_skid_step(&sb, 0, beats[2], 1, &out_b) == 2);
     assert(out_b.tdata == beats[0].tdata);
-    assert(axis_skid_in_ready(sb) == 1 && axis_skid_out_valid(sb) == 1);
+    assert(axis_skid_in_ready(&sb) == 1 && axis_skid_out_valid(&sb) == 1);
 
     // Cycle 5: simultaneous emit beat 1 + accept beat 2 -> res == 3
     assert(axis_skid_step(&sb, 1, beats[2], 1, &out_b) == 3);
@@ -140,8 +140,8 @@ int main(void) {
 
     // Cycle 6: emit beat 2
     assert(axis_skid_step(&sb, 0, beats[2], 1, &out_b) == 2);
-    assert(out_b.tdata == beats[2].tdata && axis_beat_is_last(out_b) == 1);
-    assert(axis_skid_out_valid(sb) == 0);
+    assert(out_b.tdata == beats[2].tdata && axis_beat_is_last(&out_b) == 1);
+    assert(axis_skid_out_valid(&sb) == 0);
 
     printf(
         "[fmx_axi_stream] PASS: @packed 15B/11B structs, TKEEP/TLAST frame codec, "
