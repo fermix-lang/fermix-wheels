@@ -1,0 +1,289 @@
+module fmx_protobuf_wire;
+
+// Pure-Fermix zero-alloc freestanding Protobuf wire-format codec & validator.
+// Zero raw(FFI), zero extern "C", zero heap, @no_recursion, bounded loops.
+// Covers base-128 Varint (<=10 bytes, 10th-byte overflow/overlong gates),
+// ZigZag i64, field tag validation, and bounded message scanning with
+// explicit cursor guards for BCE-friendly indexing.
+
+const FIELD_NUM_MAX: u64 = 536870911;
+const WIRE_VARINT: u8 = 0;
+const WIRE_FIXED64: u8 = 1;
+const WIRE_LEN: u8 = 2;
+const WIRE_FIXED32: u8 = 5;
+
+pub enum PbErr {
+    Ok,
+    Truncated,
+    OverlongVarint,
+    VarintOverflow,
+    InvalidWireType,
+    InvalidFieldNumber,
+    LengthOverflow,
+    UnsupportedGroup,
+    StepBudgetExceeded,
+}
+
+pub frozen struct PbVarint {
+    value: u64,
+    len: u32,
+    err: PbErr,
+}
+
+pub frozen struct PbTag {
+    field_num: u32,
+    wire_type: u8,
+    len: u32,
+    err: PbErr,
+}
+
+pub frozen struct PbMessageSummary {
+    fields: u32,
+    consumed: u32,
+    max_field: u32,
+    err: PbErr,
+}
+
+@flatten
+fn pb_wire_supported(wt: u8) -> bool {
+    return wt == WIRE_VARINT || wt == WIRE_FIXED64 || wt == WIRE_LEN || wt == WIRE_FIXED32;
+}
+
+@no_recursion
+export "C" fn pb_zigzag_encode_i64(n: i64) -> u64 {
+    let un: u64 = n as u64;
+    var sign_mask: u64 = 0 as u64;
+    if n < 0 {
+        sign_mask = 0xFFFFFFFFFFFFFFFF as u64;
+    }
+    return (un << (1 as u64)) ^ sign_mask;
+}
+
+@no_recursion
+export "C" fn pb_zigzag_decode_i64(u: u64) -> i64 {
+    let half: u64 = u >> (1 as u64);
+    let low_bit: u64 = u & (1 as u64);
+    let sign_mask: u64 = (0 as u64) - low_bit;
+    return (half ^ sign_mask) as i64;
+}
+
+@no_recursion
+export "C" fn pb_varint_decode(buf: [u8], offset: u32) -> PbVarint {
+    var out: PbVarint = @zeroed();
+    let total: u32 = buf.len as u32;
+    if offset >= total {
+        out.err = PbErr.Truncated;
+        return out;
+    }
+
+    var pos: u32 = offset;
+    var acc: u64 = 0;
+    var shift: u32 = 0;
+    var idx: u32 = 0;
+    loop(max = 10) {
+        if idx >= 10 {
+            out.err = PbErr.OverlongVarint;
+            return out;
+        }
+        if pos >= total {
+            out.err = PbErr.Truncated;
+            return out;
+        }
+        let b: u8 = buf[pos];
+        let cont: u8 = b & 0x80;
+        if idx == 9 {
+            if cont != 0 {
+                out.err = PbErr.OverlongVarint;
+                return out;
+            }
+            if b > 0x01 {
+                out.err = PbErr.VarintOverflow;
+                return out;
+            }
+        }
+        let payload: u64 = (b & 0x7F) as u64;
+        acc = acc | (payload << shift);
+        pos = pos + 1;
+        if cont == 0 {
+            out.value = acc;
+            out.len = pos - offset;
+            out.err = PbErr.Ok;
+            return out;
+        }
+        shift = shift + 7;
+        idx = idx + 1;
+    }
+
+    out.err = PbErr.OverlongVarint;
+    return out;
+}
+
+@no_recursion
+export "C" fn pb_varint_encode_u64(inout out: [u8], val: u64) -> u32 ! PbErr {
+    let total: u32 = out.len as u32;
+    var v: u64 = val;
+    var pos: u32 = 0;
+    var idx: u32 = 0;
+    loop(max = 10) {
+        if pos >= total {
+            fail PbErr.Truncated;
+        }
+        if v >= (128 as u64) {
+            out[pos] = ((v & (0x7F as u64)) | (0x80 as u64)) as u8;
+            v = v >> (7 as u64);
+            pos = pos + 1;
+            idx = idx + 1;
+        } else {
+            out[pos] = (v & (0x7F as u64)) as u8;
+            pos = pos + 1;
+            return pos;
+        }
+    }
+    fail PbErr.OverlongVarint;
+}
+
+@no_recursion
+export "C" fn pb_encoded_len_u64(val: u64) -> u32 {
+    var v: u64 = val;
+    var n: u32 = 1;
+    while v >= (128 as u64) {
+        v = v >> (7 as u64);
+        n = n + 1;
+    }
+    return n;
+}
+
+@no_recursion
+export "C" fn pb_tag_decode(buf: [u8], offset: u32) -> PbTag {
+    var out: PbTag = @zeroed();
+    let v: PbVarint = pb_varint_decode(buf, offset);
+    if v.err != PbErr.Ok {
+        out.err = v.err;
+        return out;
+    }
+
+    let raw_tag: u64 = v.value;
+    let wt_u64: u64 = raw_tag & (7 as u64);
+    let field_u64: u64 = raw_tag >> (3 as u64);
+    if wt_u64 > 7 {
+        out.err = PbErr.InvalidWireType;
+        return out;
+    }
+    let wt: u8 = wt_u64 as u8;
+    if wt == 3 || wt == 4 {
+        out.err = PbErr.UnsupportedGroup;
+        return out;
+    }
+    if !pb_wire_supported(wt) {
+        out.err = PbErr.InvalidWireType;
+        return out;
+    }
+    if field_u64 == 0 || field_u64 > FIELD_NUM_MAX {
+        out.err = PbErr.InvalidFieldNumber;
+        return out;
+    }
+
+    out.field_num = field_u64 as u32;
+    out.wire_type = wt;
+    out.len = v.len;
+    out.err = PbErr.Ok;
+    return out;
+}
+
+@no_recursion
+export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
+    var sum: PbMessageSummary = @zeroed();
+    let total: u32 = buf.len as u32;
+    var pos: u32 = 0;
+    var fields: u32 = 0;
+    var max_field: u32 = 0;
+
+    loop(max = 256) {
+        if pos >= total {
+            sum.fields = fields;
+            sum.consumed = pos;
+            sum.max_field = max_field;
+            sum.err = PbErr.Ok;
+            return sum;
+        }
+        if fields >= 256 {
+            sum.fields = fields;
+            sum.consumed = pos;
+            sum.max_field = max_field;
+            sum.err = PbErr.StepBudgetExceeded;
+            return sum;
+        }
+
+        let tag: PbTag = pb_tag_decode(buf, pos);
+        if tag.err != PbErr.Ok {
+            sum.fields = fields;
+            sum.consumed = pos;
+            sum.max_field = max_field;
+            sum.err = tag.err;
+            return sum;
+        }
+        pos = pos + tag.len;
+
+        let wt: u8 = tag.wire_type;
+        if wt == WIRE_VARINT {
+            let v: PbVarint = pb_varint_decode(buf, pos);
+            if v.err != PbErr.Ok {
+                sum.fields = fields;
+                sum.consumed = pos;
+                sum.max_field = max_field;
+                sum.err = v.err;
+                return sum;
+            }
+            pos = pos + v.len;
+        } else if wt == WIRE_FIXED64 {
+            if total - pos < 8 {
+                sum.fields = fields;
+                sum.consumed = pos;
+                sum.max_field = max_field;
+                sum.err = PbErr.Truncated;
+                return sum;
+            }
+            pos = pos + 8;
+        } else if wt == WIRE_FIXED32 {
+            if total - pos < 4 {
+                sum.fields = fields;
+                sum.consumed = pos;
+                sum.max_field = max_field;
+                sum.err = PbErr.Truncated;
+                return sum;
+            }
+            pos = pos + 4;
+        } else {
+            // Length-delimited: Varint length + payload bounds.
+            let lv: PbVarint = pb_varint_decode(buf, pos);
+            if lv.err != PbErr.Ok {
+                sum.fields = fields;
+                sum.consumed = pos;
+                sum.max_field = max_field;
+                sum.err = lv.err;
+                return sum;
+            }
+            let after_len: u32 = pos + lv.len;
+            let rem: u32 = total - after_len;
+            if lv.value > (rem as u64) {
+                sum.fields = fields;
+                sum.consumed = after_len;
+                sum.max_field = max_field;
+                sum.err = PbErr.LengthOverflow;
+                return sum;
+            }
+            pos = after_len + (lv.value as u32);
+        }
+
+        fields = fields + 1;
+        if tag.field_num > max_field {
+            max_field = tag.field_num;
+        }
+    }
+
+    sum.fields = fields;
+    sum.consumed = pos;
+    sum.max_field = max_field;
+    sum.err = PbErr.StepBudgetExceeded;
+    return sum;
+}

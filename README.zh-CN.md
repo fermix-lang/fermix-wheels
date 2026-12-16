@@ -13,7 +13,7 @@
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 
-## 轮子目录（42 个轮子）
+## 轮子目录（45 个轮子）
 
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
@@ -59,6 +59,9 @@
 | [`wheels/fmx_dsp_filter`](wheels/fmx_dsp_filter/) | FPGA / DSP 信号处理 | 裸机 HLS 兼容 Q15/Q31 定点 FIR 与直接 I 型 IIR 二阶节（Biquad）滤波内核（`dsp_fir_q15_*`、`dsp_fir_q31_*`、`dsp_biquad_q15_*`、`dsp_biquad_q31_*`），采用 `@sat_mul`/`@sat_add`/`@sat_clamp` 与有界 `loop(max = N)` | `fermix check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（冲激/阶跃响应、饱和钳位与 `post_shift` 门禁） |
 | [`wheels/fmx_axi_stream`](wheels/fmx_axi_stream/) | FPGA / 互连总线 | 裸机 HLS 兼容 AMBA 4 AXI4-Stream `@packed frozen struct` 拍/帧封装（`AxisBeat64` 15B、`AxisFrameHeader` 11B）、TLAST/TKEEP 字节掩码打包、有界零堆 `AxisFifo32` 与双寄存器 `AxisSkidBuf` 反压流水 | `fermix check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`@packed` 布局、帧往返、FIFO 溢出与 Skid Buffer 周期门禁） |
 | [`wheels/fmx_pid_fixed`](wheels/fmx_pid_fixed/) | FPGA / 实时控制 | 裸机 HLS 兼容饱和抗积分饱和 Q16.16 定点 PID 控制器（`pid_q16_*`），支持条件积分抗饱和、测量值微分（防设定值阶跃微分冲击）、无扰动 MANUAL<->AUTO 切换与有界批量步进 | `fermix check`、`emit --lib`、裸机 C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（零微分冲击、抗饱和、无扰切换与闭环收敛门禁） |
+| [`wheels/fmx_protobuf_wire`](wheels/fmx_protobuf_wire/) | 协议 / 二进制 | 纯 Fermix 裸机 Protobuf 线缆格式 Varint/ZigZag/Tag/消息校验器，含 10 字节溢出门禁与有界字段扫描 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（Varint/ZigZag/Tag 向量 + 9 项截断/溢出对抗门禁） |
+| [`wheels/fmx_msgpack`](wheels/fmx_msgpack/) | 协议 / 二进制 | 纯 Fermix 裸机 MessagePack 大端解码器与 16 层迭代有界容器校验器，含 0xC1/长度/深度门禁 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（官方 map/array 向量 + 10 项长度/深度对抗门禁） |
+| [`wheels/fmx_bloom_filter`](wheels/fmx_bloom_filter/) | 集合 / 数据结构 | 纯 Fermix 裸机切片型布隆过滤器，FNV-1a + splitmix64 双重哈希、`k` 限 1..8，含并集与位计数辅助 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（哈希/插入/查询/并集 + k/空/尺寸/金丝雀门禁） |
 
 ## FMXPKG 标准化打包与索引
 

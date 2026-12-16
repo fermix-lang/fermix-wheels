@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_msgpack"
+category = "protocols"
+entry = "fmx_msgpack.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding MessagePack big-endian decoder and bounded iterative container validator with adversarial length/depth gates"
+abi_header = "lib"

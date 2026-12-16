@@ -10,10 +10,6 @@ module fmx_resp;
 //   *Array      (*<count>\r\n... including nested arrays and *-1\r\n Null Array)
 //
 // Zero `raw(FFI)` blocks, zero `extern "C"` declarations, zero `using(FFI)`.
-// Note: Once Subagent 1/2 unify `import` resolution and fix `std/collections.fmx`
-// (`E1006` raw-block tail expression bug + `bindgen-rust` non-exported fn filter +
-// resilient VWT field Drop), the internal buffers can also swap to `VecI64`/`SafeString`
-// without changing the resilient ABI.
 
 enum ParseErr {
     Incomplete(i64),
@@ -62,7 +58,8 @@ pub frozen struct RespParser {
     tok_depth: [i64; 256],
 }
 
-fn token_kind(tok: RespToken) -> i64 {
+@flatten
+fn token_kind(in tok: RespToken) -> i64 {
     return match tok {
         RespToken.SimpleString(off, slen) => 1 + (off - off) + (slen - slen),
         RespToken.Error(off, slen) => 2 + (off - off) + (slen - slen),
@@ -242,7 +239,7 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
         var idx: i64 = 0;
         while idx < count {
             let elem: RespToken = parse_frame_at(inout p, cur_depth + 1)?;
-            p.last_token_kind = token_kind(elem);
+            p.last_token_kind = token_kind(in elem);
             idx = idx + 1;
         }
         return RespToken.Array(count);
@@ -251,7 +248,8 @@ fn parse_frame_at(inout p: RespParser, cur_depth: i64) -> RespToken ! ParseErr {
     fail ParseErr.InvalidPrefix(p.cursor);
 }
 
-fn token_to_info(tok: RespToken) -> RespTokenInfo {
+@flatten
+fn token_to_info(in tok: RespToken) -> RespTokenInfo {
     return match tok {
         RespToken.SimpleString(off, slen) => RespTokenInfo.{
             kind: 1,
@@ -319,7 +317,8 @@ fn token_to_info(tok: RespToken) -> RespTokenInfo {
     };
 }
 
-fn err_to_info(e: ParseErr) -> RespTokenInfo {
+@flatten
+fn err_to_info(in e: ParseErr) -> RespTokenInfo {
     return match e {
         ParseErr.Incomplete(pos) => RespTokenInfo.{
             kind: 0,
@@ -382,7 +381,7 @@ fn parse_top_level(inout p: RespParser) -> RespTokenInfo ! ParseErr {
     let tok: RespToken = parse_frame_at(inout p, 0)?;
     p.frames_parsed = p.frames_parsed + 1;
     p.depth = 0;
-    return token_to_info(tok);
+    return token_to_info(in tok);
 }
 
 export "C" fn resp_parser_reset(inout p: RespParser) {
@@ -406,7 +405,7 @@ export "C" fn resp_parser_feed_byte(inout p: RespParser, byte_val: i64) -> i64 {
 export "C" fn resp_parser_parse_frame(inout p: RespParser) -> RespTokenInfo {
     let saved_cursor: i64 = p.cursor;
     let saved_tokens: i64 = p.token_count;
-    let res: RespTokenInfo = parse_top_level(inout p) catch e => err_to_info(e);
+    let res: RespTokenInfo = parse_top_level(inout p) catch e => err_to_info(in e);
     if res.err_code != 0 {
         p.cursor = saved_cursor;
         p.token_count = saved_tokens;

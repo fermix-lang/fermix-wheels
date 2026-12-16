@@ -17,7 +17,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 
-## Wheel Catalog (42 Wheels)
+## Wheel Catalog (45 Wheels)
 
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
@@ -63,6 +63,9 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_dsp_filter`](wheels/fmx_dsp_filter/) | FPGA / DSP | Freestanding HLS-compatible Q15/Q31 fixed-point FIR & Direct Form I IIR biquad filter kernels (`dsp_fir_q15_*`, `dsp_fir_q31_*`, `dsp_biquad_q15_*`, `dsp_biquad_q31_*`) using `@sat_mul`/`@sat_add`/`@sat_clamp` and bounded `loop(max = N)` | `fermix check`, `emit --lib`, freestanding C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (impulse/step, saturation & `post_shift` gates) |
 | [`wheels/fmx_axi_stream`](wheels/fmx_axi_stream/) | FPGA / Interconnect | Freestanding HLS-compatible AMBA 4 AXI4-Stream `@packed frozen struct` beat/frame codec (`AxisBeat64` 15B, `AxisFrameHeader` 11B), TLAST/TKEEP packing, bounded `AxisFifo32`, and 2-register `AxisSkidBuf` backpressure pipeline | `fermix check`, `emit --lib`, freestanding C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (`@packed` layout, frame round-trip, FIFO drop & skid-buffer cycle gates) |
 | [`wheels/fmx_pid_fixed`](wheels/fmx_pid_fixed/) | FPGA / Control | Freestanding HLS-compatible saturating anti-windup Q16.16 fixed-point PID controller (`pid_q16_*`) with conditional integration, derivative-on-measurement, bump-less MANUAL<->AUTO switching, and bounded batch stepping | `fermix check`, `emit --lib`, freestanding C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (zero derivative kick, anti-windup, bumpless switch & closed-loop convergence) |
+| [`wheels/fmx_protobuf_wire`](wheels/fmx_protobuf_wire/) | Protocols / Binary | Pure-Fermix freestanding Protobuf wire-format Varint/ZigZag/tag/message validator with 10-byte overflow gates and bounded field scanning | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (Varint/ZigZag/tag vectors + 9 adversarial truncation/overflow gates) |
+| [`wheels/fmx_msgpack`](wheels/fmx_msgpack/) | Protocols / Binary | Pure-Fermix freestanding MessagePack big-endian decoder and iterative 16-level bounded container validator with 0xC1/length/depth gates | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (official map/array vectors + 10 adversarial length/depth gates) |
+| [`wheels/fmx_bloom_filter`](wheels/fmx_bloom_filter/) | Collections / Data Structures | Pure-Fermix freestanding slice-backed Bloom filter with FNV-1a + splitmix64 double hashing, `k` in 1..8, and union/popcount helpers | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (hash/insert/query/union + k/empty/size/canary gates) |
 
 ## FMXPKG Registry Packaging
 

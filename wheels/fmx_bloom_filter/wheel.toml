@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_bloom_filter"
+category = "collections"
+entry = "fmx_bloom_filter.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding slice-backed Bloom filter with FNV-1a/splitmix64 double hashing and bounded k/bit-window gates"
+abi_header = "lib"

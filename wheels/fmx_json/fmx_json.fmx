@@ -60,14 +60,17 @@ pub frozen struct JsonScanner {
     err_pos: i64,
 }
 
+@flatten
 fn is_ws(b: i64) -> bool {
     return b == 32 || b == 9 || b == 10 || b == 13;
 }
 
+@flatten
 fn is_digit(b: i64) -> bool {
     return b >= 48 && b <= 57;
 }
 
+@flatten
 fn is_hex(b: i64) -> bool {
     if b >= 48 && b <= 57 {
         return true;
@@ -537,7 +540,7 @@ export "C" fn json_finish(inout st: JsonScanner) -> i64 {
     }
 }
 
-export "C" fn json_summary(st: JsonScanner) -> JsonSummary {
+export "C" fn json_summary(in st: JsonScanner) -> JsonSummary {
     var ok_val: i64 = 0;
     if st.err_code == 0 {
         ok_val = 1;
