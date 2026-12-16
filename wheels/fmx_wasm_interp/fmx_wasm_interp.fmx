@@ -1,0 +1,1193 @@
+module fmx_wasm_interp;
+
+// Pure-Fermix zero-alloc WebAssembly MVP subset decoder + stack interpreter.
+// Validates magic/version, section order/bounds, LEB128 encodings, type/function/
+// export/code sections and function local declarations. Executes no-arg
+// functions with i32/i64 stack arithmetic, comparisons, locals, select,
+// block/loop/if/else/end/br/br_if/return with strict stack overflow, underflow,
+// division-by-zero and signed-overflow traps.
+
+pub const W_OK: i64 = 0;
+pub const W_ERR_EOF: i64 = -1;
+pub const W_ERR_MAGIC: i64 = -2;
+pub const W_ERR_SECTION: i64 = -3;
+pub const W_ERR_BOUNDS: i64 = -4;
+pub const W_ERR_LEB: i64 = -5;
+pub const W_ERR_TYPE: i64 = -6;
+pub const W_ERR_INDEX: i64 = -7;
+pub const W_ERR_BODY: i64 = -8;
+pub const W_ERR_EXPORT: i64 = -9;
+pub const W_TRAP_STACK_OVERFLOW: i64 = -20;
+pub const W_TRAP_STACK_UNDERFLOW: i64 = -21;
+pub const W_TRAP_DIV_ZERO: i64 = -22;
+pub const W_TRAP_INT_OVERFLOW: i64 = -23;
+pub const W_TRAP_BAD_OPCODE: i64 = -24;
+pub const W_TRAP_BAD_INDEX: i64 = -25;
+pub const W_TRAP_CONTROL: i64 = -26;
+pub const W_TRAP_UNREACHABLE: i64 = -27;
+pub const W_TRAP_BAD_FUNC: i64 = -28;
+pub const W_TRAP_BAD_TYPE: i64 = -29;
+
+pub frozen struct WasmState {
+    stack: [i64; 64],
+    sp: u32,
+    locals: [i64; 32],
+    nlocals: u32,
+    ctrl_kind: [u8; 16],
+    ctrl_height: [u32; 16],
+    ctrl_start: [u32; 16],
+    ctrl_sp: u32,
+    pc: u32,
+    trap: i64,
+}
+
+@no_recursion
+fn read_u32_leb(code: [u8], inout pos: u32) -> i64 {
+    var result: u64 = 0;
+    var shift: u32 = 0;
+    var count: u32 = 0;
+    while count < 5 {
+        if pos >= code.len as u32 {
+            return -1;
+        }
+        let b: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        let low: u64 = (b & 127) as u64;
+        if shift == 28 && (b & 240) != 0 {
+            return -1;
+        }
+        result = result | (low << shift);
+        if (b & 128) == 0 {
+            if result > 4294967295 {
+                return -1;
+            }
+            return result as i64;
+        }
+        shift = shift + 7;
+        count = count + 1;
+    }
+    return -1;
+}
+
+@no_recursion
+fn read_i32_leb(code: [u8], inout pos: u32) -> i64 {
+    var result: u64 = 0;
+    var shift: u32 = 0;
+    var count: u32 = 0;
+    var last: u32 = 0;
+    var done: bool = false;
+    while !done {
+        if count >= 5 || pos >= code.len as u32 {
+            return -1;
+        }
+        let b: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        last = b;
+        result = result | (((b & 127) as u64) << shift);
+        if (b & 128) == 0 {
+            done = true;
+        } else {
+            shift = shift + 7;
+            count = count + 1;
+        }
+    }
+    if shift == 28 {
+        let rem: u32 = last & 127;
+        if (rem & 8) != 0 {
+            if (rem & 112) != 112 {
+                return -1;
+            }
+        } else {
+            if (rem & 112) != 0 {
+                return -1;
+            }
+        }
+    }
+    if shift < 28 {
+        let total_bits: u32 = shift + 7;
+        let sign_bit: u64 = (result >> (total_bits - 1)) & 1;
+        if sign_bit != 0 {
+            let pw: u64 = (1 as u64) << total_bits;
+            return (result as i64) - (pw as i64);
+        }
+        return result as i64;
+    }
+    let lo: u64 = result & 4294967295;
+    if (lo & 2147483648) != 0 {
+        return (lo as i64) - 4294967296;
+    }
+    return lo as i64;
+}
+
+@no_recursion
+fn read_i64_leb(code: [u8], inout pos: u32) -> i64 {
+    var result: u64 = 0;
+    var shift: u32 = 0;
+    var count: u32 = 0;
+    var done: bool = false;
+    while !done {
+        if count >= 10 || pos >= code.len as u32 {
+            return -1;
+        }
+        let b: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        if shift < 64 {
+            result = result | (((b & 127) as u64) << shift);
+        }
+        if (b & 128) == 0 {
+            if shift == 63 {
+                let rem: u32 = b & 127;
+                if rem != 0 && rem != 127 {
+                    return -1;
+                }
+            }
+            done = true;
+        } else {
+            shift = shift + 7;
+            count = count + 1;
+        }
+    }
+    if shift < 63 {
+        let total_bits: u32 = shift + 7;
+        let sign_bit: u64 = (result >> (total_bits - 1)) & 1;
+        if sign_bit != 0 {
+            let pw: u64 = (1 as u64) << total_bits;
+            return (result as i64) - (pw as i64);
+        }
+    }
+    return result as i64;
+}
+
+@no_recursion
+fn skip_imm(code: [u8], pos_in: u32, op: u32) -> i64 {
+    var pos: u32 = pos_in;
+    if op == 2 || op == 3 || op == 4 {
+        if pos >= code.len as u32 {
+            return -1;
+        }
+        return (pos + 1) as i64;
+    }
+    if op == 12 || op == 13 || op == 16 || op == 32 || op == 33 || op == 34 {
+        if read_u32_leb(code, inout pos) < 0 {
+            return -1;
+        }
+        return pos as i64;
+    }
+    if op == 65 {
+        let old: u32 = pos;
+        let v32: i64 = read_i32_leb(code, inout pos);
+        if v32 == 0 && pos == old {
+            return -1;
+        }
+        if pos == old {
+            return -1;
+        }
+        return pos as i64;
+    }
+    if op == 66 {
+        let old: u32 = pos;
+        let v64: i64 = read_i64_leb(code, inout pos);
+        if v64 == 0 && pos == old {
+            return -1;
+        }
+        if pos == old {
+            return -1;
+        }
+        return pos as i64;
+    }
+    return pos as i64;
+}
+
+@no_recursion
+fn scan_matching_end(code: [u8], body_end: u32, start: u32) -> i64 {
+    var pos: u32 = start;
+    var depth: u32 = 1;
+    while pos < body_end {
+        let op: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        if op == 2 || op == 3 || op == 4 {
+            depth = depth + 1;
+        } else if op == 11 {
+            depth = depth - 1;
+            if depth == 0 {
+                return pos as i64;
+            }
+        }
+        let np: i64 = skip_imm(code, pos, op);
+        if np < 0 {
+            return -1;
+        }
+        pos = np as u32;
+    }
+    return -1;
+}
+
+@no_recursion
+fn scan_find_else(code: [u8], body_end: u32, start: u32) -> i64 {
+    var pos: u32 = start;
+    var depth: u32 = 1;
+    while pos < body_end {
+        let op: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        if op == 2 || op == 3 || op == 4 {
+            depth = depth + 1;
+        } else if op == 5 {
+            if depth == 1 {
+                return pos as i64;
+            }
+        } else if op == 11 {
+            depth = depth - 1;
+            if depth == 0 {
+                return -1;
+            }
+        }
+        let np: i64 = skip_imm(code, pos, op);
+        if np < 0 {
+            return -1;
+        }
+        pos = np as u32;
+    }
+    return -1;
+}
+
+@no_recursion
+fn validate_valtype(vt: u32) -> bool {
+    return vt == 0x7F || vt == 0x7E;
+}
+
+@no_recursion
+fn skip_uleb_in_section(code: [u8], inout pos: u32, sec_end: u32) -> bool {
+    let v: i64 = read_u32_leb(code, inout pos);
+    if v < 0 {
+        return false;
+    }
+    return pos <= sec_end;
+}
+
+@no_recursion
+export "C" fn wasm_validate(code: [u8]) -> i64 {
+    if code.len < 8 {
+        return W_ERR_EOF;
+    }
+    if code[0] != 0 || code[1] != 97 || code[2] != 115 || code[3] != 109 {
+        return W_ERR_MAGIC;
+    }
+    if code[4] != 1 || code[5] != 0 || code[6] != 0 || code[7] != 0 {
+        return W_ERR_MAGIC;
+    }
+    var pos: u32 = 8;
+    var last_id: u32 = 0;
+    var type_count: u32 = 0;
+    var func_count: u32 = 0;
+    var code_count: u32 = 0;
+    var saw_type: bool = false;
+    var saw_func: bool = false;
+    var saw_code: bool = false;
+
+    while pos < code.len as u32 {
+        let id: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        if id > 11 {
+            return W_ERR_SECTION;
+        }
+        let sz_i: i64 = read_u32_leb(code, inout pos);
+        if sz_i < 0 {
+            return W_ERR_LEB;
+        }
+        let sz: u64 = sz_i as u64;
+        let sec_start: u64 = pos as u64;
+        if sec_start + sz > code.len as u64 {
+            return W_ERR_BOUNDS;
+        }
+        let sec_end: u32 = (sec_start + sz) as u32;
+        if id != 0 {
+            if id == last_id || id < last_id {
+                return W_ERR_SECTION;
+            }
+            last_id = id;
+        }
+
+        if id == 1 {
+            if saw_type {
+                return W_ERR_SECTION;
+            }
+            saw_type = true;
+            let cnt_i: i64 = read_u32_leb(code, inout pos);
+            if cnt_i < 0 || pos > sec_end {
+                return W_ERR_LEB;
+            }
+            type_count = cnt_i as u32;
+            var t: u32 = 0;
+            while t < type_count {
+                if pos >= sec_end || code[pos as usize] != 96 {
+                    return W_ERR_TYPE;
+                }
+                pos = pos + 1;
+                let pcnt_i: i64 = read_u32_leb(code, inout pos);
+                if pcnt_i < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                var p: u32 = 0;
+                while p < pcnt_i as u32 {
+                    if pos >= sec_end {
+                        return W_ERR_BOUNDS;
+                    }
+                    if !validate_valtype(code[pos as usize] as u32) {
+                        return W_ERR_TYPE;
+                    }
+                    pos = pos + 1;
+                    p = p + 1;
+                }
+                let rcnt_i: i64 = read_u32_leb(code, inout pos);
+                if rcnt_i < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                var r: u32 = 0;
+                while r < rcnt_i as u32 {
+                    if pos >= sec_end {
+                        return W_ERR_BOUNDS;
+                    }
+                    if !validate_valtype(code[pos as usize] as u32) {
+                        return W_ERR_TYPE;
+                    }
+                    pos = pos + 1;
+                    r = r + 1;
+                }
+                t = t + 1;
+            }
+            if pos != sec_end {
+                return W_ERR_BOUNDS;
+            }
+        } else if id == 3 {
+            if saw_func || !saw_type {
+                return W_ERR_SECTION;
+            }
+            saw_func = true;
+            let cnt_i: i64 = read_u32_leb(code, inout pos);
+            if cnt_i < 0 || pos > sec_end {
+                return W_ERR_LEB;
+            }
+            func_count = cnt_i as u32;
+            var f: u32 = 0;
+            while f < func_count {
+                let ti: i64 = read_u32_leb(code, inout pos);
+                if ti < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                if ti < 0 || ti as u32 >= type_count {
+                    return W_ERR_TYPE;
+                }
+                f = f + 1;
+            }
+            if pos != sec_end {
+                return W_ERR_BOUNDS;
+            }
+        } else if id == 7 {
+            let cnt_i: i64 = read_u32_leb(code, inout pos);
+            if cnt_i < 0 || pos > sec_end {
+                return W_ERR_LEB;
+            }
+            var e: u32 = 0;
+            while e < cnt_i as u32 {
+                let nlen_i: i64 = read_u32_leb(code, inout pos);
+                if nlen_i < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                if (pos as u64) + (nlen_i as u64) > sec_end as u64 {
+                    return W_ERR_EXPORT;
+                }
+                pos = pos + (nlen_i as u32);
+                if pos >= sec_end {
+                    return W_ERR_EXPORT;
+                }
+                let kind: u32 = code[pos as usize] as u32;
+                pos = pos + 1;
+                if kind > 3 {
+                    return W_ERR_EXPORT;
+                }
+                let idx_i: i64 = read_u32_leb(code, inout pos);
+                if idx_i < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                if kind == 0 && (idx_i as u32) >= func_count {
+                    return W_ERR_INDEX;
+                }
+                e = e + 1;
+            }
+            if pos != sec_end {
+                return W_ERR_BOUNDS;
+            }
+        } else if id == 10 {
+            if saw_code {
+                return W_ERR_SECTION;
+            }
+            if !saw_func {
+                return W_ERR_SECTION;
+            }
+            saw_code = true;
+            let cnt_i: i64 = read_u32_leb(code, inout pos);
+            if cnt_i < 0 || pos > sec_end {
+                return W_ERR_LEB;
+            }
+            code_count = cnt_i as u32;
+            var b: u32 = 0;
+            while b < code_count {
+                let bsz_i: i64 = read_u32_leb(code, inout pos);
+                if bsz_i < 0 || pos > sec_end {
+                    return W_ERR_LEB;
+                }
+                let bsz: u64 = bsz_i as u64;
+                let bstart: u64 = pos as u64;
+                if bstart + bsz > sec_end as u64 {
+                    return W_ERR_BODY;
+                }
+                let bend: u32 = (bstart + bsz) as u32;
+                if bsz == 0 {
+                    return W_ERR_BODY;
+                }
+                let lcnt_i: i64 = read_u32_leb(code, inout pos);
+                if lcnt_i < 0 || pos > bend {
+                    return W_ERR_LEB;
+                }
+                var total_locals: u32 = 0;
+                var g: u32 = 0;
+                while g < lcnt_i as u32 {
+                    let lcount_i: i64 = read_u32_leb(code, inout pos);
+                    if lcount_i < 0 || pos >= bend {
+                        return W_ERR_BODY;
+                    }
+                    let vt: u32 = code[pos as usize] as u32;
+                    pos = pos + 1;
+                    if !validate_valtype(vt) {
+                        return W_ERR_TYPE;
+                    }
+                    if total_locals + (lcount_i as u32) > 32 {
+                        return W_ERR_BODY;
+                    }
+                    total_locals = total_locals + (lcount_i as u32);
+                    g = g + 1;
+                }
+                if pos > bend {
+                    return W_ERR_BODY;
+                }
+                pos = bend;
+                if code[(bend - 1) as usize] != 11 {
+                    return W_ERR_BODY;
+                }
+                b = b + 1;
+            }
+            if pos != sec_end {
+                return W_ERR_BOUNDS;
+            }
+        } else if id == 0 {
+            // Custom section: validate name length within bounds.
+            let nlen_i: i64 = read_u32_leb(code, inout pos);
+            if nlen_i < 0 || pos > sec_end {
+                return W_ERR_LEB;
+            }
+            if (pos as u64) + (nlen_i as u64) > sec_end as u64 {
+                return W_ERR_BOUNDS;
+            }
+            pos = sec_end;
+        } else {
+            pos = sec_end;
+        }
+    }
+    if !saw_func || !saw_code {
+        return W_ERR_SECTION;
+    }
+    if func_count != code_count || func_count == 0 {
+        return W_ERR_INDEX;
+    }
+    return W_OK;
+}
+
+@no_recursion
+fn locate_body(code: [u8], func_index: u32, inout out_start: u32, inout out_size: u32) -> i64 {
+    var pos: u32 = 8;
+    while pos < code.len as u32 {
+        let id: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        let sz_i: i64 = read_u32_leb(code, inout pos);
+        if sz_i < 0 {
+            return W_ERR_LEB;
+        }
+        let sec_end: u32 = pos + (sz_i as u32);
+        if id == 10 {
+            let cnt_i: i64 = read_u32_leb(code, inout pos);
+            if cnt_i < 0 {
+                return W_ERR_LEB;
+            }
+            if func_index >= cnt_i as u32 {
+                return W_TRAP_BAD_FUNC;
+            }
+            var b: u32 = 0;
+            while b < cnt_i as u32 {
+                let bsz_i: i64 = read_u32_leb(code, inout pos);
+                if bsz_i < 0 {
+                    return W_ERR_LEB;
+                }
+                if b == func_index {
+                    out_start = pos;
+                    out_size = bsz_i as u32;
+                    return W_OK;
+                }
+                pos = pos + (bsz_i as u32);
+                b = b + 1;
+            }
+            return W_TRAP_BAD_FUNC;
+        }
+        pos = sec_end;
+    }
+    return W_TRAP_BAD_FUNC;
+}
+
+@no_recursion
+fn mask_u32(v: i64) -> i64 {
+    return v & 4294967295;
+}
+
+@no_recursion
+fn s32_of(v: i64) -> i64 {
+    let u: i64 = v & 4294967295;
+    if (u & 2147483648) != 0 {
+        return u - 4294967296;
+    }
+    return u;
+}
+
+@no_recursion
+fn stack_push(inout st: WasmState, v: i64) -> i64 {
+    if st.sp >= 64 {
+        st.trap = W_TRAP_STACK_OVERFLOW;
+        return W_TRAP_STACK_OVERFLOW;
+    }
+    st.stack[st.sp as usize] = v;
+    st.sp = st.sp + 1;
+    return W_OK;
+}
+
+@no_recursion
+fn stack_pop(inout st: WasmState, inout out_v: i64) -> i64 {
+    if st.sp == 0 {
+        st.trap = W_TRAP_STACK_UNDERFLOW;
+        return W_TRAP_STACK_UNDERFLOW;
+    }
+    st.sp = st.sp - 1;
+    out_v = st.stack[st.sp as usize];
+    return W_OK;
+}
+
+@no_recursion
+fn i32_shr_s(a: i64, b: i64) -> i64 {
+    let sh: u64 = (b as u64) & 31;
+    let ua: u64 = (a as u64) & 4294967295;
+    if sh == 0 {
+        return ua as i64;
+    }
+    let sign: bool = (ua & 2147483648) != 0;
+    var v: u64 = ua;
+    if sign {
+        v = v | 18446744069414584320;
+    }
+    return (v >> sh) & 4294967295;
+}
+
+@no_recursion
+fn i64_shr_s(a: i64, b: i64) -> i64 {
+    let sh: u64 = (b as u64) & 63;
+    let ua: u64 = a as u64;
+    if sh == 0 {
+        return a;
+    }
+    if a >= 0 {
+        return (ua >> sh) as i64;
+    }
+    let allones: u64 = @wrap_sub.[u64](0 as u64, 1 as u64);
+    let fill: u64 = allones << (64 - sh);
+    return ((ua >> sh) | fill) as i64;
+}
+
+@no_recursion
+fn do_branch(inout st: WasmState, code: [u8], body_end: u32, depth: u32) -> i64 {
+    if depth >= st.ctrl_sp {
+        return W_TRAP_CONTROL;
+    }
+    let target: u32 = st.ctrl_sp - 1 - depth;
+    let kind: u32 = st.ctrl_kind[target as usize] as u32;
+    if kind == 2 {
+        st.sp = st.ctrl_height[target as usize];
+        st.ctrl_sp = target + 1;
+        st.pc = st.ctrl_start[target as usize];
+        return W_OK;
+    }
+    let end_pc: i64 = scan_matching_end(code, body_end, st.ctrl_start[target as usize]);
+    if end_pc < 0 {
+        return W_TRAP_CONTROL;
+    }
+    st.sp = st.ctrl_height[target as usize];
+    st.ctrl_sp = target;
+    st.pc = end_pc as u32;
+    return W_OK;
+}
+
+@no_recursion
+export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i64 {
+    let vrc: i64 = wasm_validate(code);
+    if vrc != W_OK {
+        return vrc;
+    }
+    var body_start: u32 = 0;
+    var body_size: u32 = 0;
+    let lrc: i64 = locate_body(code, func_index, inout body_start, inout body_size);
+    if lrc != W_OK {
+        return lrc;
+    }
+    let body_end: u32 = body_start + body_size;
+    var st: WasmState = @zeroed();
+    var pos: u32 = body_start;
+    let lcnt_i: i64 = read_u32_leb(code, inout pos);
+    if lcnt_i < 0 {
+        return W_ERR_LEB;
+    }
+    var total_locals: u32 = 0;
+    var g: u32 = 0;
+    while g < lcnt_i as u32 {
+        let lcount_i: i64 = read_u32_leb(code, inout pos);
+        if lcount_i < 0 || pos >= body_end {
+            return W_ERR_BODY;
+        }
+        let vt: u32 = code[pos as usize] as u32;
+        pos = pos + 1;
+        if !validate_valtype(vt) {
+            return W_ERR_TYPE;
+        }
+        var k: u32 = 0;
+        while k < lcount_i as u32 {
+            if total_locals >= 32 {
+                return W_ERR_BODY;
+            }
+            st.locals[total_locals as usize] = 0;
+            total_locals = total_locals + 1;
+            k = k + 1;
+        }
+        g = g + 1;
+    }
+    st.nlocals = total_locals;
+    st.sp = 0;
+    st.ctrl_sp = 0;
+    st.pc = pos;
+    st.trap = 0;
+
+    while st.pc < body_end {
+        let op: u32 = code[st.pc as usize] as u32;
+        st.pc = st.pc + 1;
+
+        if op == 0 {
+            // unreachable
+            st.trap = W_TRAP_UNREACHABLE;
+            return W_TRAP_UNREACHABLE;
+        } else if op == 1 {
+            // nop
+        } else if op == 2 || op == 3 || op == 4 {
+            // block / loop / if
+            if st.pc >= body_end {
+                return W_TRAP_CONTROL;
+            }
+            let bt: u32 = code[st.pc as usize] as u32;
+            st.pc = st.pc + 1;
+            if bt != 0x40 && bt != 0x7F && bt != 0x7E {
+                return W_TRAP_BAD_TYPE;
+            }
+            var cond: i64 = 1;
+            if op == 4 {
+                let prc: i64 = stack_pop(inout st, inout cond);
+                if prc != W_OK {
+                    return prc;
+                }
+            }
+            if st.ctrl_sp >= 16 {
+                return W_TRAP_CONTROL;
+            }
+            let idx: usize = st.ctrl_sp as usize;
+            if op == 2 {
+                st.ctrl_kind[idx] = 1;
+            } else if op == 3 {
+                st.ctrl_kind[idx] = 2;
+            } else {
+                st.ctrl_kind[idx] = 3;
+            }
+            st.ctrl_height[idx] = st.sp;
+            st.ctrl_start[idx] = st.pc;
+            st.ctrl_sp = st.ctrl_sp + 1;
+            if op == 4 && cond == 0 {
+                let else_pc: i64 = scan_find_else(code, body_end, st.pc);
+                if else_pc >= 0 {
+                    st.pc = else_pc as u32;
+                } else {
+                    let end_pc: i64 = scan_matching_end(code, body_end, st.pc);
+                    if end_pc < 0 {
+                        return W_TRAP_CONTROL;
+                    }
+                    st.ctrl_sp = st.ctrl_sp - 1;
+                    st.pc = end_pc as u32;
+                }
+            }
+        } else if op == 5 {
+            // else: reached after executing then-branch
+            if st.ctrl_sp == 0 {
+                return W_TRAP_CONTROL;
+            }
+            let idx: usize = (st.ctrl_sp - 1) as usize;
+            if st.ctrl_kind[idx] != 3 {
+                return W_TRAP_CONTROL;
+            }
+            let end_pc: i64 = scan_matching_end(code, body_end, st.pc);
+            if end_pc < 0 {
+                return W_TRAP_CONTROL;
+            }
+            st.ctrl_sp = st.ctrl_sp - 1;
+            st.pc = end_pc as u32;
+        } else if op == 11 {
+            // end
+            if st.ctrl_sp == 0 {
+                if st.pc != body_end {
+                    return W_TRAP_CONTROL;
+                }
+                var res: i64 = 0;
+                if st.sp > 0 {
+                    res = st.stack[(st.sp - 1) as usize];
+                }
+                out_result = res;
+                return W_OK;
+            }
+            st.ctrl_sp = st.ctrl_sp - 1;
+        } else if op == 12 {
+            // br
+            let d_i: i64 = read_u32_leb(code, inout st.pc);
+            if d_i < 0 {
+                return W_TRAP_CONTROL;
+            }
+            let brc: i64 = do_branch(inout st, code, body_end, d_i as u32);
+            if brc != W_OK {
+                return brc;
+            }
+        } else if op == 13 {
+            // br_if
+            let d_i: i64 = read_u32_leb(code, inout st.pc);
+            if d_i < 0 {
+                return W_TRAP_CONTROL;
+            }
+            var cond: i64 = 0;
+            let prc2: i64 = stack_pop(inout st, inout cond);
+            if prc2 != W_OK {
+                return prc2;
+            }
+            if cond != 0 {
+                let brc2: i64 = do_branch(inout st, code, body_end, d_i as u32);
+                if brc2 != W_OK {
+                    return brc2;
+                }
+            }
+        } else if op == 15 {
+            // return
+            var res2: i64 = 0;
+            if st.sp > 0 {
+                res2 = st.stack[(st.sp - 1) as usize];
+            }
+            out_result = res2;
+            return W_OK;
+        } else if op == 26 {
+            // drop
+            var dv: i64 = 0;
+            let drc: i64 = stack_pop(inout st, inout dv);
+            if drc != W_OK {
+                return drc;
+            }
+        } else if op == 27 {
+            // select
+            var cond2: i64 = 0;
+            var v2: i64 = 0;
+            var v1: i64 = 0;
+            let r1: i64 = stack_pop(inout st, inout cond2);
+            if r1 != W_OK {
+                return r1;
+            }
+            let r2: i64 = stack_pop(inout st, inout v2);
+            if r2 != W_OK {
+                return r2;
+            }
+            let r3: i64 = stack_pop(inout st, inout v1);
+            if r3 != W_OK {
+                return r3;
+            }
+            var chosen: i64 = v2;
+            if cond2 != 0 {
+                chosen = v1;
+            }
+            let r4: i64 = stack_push(inout st, chosen);
+            if r4 != W_OK {
+                return r4;
+            }
+        } else if op == 32 || op == 33 || op == 34 {
+            // local.get / local.set / local.tee
+            let li: i64 = read_u32_leb(code, inout st.pc);
+            if li < 0 || (li as u32) >= st.nlocals {
+                return W_TRAP_BAD_INDEX;
+            }
+            let lidx: usize = li as usize;
+            if op == 32 {
+                let lvget: i64 = st.locals[lidx];
+                let r5: i64 = stack_push(inout st, lvget);
+                if r5 != W_OK {
+                    return r5;
+                }
+            } else if op == 33 {
+                var lv: i64 = 0;
+                let r6: i64 = stack_pop(inout st, inout lv);
+                if r6 != W_OK {
+                    return r6;
+                }
+                st.locals[lidx] = lv;
+            } else {
+                var lt: i64 = 0;
+                let r7: i64 = stack_pop(inout st, inout lt);
+                if r7 != W_OK {
+                    return r7;
+                }
+                st.locals[lidx] = lt;
+                let r8: i64 = stack_push(inout st, lt);
+                if r8 != W_OK {
+                    return r8;
+                }
+            }
+        } else if op == 65 {
+            // i32.const
+            let oldp: u32 = st.pc;
+            let ci32: i64 = read_i32_leb(code, inout st.pc);
+            if st.pc == oldp {
+                return W_ERR_LEB;
+            }
+            let r9: i64 = stack_push(inout st, mask_u32(ci32));
+            if r9 != W_OK {
+                return r9;
+            }
+        } else if op == 66 {
+            // i64.const
+            var tmppos: u32 = st.pc;
+            let ci64: i64 = read_i64_leb(code, inout st.pc);
+            if st.pc == tmppos {
+                return W_ERR_LEB;
+            }
+            let r10: i64 = stack_push(inout st, ci64);
+            if r10 != W_OK {
+                return r10;
+            }
+        } else if op == 69 {
+            // i32.eqz
+            var a: i64 = 0;
+            let p1: i64 = stack_pop(inout st, inout a);
+            if p1 != W_OK {
+                return p1;
+            }
+            var rv: i64 = 0;
+            if mask_u32(a) == 0 {
+                rv = 1;
+            }
+            let p2: i64 = stack_push(inout st, rv);
+            if p2 != W_OK {
+                return p2;
+            }
+        } else if op >= 70 && op <= 79 {
+            // i32 comparisons
+            var bv: i64 = 0;
+            var av: i64 = 0;
+            let p3: i64 = stack_pop(inout st, inout bv);
+            if p3 != W_OK {
+                return p3;
+            }
+            let p4: i64 = stack_pop(inout st, inout av);
+            if p4 != W_OK {
+                return p4;
+            }
+            let sa: i64 = s32_of(av);
+            let sb: i64 = s32_of(bv);
+            let ua: i64 = mask_u32(av);
+            let ub: i64 = mask_u32(bv);
+            var cond3: i64 = 0;
+            if op == 70 {
+                cond3 = ua == ub;
+            } else if op == 71 {
+                cond3 = ua != ub;
+            } else if op == 72 {
+                if sa < sb { cond3 = 1; }
+            } else if op == 73 {
+                if ua < ub { cond3 = 1; }
+            } else if op == 74 {
+                if sa > sb { cond3 = 1; }
+            } else if op == 75 {
+                if ua > ub { cond3 = 1; }
+            } else if op == 76 {
+                if sa <= sb { cond3 = 1; }
+            } else if op == 77 {
+                if ua <= ub { cond3 = 1; }
+            } else if op == 78 {
+                if sa >= sb { cond3 = 1; }
+            } else {
+                if ua >= ub { cond3 = 1; }
+            }
+            let p5: i64 = stack_push(inout st, cond3);
+            if p5 != W_OK {
+                return p5;
+            }
+        } else if op == 80 {
+            // i64.eqz
+            var a64: i64 = 0;
+            let p6: i64 = stack_pop(inout st, inout a64);
+            if p6 != W_OK {
+                return p6;
+            }
+            var eqz64: i64 = 0;
+            if a64 == 0 {
+                eqz64 = 1;
+            }
+            let p7: i64 = stack_push(inout st, eqz64);
+            if p7 != W_OK {
+                return p7;
+            }
+        } else if op >= 81 && op <= 90 {
+            // i64 comparisons
+            var b64: i64 = 0;
+            var a64b: i64 = 0;
+            let p8: i64 = stack_pop(inout st, inout b64);
+            if p8 != W_OK {
+                return p8;
+            }
+            let p9: i64 = stack_pop(inout st, inout a64b);
+            if p9 != W_OK {
+                return p9;
+            }
+            let ua64: u64 = a64b as u64;
+            let ub64: u64 = b64 as u64;
+            var c64: i64 = 0;
+            if op == 81 {
+                c64 = a64b == b64;
+            } else if op == 82 {
+                c64 = a64b != b64;
+            } else if op == 83 {
+                if a64b < b64 { c64 = 1; }
+            } else if op == 84 {
+                if ua64 < ub64 { c64 = 1; }
+            } else if op == 85 {
+                if a64b > b64 { c64 = 1; }
+            } else if op == 86 {
+                if ua64 > ub64 { c64 = 1; }
+            } else if op == 87 {
+                if a64b <= b64 { c64 = 1; }
+            } else if op == 88 {
+                if ua64 <= ub64 { c64 = 1; }
+            } else if op == 89 {
+                if a64b >= b64 { c64 = 1; }
+            } else {
+                if ua64 >= ub64 { c64 = 1; }
+            }
+            var c64b: i64 = c64;
+            let p10: i64 = stack_push(inout st, c64b);
+            if p10 != W_OK {
+                return p10;
+            }
+        } else if op >= 106 && op <= 120 {
+            // i32 numeric
+            var bi: i64 = 0;
+            var ai: i64 = 0;
+            let q1: i64 = stack_pop(inout st, inout bi);
+            if q1 != W_OK {
+                return q1;
+            }
+            let q2: i64 = stack_pop(inout st, inout ai);
+            if q2 != W_OK {
+                return q2;
+            }
+            let xa: i64 = mask_u32(ai);
+            let xb: i64 = mask_u32(bi);
+            let sa2: i64 = s32_of(ai);
+            let sb2: i64 = s32_of(bi);
+            var res32: i64 = 0;
+            if op == 106 {
+                res32 = mask_u32(xa + xb);
+            } else if op == 107 {
+                res32 = mask_u32(xa - xb);
+            } else if op == 108 {
+                res32 = (xa * xb) & 4294967295;
+            } else if op == 109 {
+                if sb2 == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                if sa2 == (0 - 2147483647 - 1) && sb2 == -1 {
+                    return W_TRAP_INT_OVERFLOW;
+                }
+                res32 = mask_u32(sa2 / sb2);
+            } else if op == 110 {
+                if xb == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                res32 = xa / xb;
+            } else if op == 111 {
+                if sb2 == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                if sa2 == (0 - 2147483647 - 1) && sb2 == -1 {
+                    return W_TRAP_INT_OVERFLOW;
+                }
+                let q: i64 = sa2 / sb2;
+                res32 = mask_u32(sa2 - q * sb2);
+            } else if op == 112 {
+                if xb == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                res32 = xa % xb;
+            } else if op == 113 {
+                res32 = xa & xb;
+            } else if op == 114 {
+                res32 = xa | xb;
+            } else if op == 115 {
+                res32 = xa ^ xb;
+            } else if op == 116 {
+                let sh: u64 = (bi as u64) & 31;
+                res32 = (xa << sh) & 4294967295;
+            } else if op == 117 {
+                res32 = i32_shr_s(ai, bi);
+            } else if op == 118 {
+                let sh: u64 = (bi as u64) & 31;
+                res32 = xa >> sh;
+            } else if op == 119 {
+                let sh: u32 = ((bi as u64) & 31) as u32;
+                if sh == 0 {
+                    res32 = xa;
+                } else {
+                    res32 = ((xa << sh) | (xa >> (32 - sh))) & 4294967295;
+                }
+            } else {
+                let sh: u32 = ((bi as u64) & 31) as u32;
+                if sh == 0 {
+                    res32 = xa;
+                } else {
+                    res32 = ((xa >> sh) | (xa << (32 - sh))) & 4294967295;
+                }
+            }
+            let q3: i64 = stack_push(inout st, res32);
+            if q3 != W_OK {
+                return q3;
+            }
+        } else if op >= 124 && op <= 138 {
+            // i64 numeric
+            var bj: i64 = 0;
+            var aj: i64 = 0;
+            let q4: i64 = stack_pop(inout st, inout bj);
+            if q4 != W_OK {
+                return q4;
+            }
+            let q5: i64 = stack_pop(inout st, inout aj);
+            if q5 != W_OK {
+                return q5;
+            }
+            let ua2: u64 = aj as u64;
+            let ub2: u64 = bj as u64;
+            var res64: i64 = 0;
+            if op == 124 {
+                res64 = @wrap_add.[u64](ua2, ub2) as i64;
+            } else if op == 125 {
+                res64 = @wrap_sub.[u64](ua2, ub2) as i64;
+            } else if op == 126 {
+                res64 = (ua2 * ub2) as i64;
+            } else if op == 127 {
+                if bj == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                if aj == -9223372036854775807 - 1 && bj == -1 {
+                    return W_TRAP_INT_OVERFLOW;
+                }
+                res64 = aj / bj;
+            } else if op == 128 {
+                if ub2 == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                res64 = (ua2 / ub2) as i64;
+            } else if op == 129 {
+                if bj == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                if aj == -9223372036854775807 - 1 && bj == -1 {
+                    return W_TRAP_INT_OVERFLOW;
+                }
+                res64 = aj - (aj / bj) * bj;
+            } else if op == 130 {
+                if ub2 == 0 {
+                    return W_TRAP_DIV_ZERO;
+                }
+                res64 = (ua2 % ub2) as i64;
+            } else if op == 131 {
+                res64 = (ua2 & ub2) as i64;
+            } else if op == 132 {
+                res64 = (ua2 | ub2) as i64;
+            } else if op == 133 {
+                res64 = (ua2 ^ ub2) as i64;
+            } else if op == 134 {
+                let sh: u64 = ub2 & 63;
+                res64 = (ua2 << sh) as i64;
+            } else if op == 135 {
+                res64 = i64_shr_s(aj, bj);
+            } else if op == 136 {
+                let sh: u64 = ub2 & 63;
+                res64 = (ua2 >> sh) as i64;
+            } else if op == 137 {
+                let sh: u32 = (ub2 & 63) as u32;
+                if sh == 0 {
+                    res64 = aj;
+                } else {
+                    res64 = ((ua2 << sh) | (ua2 >> (64 - sh))) as i64;
+                }
+            } else {
+                let sh: u32 = (ub2 & 63) as u32;
+                if sh == 0 {
+                    res64 = aj;
+                } else {
+                    res64 = ((ua2 >> sh) | (ua2 << (64 - sh))) as i64;
+                }
+            }
+            let q6: i64 = stack_push(inout st, res64);
+            if q6 != W_OK {
+                return q6;
+            }
+        } else if op == 167 {
+            // i32.wrap_i64
+            var wv: i64 = 0;
+            let w1: i64 = stack_pop(inout st, inout wv);
+            if w1 != W_OK {
+                return w1;
+            }
+            let w2: i64 = stack_push(inout st, mask_u32(wv));
+            if w2 != W_OK {
+                return w2;
+            }
+        } else if op == 172 || op == 173 {
+            // i64.extend_i32_s / _u
+            var ev: i64 = 0;
+            let e1: i64 = stack_pop(inout st, inout ev);
+            if e1 != W_OK {
+                return e1;
+            }
+            var ev2: i64 = mask_u32(ev);
+            if op == 172 {
+                ev2 = s32_of(ev);
+            }
+            let e2: i64 = stack_push(inout st, ev2);
+            if e2 != W_OK {
+                return e2;
+            }
+        } else {
+            return W_TRAP_BAD_OPCODE;
+        }
+    }
+    return W_TRAP_CONTROL;
+}

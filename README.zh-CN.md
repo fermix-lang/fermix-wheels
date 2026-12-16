@@ -13,7 +13,7 @@
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 
-## 轮子目录（51 个轮子）
+## 轮子目录（59 个轮子）
 
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
@@ -68,6 +68,14 @@
 | [`wheels/fmx_interval_tree`](wheels/fmx_interval_tree/) | 集合 / 数据结构 | 零堆静态节点池增广红黑区间树，支持合并插入、分裂删除、重叠区间查询与不变量自检 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（2500 步参考模型等价 + 红黑/max_end/树高不变量） |
 | [`wheels/fmx_regex_nfa`](wheels/fmx_regex_nfa/) | 文本 / 解析 | 确定性 Thompson NFA 正则引擎，256 状态固定容量表、迭代调车场编译与 O(N*M) 抗 ReDoS 匹配 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（字符类/锚点/转义 + 畸形模式 + 病态 ReDoS） |
 | [`wheels/fmx_deflate`](wheels/fmx_deflate/) | 压缩 / 编解码 | 零堆裸机 RFC 1951 Deflate 解压器，完整覆盖 stored、fixed Huffman 与 dynamic Huffman 块 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（zlib stored/fixed/dynamic 向量 + 16 项畸形流拒绝） |
+| [`wheels/fmx_ed25519`](wheels/fmx_ed25519/) | 密码学 / 数字签名 | 零堆裸机 RFC 8032 Ed25519 参考/原型级签名与验签（SHA-512 + Edwards25519；不宣称已完成汇编级侧信道审计） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（RFC 8032 官方向量 + S+L 可锻性、非规范编码与低阶点拒绝） |
+| [`wheels/fmx_aes_gcm`](wheels/fmx_aes_gcm/) | 密码学 / AEAD | 零堆裸机 AES-128/256-GCM 认证加密（GHASH + CTR、96 位与任意长度 nonce、常数时间标签校验） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（NIST SP 800-38D 官方向量 + AAD/Tag/单比特密文篡改拒绝） |
+| [`wheels/fmx_hkdf`](wheels/fmx_hkdf/) | 密码学 / 密钥派生 | 零堆裸机 RFC 5869 HKDF-SHA256 提取与扩展（Extract + Expand，严格拒绝 `L > 255 * HashLen`） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（RFC 5869 SHA-256 用例 1-7 + 8160/8161 长度边界门禁） |
+| [`wheels/fmx_bplus_pager`](wheels/fmx_bplus_pager/) | 存储 / 数据库 | 零堆静态页池 B+ 树，带 CRC-32 页校验、节点分裂、点查、范围扫描、删除与不变量自检 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（200 键分裂/删除/范围 + 600 步模型等价 + CRC 损坏 + 容量不变量） |
+| [`wheels/fmx_rv32i_vm`](wheels/fmx_rv32i_vm/) | 虚拟机 / 指令模拟 | 零堆 RISC-V RV32I 基础整数指令集模拟器（全部 37 条核心指令 + FENCE/ECALL/EBREAK、1024 字节定长内存、x0 恒零、严格陷阱） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（全指令矩阵 + 对齐/越界/非法指令陷阱 + 求和机器码程序） |
+| [`wheels/fmx_wasm_interp`](wheels/fmx_wasm_interp/) | 虚拟机 / 沙箱执行 | 零堆 WebAssembly MVP 子集解码与栈式解释器（LEB128、段边界校验、i32/i64 算术、block/loop/if/br） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（16 个有效程序 + 栈溢出/除零/溢出陷阱 + 18 项畸形模块拒绝） |
+| [`wheels/fmx_png`](wheels/fmx_png/) | 媒体 / 图像编解码 | 零堆 PNG 解码器（签名/IHDR/IDAT/IEND + CRC-32、zlib/Deflate 解压、Adler-32、全部 5 种扫描线滤波器） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（灰度/RGB/GA/RGBA 多滤波器图像 + stored/多 IDAT + 23 项畸形 Chunk/尺寸/截断拒绝） |
+| [`wheels/fmx_ttf`](wheels/fmx_ttf/) | 媒体 / 字体 | 零堆 TrueType TTF 字表解析与简单字形轮廓提取（Offset Table、head/maxp/hhea/hmtx/cmap format 4/loca/glyf） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（长/短 loca 字体 + cmap/度量/轮廓 + 19 项畸形表偏移拒绝） |
 
 ## FMXPKG 标准化打包与索引
 

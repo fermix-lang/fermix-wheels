@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_rv32i_vm"
+category = "vm"
+entry = "fmx_rv32i_vm.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc RISC-V RV32I base integer ISA emulator with fixed memory bounds and trap enforcement"

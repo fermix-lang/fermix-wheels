@@ -1,0 +1,1199 @@
+module fmx_ed25519;
+
+// Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 signature generation and
+// verification (SHA-512 + Edwards25519).
+//
+// Implementation status: reference / prototype grade. Arithmetic is written in
+// portable constant-shape limbs with clear semantics, but this wheel does NOT
+// claim assembly-level side-channel / fault-injection audit. It is intended for
+// FMXPKG integrity checks, tests and bring-up, not as a hardened HSM primitive.
+// Rejects non-canonical scalar/point encodings and low-order (small subgroup)
+// public keys and R commitments.
+
+pub enum Ed25519Error {
+    Ok,
+    InvalidKey,
+    InvalidSignature,
+    NonCanonical,
+    LowOrderPoint,
+    BufferMismatch,
+}
+
+// ---------------------------------------------------------------------------
+// Portability mask helpers
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn mask32(x: i64) -> i64 {
+    return x & 4294967295;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-512 (FIPS 180-4)
+// ---------------------------------------------------------------------------
+
+frozen struct Sha512State {
+    h: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+@no_recursion
+fn rotr64(x: u64, n: u32) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+@no_recursion
+fn sha512_reset(inout st: Sha512State) {
+    st.h[0] = 7640891576956012808;
+    st.h[1] = 13503953896175478587;
+    st.h[2] = 4354685564936845355;
+    st.h[3] = 11912009170470909681;
+    st.h[4] = 5840696475078001361;
+    st.h[5] = 11170449401992604703;
+    st.h[6] = 2270897969802886507;
+    st.h[7] = 6620516959819538809;
+    st.buf_len = 0;
+    st.total_bytes = 0;
+}
+
+@no_recursion
+fn sha512_compress(inout st: Sha512State) {
+    var k: [u64; 80] = @zeroed();
+    k[0] = 4794697086780616226;
+    k[1] = 8158064640168781261;
+    k[2] = 13096744586834688815;
+    k[3] = 16840607885511220156;
+    k[4] = 4131703408338449720;
+    k[5] = 6480981068601479193;
+    k[6] = 10538285296894168987;
+    k[7] = 12329834152419229976;
+    k[8] = 15566598209576043074;
+    k[9] = 1334009975649890238;
+    k[10] = 2608012711638119052;
+    k[11] = 6128411473006802146;
+    k[12] = 8268148722764581231;
+    k[13] = 9286055187155687089;
+    k[14] = 11230858885718282805;
+    k[15] = 13951009754708518548;
+    k[16] = 16472876342353939154;
+    k[17] = 17275323862435702243;
+    k[18] = 1135362057144423861;
+    k[19] = 2597628984639134821;
+    k[20] = 3308224258029322869;
+    k[21] = 5365058923640841347;
+    k[22] = 6679025012923562964;
+    k[23] = 8573033837759648693;
+    k[24] = 10970295158949994411;
+    k[25] = 12119686244451234320;
+    k[26] = 12683024718118986047;
+    k[27] = 13788192230050041572;
+    k[28] = 14330467153632333762;
+    k[29] = 15395433587784984357;
+    k[30] = 489312712824947311;
+    k[31] = 1452737877330783856;
+    k[32] = 2861767655752347644;
+    k[33] = 3322285676063803686;
+    k[34] = 5560940570517711597;
+    k[35] = 5996557281743188959;
+    k[36] = 7280758554555802590;
+    k[37] = 8532644243296465576;
+    k[38] = 9350256976987008742;
+    k[39] = 10552545826968843579;
+    k[40] = 11727347734174303076;
+    k[41] = 12113106623233404929;
+    k[42] = 14000437183269869457;
+    k[43] = 14369950271660146224;
+    k[44] = 15101387698204529176;
+    k[45] = 15463397548674623760;
+    k[46] = 17586052441742319658;
+    k[47] = 1182934255886127544;
+    k[48] = 1847814050463011016;
+    k[49] = 2177327727835720531;
+    k[50] = 2830643537854262169;
+    k[51] = 3796741975233480872;
+    k[52] = 4115178125766777443;
+    k[53] = 5681478168544905931;
+    k[54] = 6601373596472566643;
+    k[55] = 7507060721942968483;
+    k[56] = 8399075790359081724;
+    k[57] = 8693463985226723168;
+    k[58] = 9568029438360202098;
+    k[59] = 10144078919501101548;
+    k[60] = 10430055236837252648;
+    k[61] = 11840083180663258601;
+    k[62] = 13761210420658862357;
+    k[63] = 14299343276471374635;
+    k[64] = 14566680578165727644;
+    k[65] = 15097957966210449927;
+    k[66] = 16922976911328602910;
+    k[67] = 17689382322260857208;
+    k[68] = 500013540394364858;
+    k[69] = 748580250866718886;
+    k[70] = 1242879168328830382;
+    k[71] = 1977374033974150939;
+    k[72] = 2944078676154940804;
+    k[73] = 3659926193048069267;
+    k[74] = 4368137639120453308;
+    k[75] = 4836135668995329356;
+    k[76] = 5532061633213252278;
+    k[77] = 6448918945643986474;
+    k[78] = 6902733635092675308;
+    k[79] = 7801388544844847127;
+
+    var w: [u64; 80] = @zeroed();
+    var i: usize = 0;
+    while i < 16 {
+        var v: u64 = 0;
+        var j: usize = 0;
+        while j < 8 {
+            let sh: u32 = (7 - j) as u32 * 8;
+            v = v | ((st.buf[i * 8 + j] as u64) << sh);
+            j = j + 1;
+        }
+        w[i] = v;
+        i = i + 1;
+    }
+    i = 16;
+    while i < 80 {
+        let w15: u64 = w[i - 15];
+        let w2: u64 = w[i - 2];
+        let s0: u64 = rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7);
+        let s1: u64 = rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6);
+        w[i] = @wrap_add.[u64](
+            @wrap_add.[u64](w[i - 16], s0),
+            @wrap_add.[u64](w[i - 7], s1),
+        );
+        i = i + 1;
+    }
+
+    var a: u64 = st.h[0];
+    var b: u64 = st.h[1];
+    var c: u64 = st.h[2];
+    var d: u64 = st.h[3];
+    var e: u64 = st.h[4];
+    var f: u64 = st.h[5];
+    var g: u64 = st.h[6];
+    var h: u64 = st.h[7];
+
+    i = 0;
+    while i < 80 {
+        let s1: u64 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+        let ch: u64 = (e & f) ^ ((e ^ 18446744073709551615) & g);
+        let t1: u64 = @wrap_add.[u64](
+            @wrap_add.[u64](h, s1),
+            @wrap_add.[u64](ch, @wrap_add.[u64](k[i], w[i])),
+        );
+        let s0: u64 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+        let maj: u64 = (a & b) ^ (a & c) ^ (b & c);
+        let t2: u64 = @wrap_add.[u64](s0, maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = @wrap_add.[u64](d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = @wrap_add.[u64](t1, t2);
+        i = i + 1;
+    }
+
+    st.h[0] = @wrap_add.[u64](st.h[0], a);
+    st.h[1] = @wrap_add.[u64](st.h[1], b);
+    st.h[2] = @wrap_add.[u64](st.h[2], c);
+    st.h[3] = @wrap_add.[u64](st.h[3], d);
+    st.h[4] = @wrap_add.[u64](st.h[4], e);
+    st.h[5] = @wrap_add.[u64](st.h[5], f);
+    st.h[6] = @wrap_add.[u64](st.h[6], g);
+    st.h[7] = @wrap_add.[u64](st.h[7], h);
+}
+
+@no_recursion
+fn sha512_update_byte(inout st: Sha512State, v: u8) {
+    let idx: usize = st.buf_len;
+    st.buf[idx] = v;
+    st.buf_len = idx + 1;
+    st.total_bytes = @wrap_add.[u64](st.total_bytes, 1);
+    if st.buf_len == 128 {
+        sha512_compress(inout st);
+        st.buf_len = 0;
+    }
+}
+
+@no_recursion
+fn sha512_update(inout st: Sha512State, data: [u8]) {
+    var i: usize = 0;
+    while i < data.len {
+        sha512_update_byte(inout st, data[i]);
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn sha512_finalize(inout st: Sha512State, inout out: [u8]) {
+    let bits: u64 = st.total_bytes << 3;
+    sha512_update_byte(inout st, 128);
+    while st.buf_len != 112 {
+        if st.buf_len == 0 {
+            sha512_compress(inout st);
+        }
+        sha512_update_byte(inout st, 0);
+    }
+    // 128-bit length: high 64 bits are zero for practical message sizes.
+    var z: usize = 0;
+    while z < 8 {
+        sha512_update_byte(inout st, 0);
+        z = z + 1;
+    }
+    var s: i32 = 56;
+    while s >= 0 {
+        let sh: u32 = s as u32;
+        sha512_update_byte(inout st, ((bits >> sh) & 255) as u8);
+        s = s - 8;
+    }
+    var i: usize = 0;
+    while i < 8 {
+        let word: u64 = st.h[i];
+        var j: usize = 0;
+        while j < 8 {
+            let sh: u32 = (7 - j) as u32 * 8;
+            out[i * 8 + j] = ((word >> sh) & 255) as u8;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field GF(2^255 - 19), radix-2^16 signed limbs (LP64 & ILP32 safe)
+// ---------------------------------------------------------------------------
+
+frozen struct Fe {
+    v: [i64; 16],
+}
+
+@no_recursion
+fn fe_copy(inout o: Fe, a: Fe) {
+    var i: usize = 0;
+    while i < 16 {
+        o.v[i] = a.v[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn fe_car25519(inout o: Fe) {
+    var i: usize = 0;
+    while i < 16 {
+        let x: i64 = o.v[i] + 65536;
+        let c: i64 = x >> 16;
+        if i < 15 {
+            o.v[i + 1] = o.v[i + 1] + c - 1;
+        } else {
+            o.v[0] = o.v[0] + 38 * (c - 1);
+        }
+        o.v[i] = x - (c * 65536);
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn fe_add(inout out_p: Fe, a: Fe, b: Fe) {
+    var i: usize = 0;
+    while i < 16 {
+        out_p.v[i] = a.v[i] + b.v[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn fe_sub(inout out_p: Fe, a: Fe, b: Fe) {
+    var i: usize = 0;
+    while i < 16 {
+        out_p.v[i] = a.v[i] - b.v[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn fe_mul(inout out_p: Fe, a: Fe, b: Fe) {
+    var t: [i64; 31] = @zeroed();
+    var i: usize = 0;
+    while i < 16 {
+        let ai: i64 = a.v[i];
+        var j: usize = 0;
+        while j < 16 {
+            t[i + j] = t[i + j] + ai * b.v[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 15 {
+        t[i] = t[i] + 38 * t[i + 16];
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        out_p.v[i] = t[i];
+        i = i + 1;
+    }
+    fe_car25519(inout out_p);
+    fe_car25519(inout out_p);
+}
+
+@no_recursion
+fn fe_sq(inout out_p: Fe, a: Fe) {
+    fe_mul(inout out_p, a, a);
+}
+
+@no_recursion
+fn fe_sq_assign(inout o: Fe) {
+    fe_square_assign(inout o);
+}
+
+@no_recursion
+fn fe_mul_assign(inout o: Fe, b: Fe) {
+    var tmp: Fe = @zeroed();
+    fe_mul(inout tmp, o, b);
+    fe_copy(inout o, tmp);
+}
+
+@no_recursion
+fn fe_square_assign(inout o: Fe) {
+    var tmp: Fe = @zeroed();
+    fe_mul(inout tmp, o, o);
+    fe_copy(inout o, tmp);
+}
+
+@no_recursion
+fn fe_unpack(inout out_p: Fe, buf: [u8]) {
+    var i: usize = 0;
+    while i < 16 {
+        let lo: i64 = buf[2 * i] as i64;
+        let hi: i64 = (buf[2 * i + 1] as i64) << 8;
+        out_p.v[i] = lo + hi;
+        i = i + 1;
+    }
+    out_p.v[15] = out_p.v[15] & 32767;
+}
+
+@no_recursion
+fn fe_sel(inout p: Fe, inout q: Fe, b: i64) {
+    let mask: i64 = -b;
+    var i: usize = 0;
+    while i < 16 {
+        let t: i64 = mask & (p.v[i] ^ q.v[i]);
+        p.v[i] = p.v[i] ^ t;
+        q.v[i] = q.v[i] ^ t;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn fe_pack(inout out_buf: [u8], n: Fe) {
+    var t: Fe = @zeroed();
+    fe_copy(inout t, n);
+    fe_car25519(inout t);
+    fe_car25519(inout t);
+    fe_car25519(inout t);
+
+    var j: i32 = 0;
+    while j < 2 {
+        var m: Fe = @zeroed();
+        m.v[0] = t.v[0] - 65517;
+        var i: usize = 1;
+        while i < 15 {
+            let borrow: i64 = (m.v[i - 1] >> 16) & 1;
+            m.v[i] = t.v[i] - 65535 - borrow;
+            m.v[i - 1] = m.v[i - 1] & 65535;
+            i = i + 1;
+        }
+        let borrow15: i64 = (m.v[14] >> 16) & 1;
+        m.v[15] = t.v[15] - 32767 - borrow15;
+        let b: i64 = (m.v[15] >> 16) & 1;
+        m.v[14] = m.v[14] & 65535;
+        fe_sel(inout t, inout m, 1 - b);
+        j = j + 1;
+    }
+
+    var k: usize = 0;
+    while k < 16 {
+        let lo: u8 = (t.v[k] & 255) as u8;
+        let hi: u8 = ((t.v[k] >> 8) & 255) as u8;
+        out_buf[2 * k] = lo;
+        out_buf[2 * k + 1] = hi;
+        k = k + 1;
+    }
+}
+
+@no_recursion
+fn fe_inv(inout out_p: Fe, i: Fe) {
+    var c: Fe = @zeroed();
+    fe_copy(inout c, i);
+    var a: i32 = 253;
+    while a >= 0 {
+        fe_square_assign(inout c);
+        if a != 2 && a != 4 {
+            fe_mul_assign(inout c, i);
+        }
+        a = a - 1;
+    }
+    fe_copy(inout out_p, c);
+}
+
+@no_recursion
+fn fe_pow_p58(inout out_p: Fe, base_in: Fe) {
+    var res: Fe = @zeroed();
+    res.v[0] = 1;
+    var i: i32 = 251;
+    while i >= 0 {
+        fe_square_assign(inout res);
+        if i != 1 {
+            fe_mul_assign(inout res, base_in);
+        }
+        i = i - 1;
+    }
+    fe_copy(inout out_p, res);
+}
+
+@no_recursion
+fn fe_neg(inout out_p: Fe, a: Fe) {
+    var z: Fe = @zeroed();
+    fe_sub(inout out_p, z, a);
+}
+
+@no_recursion
+fn fe_is_zero(a: Fe) -> bool {
+    var buf: [u8; 32] = @zeroed();
+    fe_pack(inout buf, a);
+    var acc: u8 = 0;
+    var i: usize = 0;
+    while i < 32 {
+        acc = acc | buf[i];
+        i = i + 1;
+    }
+    return acc == 0;
+}
+
+@no_recursion
+fn fe_equal(a: Fe, b: Fe) -> bool {
+    var d: Fe = @zeroed();
+    fe_sub(inout d, a, b);
+    return fe_is_zero(d);
+}
+
+@no_recursion
+fn fe_is_negative(a: Fe) -> u8 {
+    var buf: [u8; 32] = @zeroed();
+    fe_pack(inout buf, a);
+    return buf[0] & 1;
+}
+
+@no_recursion
+fn fe_load_d(inout c: Fe) {
+    c.v[0] = 30883;
+    c.v[1] = 4953;
+    c.v[2] = 19914;
+    c.v[3] = 30187;
+    c.v[4] = 55467;
+    c.v[5] = 16705;
+    c.v[6] = 2637;
+    c.v[7] = 112;
+    c.v[8] = 59544;
+    c.v[9] = 30585;
+    c.v[10] = 16505;
+    c.v[11] = 36039;
+    c.v[12] = 65139;
+    c.v[13] = 11119;
+    c.v[14] = 27886;
+    c.v[15] = 20995;
+}
+
+@no_recursion
+fn fe_load_d2(inout c: Fe) {
+    c.v[0] = 61785;
+    c.v[1] = 9906;
+    c.v[2] = 39828;
+    c.v[3] = 60374;
+    c.v[4] = 45398;
+    c.v[5] = 33411;
+    c.v[6] = 5274;
+    c.v[7] = 224;
+    c.v[8] = 53552;
+    c.v[9] = 61171;
+    c.v[10] = 33010;
+    c.v[11] = 6542;
+    c.v[12] = 64743;
+    c.v[13] = 22239;
+    c.v[14] = 55772;
+    c.v[15] = 9222;
+}
+
+@no_recursion
+fn fe_load_sqrtm1(inout c: Fe) {
+    c.v[0] = 41136;
+    c.v[1] = 18958;
+    c.v[2] = 6951;
+    c.v[3] = 50414;
+    c.v[4] = 58488;
+    c.v[5] = 44335;
+    c.v[6] = 6150;
+    c.v[7] = 12099;
+    c.v[8] = 55207;
+    c.v[9] = 15867;
+    c.v[10] = 153;
+    c.v[11] = 11085;
+    c.v[12] = 57099;
+    c.v[13] = 20417;
+    c.v[14] = 9344;
+    c.v[15] = 11139;
+}
+
+// ---------------------------------------------------------------------------
+// Extended twisted Edwards coordinates (a = -1)
+// ---------------------------------------------------------------------------
+
+frozen struct EdPoint {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+@no_recursion
+fn point_copy(inout o: EdPoint, p: EdPoint) {
+    fe_copy(inout o.x, p.x);
+    fe_copy(inout o.y, p.y);
+    fe_copy(inout o.z, p.z);
+    fe_copy(inout o.t, p.t);
+}
+
+@no_recursion
+fn point_identity(inout p: EdPoint) {
+    var z: Fe = @zeroed();
+    fe_copy(inout p.x, z);
+    fe_copy(inout p.y, z);
+    p.y.v[0] = 1;
+    fe_copy(inout p.z, z);
+    p.z.v[0] = 1;
+    fe_copy(inout p.t, z);
+}
+
+@no_recursion
+fn point_base(inout p: EdPoint) {
+    p.x.v[0] = 54554;
+    p.x.v[1] = 36645;
+    p.x.v[2] = 11616;
+    p.x.v[3] = 51542;
+    p.x.v[4] = 42930;
+    p.x.v[5] = 38181;
+    p.x.v[6] = 51040;
+    p.x.v[7] = 26924;
+    p.x.v[8] = 56412;
+    p.x.v[9] = 64982;
+    p.x.v[10] = 57905;
+    p.x.v[11] = 49316;
+    p.x.v[12] = 21502;
+    p.x.v[13] = 52590;
+    p.x.v[14] = 14035;
+    p.x.v[15] = 8553;
+    var i: usize = 0;
+    while i < 16 {
+        p.y.v[i] = 26214;
+        i = i + 1;
+    }
+    p.y.v[0] = 26200;
+    var z: Fe = @zeroed();
+    fe_copy(inout p.z, z);
+    p.z.v[0] = 1;
+    p.t.v[0] = 56739;
+    p.t.v[1] = 42423;
+    p.t.v[2] = 35507;
+    p.t.v[3] = 28126;
+    p.t.v[4] = 21237;
+    p.t.v[5] = 30545;
+    p.t.v[6] = 40832;
+    p.t.v[7] = 8432;
+    p.t.v[8] = 58237;
+    p.t.v[9] = 25771;
+    p.t.v[10] = 20110;
+    p.t.v[11] = 26346;
+    p.t.v[12] = 30309;
+    p.t.v[13] = 55179;
+    p.t.v[14] = 24335;
+    p.t.v[15] = 26503;
+}
+
+@no_recursion
+fn point_add(inout out_p: EdPoint, p: EdPoint, q: EdPoint) {
+    var d2c: Fe = @zeroed();
+    fe_load_d2(inout d2c);
+
+    var t1: Fe = @zeroed();
+    var t2: Fe = @zeroed();
+    var a: Fe = @zeroed();
+    var b: Fe = @zeroed();
+    var c: Fe = @zeroed();
+    var d: Fe = @zeroed();
+    var e: Fe = @zeroed();
+    var f: Fe = @zeroed();
+    var g: Fe = @zeroed();
+    var h: Fe = @zeroed();
+
+    fe_sub(inout t1, p.y, p.x);
+    fe_sub(inout t2, q.y, q.x);
+    fe_mul(inout a, t1, t2);
+    fe_add(inout t1, p.y, p.x);
+    fe_add(inout t2, q.y, q.x);
+    fe_mul(inout b, t1, t2);
+    fe_mul(inout c, p.t, q.t);
+    var c2: Fe = @zeroed();
+    fe_mul(inout c2, c, d2c);
+    fe_copy(inout c, c2);
+    fe_mul(inout d, p.z, q.z);
+    var d2: Fe = @zeroed();
+    fe_add(inout d2, d, d);
+    fe_copy(inout d, d2);
+    fe_sub(inout e, b, a);
+    fe_sub(inout f, d, c);
+    fe_add(inout g, d, c);
+    fe_add(inout h, b, a);
+
+    fe_mul(inout out_p.x, e, f);
+    fe_mul(inout out_p.y, g, h);
+    fe_mul(inout out_p.t, e, h);
+    fe_mul(inout out_p.z, f, g);
+}
+
+@no_recursion
+fn point_double(inout out_p: EdPoint, p: EdPoint) {
+    point_add(inout out_p, p, p);
+}
+
+@no_recursion
+fn point_scalar_mult(inout out_p: EdPoint, p_in: EdPoint, scalar: [u8]) {
+    var r: EdPoint = @zeroed();
+    point_identity(inout r);
+    var bit: i32 = 255;
+    while bit >= 0 {
+        var tmp: EdPoint = @zeroed();
+        point_double(inout tmp, r);
+        point_copy(inout r, tmp);
+        let byte_idx: usize = (bit >> 3) as usize;
+        let sh: u32 = (bit & 7) as u32;
+        let b: u32 = ((scalar[byte_idx] as u32) >> sh) & 1;
+        if b != 0 {
+            var tmp2: EdPoint = @zeroed();
+            point_add(inout tmp2, r, p_in);
+            point_copy(inout r, tmp2);
+        }
+        bit = bit - 1;
+    }
+    point_copy(inout out_p, r);
+}
+
+@no_recursion
+fn point_is_identity(p: EdPoint) -> bool {
+    return fe_is_zero(p.x) && fe_equal(p.y, p.z);
+}
+
+@no_recursion
+fn point_is_small_order(p: EdPoint) -> bool {
+    var q: EdPoint = @zeroed();
+    point_copy(inout q, p);
+    var i: u32 = 0;
+    while i < 3 {
+        var tmp: EdPoint = @zeroed();
+        point_double(inout tmp, q);
+        point_copy(inout q, tmp);
+        i = i + 1;
+    }
+    return point_is_identity(q);
+}
+
+@no_recursion
+fn point_encode(p: EdPoint, inout out32: [u8]) {
+    var zi: Fe = @zeroed();
+    fe_inv(inout zi, p.z);
+    var x: Fe = @zeroed();
+    var y: Fe = @zeroed();
+    fe_mul(inout x, p.x, zi);
+    fe_mul(inout y, p.y, zi);
+    var xb: [u8; 32] = @zeroed();
+    var yb: [u8; 32] = @zeroed();
+    fe_pack(inout xb, x);
+    fe_pack(inout yb, y);
+    let sign: u8 = xb[0] & 1;
+    yb[31] = yb[31] | (sign << 7);
+    var i: usize = 0;
+    while i < 32 {
+        out32[i] = yb[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn point_decode(inout out_p: EdPoint, enc: [u8]) -> Ed25519Error {
+    var ybytes: [u8; 32] = @zeroed();
+    var i: usize = 0;
+    while i < 32 {
+        ybytes[i] = enc[i];
+        i = i + 1;
+    }
+    let sign: u32 = ((ybytes[31] as u32) >> 7) & 1;
+    ybytes[31] = ybytes[31] & 127;
+
+    var y: Fe = @zeroed();
+    fe_unpack(inout y, ybytes);
+    var ycheck: [u8; 32] = @zeroed();
+    fe_pack(inout ycheck, y);
+    var diff: u8 = 0;
+    i = 0;
+    while i < 32 {
+        diff = diff | (ycheck[i] ^ ybytes[i]);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return Ed25519Error.NonCanonical;
+    }
+
+    var d: Fe = @zeroed();
+    fe_load_d(inout d);
+    var y2: Fe = @zeroed();
+    fe_sq(inout y2, y);
+    var u: Fe = @zeroed();
+    var one: Fe = @zeroed();
+    one.v[0] = 1;
+    fe_sub(inout u, y2, one);
+    var dy2: Fe = @zeroed();
+    fe_mul(inout dy2, d, y2);
+    var v: Fe = @zeroed();
+    fe_add(inout v, dy2, one);
+
+    var v2: Fe = @zeroed();
+    fe_sq(inout v2, v);
+    var v3: Fe = @zeroed();
+    fe_mul(inout v3, v2, v);
+    var v4: Fe = @zeroed();
+    fe_sq(inout v4, v2);
+    var v7: Fe = @zeroed();
+    fe_mul(inout v7, v4, v3);
+
+    var uv3: Fe = @zeroed();
+    fe_mul(inout uv3, u, v3);
+    var uv7: Fe = @zeroed();
+    fe_mul(inout uv7, u, v7);
+    var pw: Fe = @zeroed();
+    fe_pow_p58(inout pw, uv7);
+    var x: Fe = @zeroed();
+    fe_mul(inout x, uv3, pw);
+
+    var x2: Fe = @zeroed();
+    fe_sq(inout x2, x);
+    var vx2: Fe = @zeroed();
+    fe_mul(inout vx2, v, x2);
+    if !fe_equal(vx2, u) {
+        var negu: Fe = @zeroed();
+        fe_neg(inout negu, u);
+        if fe_equal(vx2, negu) {
+            var sq: Fe = @zeroed();
+            fe_load_sqrtm1(inout sq);
+            var xtmp: Fe = @zeroed();
+            fe_mul(inout xtmp, x, sq);
+            fe_copy(inout x, xtmp);
+        } else {
+            return Ed25519Error.InvalidKey;
+        }
+    }
+
+    if fe_is_zero(x) {
+        if sign != 0 {
+            return Ed25519Error.NonCanonical;
+        }
+    } else {
+        let neg: u8 = fe_is_negative(x);
+        if (neg as u32) != sign {
+            var nx: Fe = @zeroed();
+            fe_neg(inout nx, x);
+            fe_copy(inout x, nx);
+        }
+    }
+
+    fe_copy(inout out_p.x, x);
+    fe_copy(inout out_p.y, y);
+    fe_copy(inout out_p.z, one);
+    fe_mul(inout out_p.t, x, y);
+    return Ed25519Error.Ok;
+}
+
+// ---------------------------------------------------------------------------
+// Scalars modulo L = 2^252 + 27742317777372353535851937790883648493
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn sc_ge_l(r: [u64; 4]) -> bool {
+    if r[3] != 1152921504606846976 {
+        return r[3] > 1152921504606846976;
+    }
+    if r[2] != 0 {
+        return true;
+    }
+    if r[1] != 1503914060200516822 {
+        return r[1] > 1503914060200516822;
+    }
+    return r[0] >= 6346243789798364141;
+}
+
+@no_recursion
+fn sc_sub_l(inout r: [u64; 4]) {
+    var l: [u64; 4] = @zeroed();
+    l[0] = 6346243789798364141;
+    l[1] = 1503914060200516822;
+    l[2] = 0;
+    l[3] = 1152921504606846976;
+    var borrow: u64 = 0;
+    var j: usize = 0;
+    while j < 4 {
+        let sub: u64 = @wrap_add.[u64](l[j], borrow);
+        let old: u64 = r[j];
+        r[j] = @wrap_sub.[u64](old, sub);
+        if old < sub {
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn sc_reduce_le(data: [u8], nbits: u32, inout out: [u64; 4]) {
+    var r: [u64; 4] = @zeroed();
+    var i: i32 = (nbits as i32) - 1;
+    while i >= 0 {
+        var carry: u64 = 0;
+        var j: usize = 0;
+        while j < 4 {
+            let v: u64 = r[j];
+            let nv: u64 = (v << 1) | carry;
+            carry = v >> 63;
+            r[j] = nv;
+            j = j + 1;
+        }
+        let byte_idx: usize = (i >> 3) as usize;
+        let sh: u32 = (i & 7) as u32;
+        let bit: u64 = (((data[byte_idx] as u32) >> sh) & 1) as u64;
+        r[0] = r[0] | bit;
+        if sc_ge_l(r) {
+            sc_sub_l(inout r);
+        }
+        i = i - 1;
+    }
+    var k: usize = 0;
+    while k < 4 {
+        out[k] = r[k];
+        k = k + 1;
+    }
+}
+
+@no_recursion
+fn sc_add_l(inout out: [u64; 4], a: [u64; 4], b: [u64; 4]) {
+    var t: [u64; 4] = @zeroed();
+    var carry: u64 = 0;
+    var j: usize = 0;
+    while j < 4 {
+        let s1: u64 = @wrap_add.[u64](a[j], b[j]);
+        var c1v: u64 = 0;
+        if s1 < a[j] {
+            c1v = 1;
+        }
+        let s2: u64 = @wrap_add.[u64](s1, carry);
+        var c2v: u64 = 0;
+        if s2 < s1 {
+            c2v = 1;
+        }
+        let c1: u64 = c1v;
+        t[j] = s2;
+        carry = c1 | c2v;
+        j = j + 1;
+    }
+    if sc_ge_l(t) {
+        sc_sub_l(inout t);
+    }
+    j = 0;
+    while j < 4 {
+        out[j] = t[j];
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn sc_mul_l(a: [u64; 4], b: [u64; 4], inout out: [u64; 4]) {
+    var res: [u64; 4] = @zeroed();
+    var cur: [u64; 4] = @zeroed();
+    var j: usize = 0;
+    while j < 4 {
+        cur[j] = a[j];
+        j = j + 1;
+    }
+    var i: usize = 0;
+    while i < 253 {
+        let limb: usize = i / 64;
+        let sh: u32 = (i & 63) as u32;
+        let bit: u64 = (b[limb] >> sh) & 1;
+        if bit != 0 {
+            var sum: [u64; 4] = @zeroed();
+            sc_add_l(inout sum, res, cur);
+            var k: usize = 0;
+            while k < 4 {
+                res[k] = sum[k];
+                k = k + 1;
+            }
+        }
+        var dbl: [u64; 4] = @zeroed();
+        sc_add_l(inout dbl, cur, cur);
+        j = 0;
+        while j < 4 {
+            cur[j] = dbl[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    j = 0;
+    while j < 4 {
+        out[j] = res[j];
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn sc_from_bytes(data: [u8], inout out: [u64; 4]) {
+    var j: usize = 0;
+    while j < 4 {
+        var v: u64 = 0;
+        var k: usize = 0;
+        while k < 8 {
+            let sh: u32 = (k as u32) * 8;
+            v = v | ((data[j * 8 + k] as u64) << sh);
+            k = k + 1;
+        }
+        out[j] = v;
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn sc_to_bytes(sc: [u64; 4], inout out: [u8]) {
+    var j: usize = 0;
+    while j < 4 {
+        var k: usize = 0;
+        while k < 8 {
+            let sh: u32 = (k as u32) * 8;
+            out[j * 8 + k] = ((sc[j] >> sh) & 255) as u8;
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+}
+
+@no_recursion
+fn sc_is_canonical(data: [u8]) -> bool {
+    var sc: [u64; 4] = @zeroed();
+    sc_from_bytes(data, inout sc);
+    return !sc_ge_l(sc);
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 public API
+// ---------------------------------------------------------------------------
+
+@no_recursion
+export "C" fn ed25519_public_key(seed: [u8], inout pk: [u8]) -> Ed25519Error {
+    if seed.len != 32 {
+        return Ed25519Error.InvalidKey;
+    }
+    if pk.len != 32 {
+        return Ed25519Error.BufferMismatch;
+    }
+    var h: Sha512State = @zeroed();
+    sha512_reset(inout h);
+    sha512_update(inout h, seed);
+    var digest: [u8; 64] = @zeroed();
+    sha512_finalize(inout h, inout digest);
+    var a: [u8; 32] = @zeroed();
+    var i: usize = 0;
+    while i < 32 {
+        a[i] = digest[i];
+        i = i + 1;
+    }
+    a[0] = a[0] & 248;
+    a[31] = (a[31] & 127) | 64;
+
+    var base: EdPoint = @zeroed();
+    point_base(inout base);
+    var pubp: EdPoint = @zeroed();
+    point_scalar_mult(inout pubp, base, a);
+    point_encode(pubp, inout pk);
+    return Ed25519Error.Ok;
+}
+
+@no_recursion
+export "C" fn ed25519_sign(seed: [u8], msg: [u8], inout sig: [u8]) -> Ed25519Error {
+    if seed.len != 32 {
+        return Ed25519Error.InvalidKey;
+    }
+    if sig.len != 64 {
+        return Ed25519Error.BufferMismatch;
+    }
+    var h: Sha512State = @zeroed();
+    sha512_reset(inout h);
+    sha512_update(inout h, seed);
+    var digest: [u8; 64] = @zeroed();
+    sha512_finalize(inout h, inout digest);
+
+    var a_clamped: [u8; 32] = @zeroed();
+    var prefix: [u8; 32] = @zeroed();
+    var i: usize = 0;
+    while i < 32 {
+        a_clamped[i] = digest[i];
+        prefix[i] = digest[32 + i];
+        i = i + 1;
+    }
+    a_clamped[0] = a_clamped[0] & 248;
+    a_clamped[31] = (a_clamped[31] & 127) | 64;
+
+    var base: EdPoint = @zeroed();
+    point_base(inout base);
+    var pubp: EdPoint = @zeroed();
+    point_scalar_mult(inout pubp, base, a_clamped);
+    var pk: [u8; 32] = @zeroed();
+    point_encode(pubp, inout pk);
+
+    // r = SHA-512(prefix || msg) mod L
+    var rh: Sha512State = @zeroed();
+    sha512_reset(inout rh);
+    sha512_update(inout rh, prefix);
+    sha512_update(inout rh, msg);
+    var rdig: [u8; 64] = @zeroed();
+    sha512_finalize(inout rh, inout rdig);
+    var r: [u64; 4] = @zeroed();
+    sc_reduce_le(rdig, 512, inout r);
+    var rbytes: [u8; 32] = @zeroed();
+    sc_to_bytes(r, inout rbytes);
+    var rp: EdPoint = @zeroed();
+    point_scalar_mult(inout rp, base, rbytes);
+    var R: [u8; 32] = @zeroed();
+    point_encode(rp, inout R);
+
+    // k = SHA-512(R || A || msg) mod L
+    var kh: Sha512State = @zeroed();
+    sha512_reset(inout kh);
+    sha512_update(inout kh, R);
+    sha512_update(inout kh, pk);
+    sha512_update(inout kh, msg);
+    var kdig: [u8; 64] = @zeroed();
+    sha512_finalize(inout kh, inout kdig);
+    var ksc: [u64; 4] = @zeroed();
+    sc_reduce_le(kdig, 512, inout ksc);
+
+    var asc: [u64; 4] = @zeroed();
+    sc_reduce_le(a_clamped, 256, inout asc);
+    var ka: [u64; 4] = @zeroed();
+    sc_mul_l(ksc, asc, inout ka);
+    var s: [u64; 4] = @zeroed();
+    sc_add_l(inout s, r, ka);
+    var sbytes: [u8; 32] = @zeroed();
+    sc_to_bytes(s, inout sbytes);
+
+    i = 0;
+    while i < 32 {
+        sig[i] = R[i];
+        sig[32 + i] = sbytes[i];
+        i = i + 1;
+    }
+    return Ed25519Error.Ok;
+}
+
+@no_recursion
+export "C" fn ed25519_verify(pk: [u8], msg: [u8], sig: [u8]) -> Ed25519Error {
+    if pk.len != 32 || sig.len != 64 {
+        return Ed25519Error.InvalidSignature;
+    }
+    var a_raw: [u8; 32] = @zeroed();
+    var r_raw: [u8; 32] = @zeroed();
+    var s_raw: [u8; 32] = @zeroed();
+    var i: usize = 0;
+    while i < 32 {
+        a_raw[i] = pk[i];
+        r_raw[i] = sig[i];
+        s_raw[i] = sig[32 + i];
+        i = i + 1;
+    }
+
+    if !sc_is_canonical(s_raw) {
+        return Ed25519Error.NonCanonical;
+    }
+
+    var A: EdPoint = @zeroed();
+    let arc: Ed25519Error = point_decode(inout A, a_raw);
+    if arc == Ed25519Error.NonCanonical {
+        return Ed25519Error.NonCanonical;
+    }
+    if arc != Ed25519Error.Ok {
+        return Ed25519Error.InvalidSignature;
+    }
+    if point_is_small_order(A) {
+        return Ed25519Error.LowOrderPoint;
+    }
+    var R: EdPoint = @zeroed();
+    let rrc: Ed25519Error = point_decode(inout R, r_raw);
+    if rrc == Ed25519Error.NonCanonical {
+        return Ed25519Error.NonCanonical;
+    }
+    if rrc != Ed25519Error.Ok {
+        return Ed25519Error.InvalidSignature;
+    }
+    if point_is_small_order(R) {
+        return Ed25519Error.LowOrderPoint;
+    }
+
+    var kh: Sha512State = @zeroed();
+    sha512_reset(inout kh);
+    sha512_update(inout kh, r_raw);
+    sha512_update(inout kh, a_raw);
+    sha512_update(inout kh, msg);
+    var kdig: [u8; 64] = @zeroed();
+    sha512_finalize(inout kh, inout kdig);
+    var ksc: [u64; 4] = @zeroed();
+    sc_reduce_le(kdig, 512, inout ksc);
+    var kbytes: [u8; 32] = @zeroed();
+    sc_to_bytes(ksc, inout kbytes);
+
+    var base: EdPoint = @zeroed();
+    point_base(inout base);
+    var KA: EdPoint = @zeroed();
+    point_scalar_mult(inout KA, A, kbytes);
+    var RKA: EdPoint = @zeroed();
+    point_add(inout RKA, R, KA);
+    var lhs: [u8; 32] = @zeroed();
+    point_encode(RKA, inout lhs);
+
+    var SB: EdPoint = @zeroed();
+    point_scalar_mult(inout SB, base, s_raw);
+    var rhs: [u8; 32] = @zeroed();
+    point_encode(SB, inout rhs);
+
+    var diff: u8 = 0;
+    i = 0;
+    while i < 32 {
+        diff = diff | (lhs[i] ^ rhs[i]);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return Ed25519Error.InvalidSignature;
+    }
+    return Ed25519Error.Ok;
+}

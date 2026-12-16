@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_hkdf"
+category = "crypto"
+entry = "fmx_hkdf.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc freestanding RFC 5869 HKDF-SHA256 extract/expand with length validation"

@@ -1,0 +1,502 @@
+module fmx_aes_gcm;
+
+// Pure-Fermix zero-alloc freestanding AES-128/AES-256-GCM AEAD (NIST SP 800-38D).
+// Supports 16/32-byte keys, 96-bit and arbitrary-length nonces, AAD, strict
+// 16-byte tag verification with constant-time comparison (GHASH + CTR).
+
+pub enum AesGcmError {
+    Ok,
+    InvalidKeyLen,
+    InvalidNonceLen,
+    InvalidTagLen,
+    BufferMismatch,
+    AuthFailed,
+}
+
+frozen struct AesKey {
+    rk: [u8; 240],
+    nr: u32,
+    sbox: [u8; 256],
+}
+
+@no_recursion
+fn aes_xtime(x: u8) -> u8 {
+    let v: u32 = x as u32;
+    let hi: u32 = (v >> 7) & 1;
+    let r: u32 = ((v << 1) & 255) ^ (0x1b * hi);
+    return r as u8;
+}
+
+@no_recursion
+fn aes_gf_mul(a_in: u8, b_in: u8) -> u8 {
+    var a: u32 = a_in as u32;
+    var b: u32 = b_in as u32;
+    var p: u32 = 0;
+    var i: u32 = 0;
+    while i < 8 {
+        if (b & 1) != 0 {
+            p = p ^ a;
+        }
+        let hi: u32 = (a >> 7) & 1;
+        a = ((a << 1) & 255) ^ (0x1b * hi);
+        b = b >> 1;
+        i = i + 1;
+    }
+    return p as u8;
+}
+
+@no_recursion
+fn aes_gf_inv(x: u8) -> u8 {
+    if x == 0 {
+        return 0;
+    }
+    var res: u8 = 1;
+    var base: u8 = x;
+    var i: u32 = 0;
+    while i < 8 {
+        if ((254 >> i) & 1) != 0 {
+            res = aes_gf_mul(res, base);
+        }
+        base = aes_gf_mul(base, base);
+        i = i + 1;
+    }
+    return res;
+}
+
+@no_recursion
+fn aes_sbox_value(x_in: u8) -> u8 {
+    let s: u32 = aes_gf_inv(x_in) as u32;
+    let r1: u32 = ((s << 1) | (s >> 7)) & 255;
+    let r2: u32 = ((s << 2) | (s >> 6)) & 255;
+    let r3: u32 = ((s << 3) | (s >> 5)) & 255;
+    let r4: u32 = ((s << 4) | (s >> 4)) & 255;
+    return (s ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63) as u8;
+}
+
+@no_recursion
+fn aes_build_sbox(inout ak: AesKey) {
+    var i: u32 = 0;
+    while i < 256 {
+        ak.sbox[i as usize] = aes_sbox_value(i as u8);
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn aes_rcon(idx: u32) -> u8 {
+    var v: u32 = 1;
+    var i: u32 = 1;
+    while i < idx {
+        v = v << 1;
+        if (v & 256) != 0 {
+            v = (v & 255) ^ 0x1b;
+        }
+        i = i + 1;
+    }
+    return v as u8;
+}
+
+@no_recursion
+fn aes_init_key(inout ak: AesKey, key: [u8]) {
+    aes_build_sbox(inout ak);
+    let nk: usize = key.len / 4;
+    var nr: u32 = 10;
+    if key.len == 32 {
+        nr = 14;
+    }
+    ak.nr = nr;
+    let total_words: usize = 4 * ((nr as usize) + 1);
+    var i: usize = 0;
+    while i < key.len {
+        ak.rk[i] = key[i];
+        i = i + 1;
+    }
+    var w: usize = nk;
+    while w < total_words {
+        var t: [u8; 4] = @zeroed();
+        let base: usize = (w - 1) * 4;
+        t[0] = ak.rk[base];
+        t[1] = ak.rk[base + 1];
+        t[2] = ak.rk[base + 2];
+        t[3] = ak.rk[base + 3];
+        if w % nk == 0 {
+            let t0: u8 = t[0];
+            t[0] = ak.sbox[t[1] as usize];
+            t[1] = ak.sbox[t[2] as usize];
+            t[2] = ak.sbox[t[3] as usize];
+            t[3] = ak.sbox[t0 as usize];
+            t[0] = t[0] ^ aes_rcon((w / nk) as u32);
+        } else if nk > 6 && w % nk == 4 {
+            t[0] = ak.sbox[t[0] as usize];
+            t[1] = ak.sbox[t[1] as usize];
+            t[2] = ak.sbox[t[2] as usize];
+            t[3] = ak.sbox[t[3] as usize];
+        }
+        let prev: usize = (w - nk) * 4;
+        let dst: usize = w * 4;
+        ak.rk[dst] = ak.rk[prev] ^ t[0];
+        ak.rk[dst + 1] = ak.rk[prev + 1] ^ t[1];
+        ak.rk[dst + 2] = ak.rk[prev + 2] ^ t[2];
+        ak.rk[dst + 3] = ak.rk[prev + 3] ^ t[3];
+        w = w + 1;
+    }
+}
+
+@no_recursion
+fn aes_add_round_key(inout st: [u8; 16], ak: AesKey, round: usize) {
+    let base: usize = round * 16;
+    var i: usize = 0;
+    while i < 16 {
+        st[i] = st[i] ^ ak.rk[base + i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn aes_sub_bytes(inout st: [u8; 16], ak: AesKey) {
+    var i: usize = 0;
+    while i < 16 {
+        st[i] = ak.sbox[st[i] as usize];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn aes_shift_rows(inout st: [u8; 16]) {
+    var tmp: [u8; 16] = @zeroed();
+    var i: usize = 0;
+    while i < 16 {
+        tmp[i] = st[i];
+        i = i + 1;
+    }
+    st[1] = tmp[5];
+    st[5] = tmp[9];
+    st[9] = tmp[13];
+    st[13] = tmp[1];
+    st[2] = tmp[10];
+    st[6] = tmp[14];
+    st[10] = tmp[2];
+    st[14] = tmp[6];
+    st[3] = tmp[15];
+    st[7] = tmp[3];
+    st[11] = tmp[7];
+    st[15] = tmp[11];
+}
+
+@no_recursion
+fn aes_mix_columns(inout st: [u8; 16]) {
+    var c: usize = 0;
+    while c < 4 {
+        let b: usize = c * 4;
+        let a0: u8 = st[b];
+        let a1: u8 = st[b + 1];
+        let a2: u8 = st[b + 2];
+        let a3: u8 = st[b + 3];
+        let x0: u8 = aes_xtime(a0);
+        let x1: u8 = aes_xtime(a1);
+        let x2: u8 = aes_xtime(a2);
+        let x3: u8 = aes_xtime(a3);
+        st[b] = x0 ^ x1 ^ a1 ^ a2 ^ a3;
+        st[b + 1] = a0 ^ x1 ^ x2 ^ a2 ^ a3;
+        st[b + 2] = a0 ^ a1 ^ x2 ^ x3 ^ a3;
+        st[b + 3] = x0 ^ a0 ^ a1 ^ a2 ^ x3;
+        c = c + 1;
+    }
+}
+
+@no_recursion
+fn aes_encrypt_block(ak: AesKey, in_block: [u8], inout out_block: [u8]) {
+    var st: [u8; 16] = @zeroed();
+    var i: usize = 0;
+    while i < 16 {
+        st[i] = in_block[i];
+        i = i + 1;
+    }
+    let nr: usize = ak.nr as usize;
+    aes_add_round_key(inout st, ak, 0);
+    var r: usize = 1;
+    while r < nr {
+        aes_sub_bytes(inout st, ak);
+        aes_shift_rows(inout st);
+        aes_mix_columns(inout st);
+        aes_add_round_key(inout st, ak, r);
+        r = r + 1;
+    }
+    aes_sub_bytes(inout st, ak);
+    aes_shift_rows(inout st);
+    aes_add_round_key(inout st, ak, nr);
+    i = 0;
+    while i < 16 {
+        out_block[i] = st[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn load_be32(buf: [u8], off: usize) -> u32 {
+    let b0: u32 = buf[off] as u32;
+    let b1: u32 = buf[off + 1] as u32;
+    let b2: u32 = buf[off + 2] as u32;
+    let b3: u32 = buf[off + 3] as u32;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+@no_recursion
+fn ghash_mul(inout y: [u32; 4], h: [u32; 4]) {
+    var z: [u32; 4] = @zeroed();
+    var v: [u32; 4] = @zeroed();
+    v[0] = h[0];
+    v[1] = h[1];
+    v[2] = h[2];
+    v[3] = h[3];
+    var i: u32 = 0;
+    while i < 128 {
+        let bit: u32 = (y[i >> 5] >> (31 - (i & 31))) & 1;
+        if bit != 0 {
+            z[0] = z[0] ^ v[0];
+            z[1] = z[1] ^ v[1];
+            z[2] = z[2] ^ v[2];
+            z[3] = z[3] ^ v[3];
+        }
+        let lsb: u32 = v[3] & 1;
+        v[3] = (v[3] >> 1) | (v[2] << 31);
+        v[2] = (v[2] >> 1) | (v[1] << 31);
+        v[1] = (v[1] >> 1) | (v[0] << 31);
+        v[0] = v[0] >> 1;
+        if lsb != 0 {
+            v[0] = v[0] ^ 0xE1000000;
+        }
+        i = i + 1;
+    }
+    y[0] = z[0];
+    y[1] = z[1];
+    y[2] = z[2];
+    y[3] = z[3];
+}
+
+@no_recursion
+fn ghash_absorb_block(inout y: [u32; 4], h: [u32; 4], block: [u8; 16]) {
+    y[0] = y[0] ^ load_be32(block, 0);
+    y[1] = y[1] ^ load_be32(block, 4);
+    y[2] = y[2] ^ load_be32(block, 8);
+    y[3] = y[3] ^ load_be32(block, 12);
+    ghash_mul(inout y, h);
+}
+
+@no_recursion
+fn ghash_absorb_slice(inout y: [u32; 4], h: [u32; 4], data: [u8]) {
+    var off: usize = 0;
+    while off + 16 <= data.len {
+        var blk: [u8; 16] = @zeroed();
+        var k: usize = 0;
+        while k < 16 {
+            blk[k] = data[off + k];
+            k = k + 1;
+        }
+        ghash_absorb_block(inout y, h, blk);
+        off = off + 16;
+    }
+    if off < data.len {
+        var blk: [u8; 16] = @zeroed();
+        var k: usize = 0;
+        while off + k < data.len {
+            blk[k] = data[off + k];
+            k = k + 1;
+        }
+        ghash_absorb_block(inout y, h, blk);
+    }
+}
+
+@no_recursion
+fn store_be64(inout buf: [u8], off: usize, v: u64) {
+    var i: usize = 0;
+    while i < 8 {
+        let sh: u64 = ((7 - i) as u64) * 8;
+        buf[off + i] = ((v >> sh) & 255) as u8;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn inc32(inout ctr: [u8; 16]) {
+    var carry: u32 = 1;
+    var i: i32 = 15;
+    while i >= 12 && carry != 0 {
+        let idx: usize = i as usize;
+        let v: u32 = (ctr[idx] as u32) + carry;
+        ctr[idx] = (v & 255) as u8;
+        carry = v >> 8;
+        i = i - 1;
+    }
+}
+
+@no_recursion
+fn gcm_compute_tag(
+    ak: AesKey,
+    h: [u32; 4],
+    j0: [u8; 16],
+    aad: [u8],
+    ciphertext: [u8],
+    inout tag: [u8],
+) {
+    var y: [u32; 4] = @zeroed();
+    ghash_absorb_slice(inout y, h, aad);
+    ghash_absorb_slice(inout y, h, ciphertext);
+    var lenblk: [u8; 16] = @zeroed();
+    store_be64(inout lenblk, 0, (aad.len as u64) * 8);
+    store_be64(inout lenblk, 8, (ciphertext.len as u64) * 8);
+    ghash_absorb_block(inout y, h, lenblk);
+
+    var e_j0: [u8; 16] = @zeroed();
+    aes_encrypt_block(ak, j0, inout e_j0);
+    var s_bytes: [u8; 16] = @zeroed();
+    var w: usize = 0;
+    while w < 4 {
+        let word: u32 = y[w];
+        s_bytes[w * 4] = ((word >> 24) & 255) as u8;
+        s_bytes[w * 4 + 1] = ((word >> 16) & 255) as u8;
+        s_bytes[w * 4 + 2] = ((word >> 8) & 255) as u8;
+        s_bytes[w * 4 + 3] = (word & 255) as u8;
+        w = w + 1;
+    }
+    var i: usize = 0;
+    while i < 16 {
+        tag[i] = e_j0[i] ^ s_bytes[i];
+        i = i + 1;
+    }
+}
+
+@no_recursion
+fn gcm_ctr_xor(ak: AesKey, j0: [u8; 16], input: [u8], inout output: [u8]) {
+    var ctr: [u8; 16] = @zeroed();
+    var i: usize = 0;
+    while i < 16 {
+        ctr[i] = j0[i];
+        i = i + 1;
+    }
+    var off: usize = 0;
+    while off < input.len {
+        inc32(inout ctr);
+        var ks: [u8; 16] = @zeroed();
+        aes_encrypt_block(ak, ctr, inout ks);
+        var k: usize = 0;
+        while k < 16 && off + k < input.len {
+            output[off + k] = input[off + k] ^ ks[k];
+            k = k + 1;
+        }
+        off = off + 16;
+    }
+}
+
+@no_recursion
+fn gcm_prepare(ak: AesKey, nonce: [u8], inout h: [u32; 4], inout j0: [u8; 16]) {
+    var zero_blk: [u8; 16] = @zeroed();
+    var h_blk: [u8; 16] = @zeroed();
+    aes_encrypt_block(ak, zero_blk, inout h_blk);
+    h[0] = load_be32(h_blk, 0);
+    h[1] = load_be32(h_blk, 4);
+    h[2] = load_be32(h_blk, 8);
+    h[3] = load_be32(h_blk, 12);
+
+    var i: usize = 0;
+    while i < 16 {
+        j0[i] = 0;
+        i = i + 1;
+    }
+    if nonce.len == 12 {
+        i = 0;
+        while i < 12 {
+            j0[i] = nonce[i];
+            i = i + 1;
+        }
+        j0[15] = 1;
+    } else {
+        var y: [u32; 4] = @zeroed();
+        ghash_absorb_slice(inout y, h, nonce);
+        var lenblk: [u8; 16] = @zeroed();
+        store_be64(inout lenblk, 8, (nonce.len as u64) * 8);
+        ghash_absorb_block(inout y, h, lenblk);
+        var w: usize = 0;
+        while w < 4 {
+            let word: u32 = y[w];
+            j0[w * 4] = ((word >> 24) & 255) as u8;
+            j0[w * 4 + 1] = ((word >> 16) & 255) as u8;
+            j0[w * 4 + 2] = ((word >> 8) & 255) as u8;
+            j0[w * 4 + 3] = (word & 255) as u8;
+            w = w + 1;
+        }
+    }
+}
+
+@no_recursion
+export "C" fn aes_gcm_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plaintext: [u8],
+    inout ciphertext: [u8],
+    inout tag: [u8],
+) -> AesGcmError {
+    if key.len != 16 && key.len != 32 {
+        return AesGcmError.InvalidKeyLen;
+    }
+    if nonce.len == 0 {
+        return AesGcmError.InvalidNonceLen;
+    }
+    if tag.len != 16 {
+        return AesGcmError.InvalidTagLen;
+    }
+    if ciphertext.len != plaintext.len {
+        return AesGcmError.BufferMismatch;
+    }
+    var ak: AesKey = @zeroed();
+    aes_init_key(inout ak, key);
+    var h: [u32; 4] = @zeroed();
+    var j0: [u8; 16] = @zeroed();
+    gcm_prepare(ak, nonce, inout h, inout j0);
+    gcm_ctr_xor(ak, j0, plaintext, inout ciphertext);
+    gcm_compute_tag(ak, h, j0, aad, ciphertext, inout tag);
+    return AesGcmError.Ok;
+}
+
+@no_recursion
+export "C" fn aes_gcm_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ciphertext: [u8],
+    tag: [u8],
+    inout plaintext: [u8],
+) -> AesGcmError {
+    if key.len != 16 && key.len != 32 {
+        return AesGcmError.InvalidKeyLen;
+    }
+    if nonce.len == 0 {
+        return AesGcmError.InvalidNonceLen;
+    }
+    if tag.len != 16 {
+        return AesGcmError.InvalidTagLen;
+    }
+    if ciphertext.len != plaintext.len {
+        return AesGcmError.BufferMismatch;
+    }
+    var ak: AesKey = @zeroed();
+    aes_init_key(inout ak, key);
+    var h: [u32; 4] = @zeroed();
+    var j0: [u8; 16] = @zeroed();
+    gcm_prepare(ak, nonce, inout h, inout j0);
+
+    var expected: [u8; 16] = @zeroed();
+    gcm_compute_tag(ak, h, j0, aad, ciphertext, inout expected);
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while i < 16 {
+        diff = diff | (expected[i] ^ tag[i]);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return AesGcmError.AuthFailed;
+    }
+    gcm_ctr_xor(ak, j0, ciphertext, inout plaintext);
+    return AesGcmError.Ok;
+}
