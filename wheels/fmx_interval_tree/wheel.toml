@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_interval_tree"
+category = "collections"
+entry = "fmx_interval_tree.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc static-pool augmented red-black interval tree with coalescing insert, split remove, overlap query and invariant self-check"

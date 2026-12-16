@@ -1,0 +1,19 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_regex_nfa"
+version = "0.1.0"
+kind = "library"
+category = "text"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Pure-Fermix zero-alloc deterministic Thompson NFA regex engine with fixed state table and O(N*M) ReDoS-resistant matching"
+
+[entrypoints]
+source = "fmx_regex_nfa.fmx"
+verifier = "verify.py"
+abi_header = "export-h"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]

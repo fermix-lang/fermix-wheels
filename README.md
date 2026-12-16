@@ -17,7 +17,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 
-## Wheel Catalog (45 Wheels)
+## Wheel Catalog (51 Wheels)
 
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
@@ -66,6 +66,12 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_protobuf_wire`](wheels/fmx_protobuf_wire/) | Protocols / Binary | Pure-Fermix freestanding Protobuf wire-format Varint/ZigZag/tag/message validator with 10-byte overflow gates and bounded field scanning | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (Varint/ZigZag/tag vectors + 9 adversarial truncation/overflow gates) |
 | [`wheels/fmx_msgpack`](wheels/fmx_msgpack/) | Protocols / Binary | Pure-Fermix freestanding MessagePack big-endian decoder and iterative 16-level bounded container validator with 0xC1/length/depth gates | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (official map/array vectors + 10 adversarial length/depth gates) |
 | [`wheels/fmx_bloom_filter`](wheels/fmx_bloom_filter/) | Collections / Data Structures | Pure-Fermix freestanding slice-backed Bloom filter with FNV-1a + splitmix64 double hashing, `k` in 1..8, and union/popcount helpers | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (hash/insert/query/union + k/empty/size/canary gates) |
+| [`wheels/fmx_blake3`](wheels/fmx_blake3/) | Cryptography / Hashing | Zero-alloc freestanding BLAKE3 hash, keyed hash, derive-key and streaming XOF with 1024-byte chunk Merkle tree reduction | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (official BLAKE3 131B vectors + 1-byte streaming + keyed/derive gates) |
+| [`wheels/fmx_x25519`](wheels/fmx_x25519/) | Cryptography / Key Agreement | Zero-alloc freestanding constant-time Curve25519/X25519 Montgomery ladder with weak/low-order public-key rejection | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (RFC 7748 vectors + 1000-round chain + DH + weak-key gates) |
+| [`wheels/fmx_slip_cobs`](wheels/fmx_slip_cobs/) | Protocols / Embedded | Zero-alloc freestanding RFC 1055 SLIP and COBS serial link frame codecs with strict escape/truncation/overflow rejection | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (SLIP/COBS vectors, 254/255 boundaries, malformed frames) |
+| [`wheels/fmx_interval_tree`](wheels/fmx_interval_tree/) | Collections / Data Structures | Zero-alloc static-pool augmented red-black interval tree with coalescing insert, split remove, overlap query and invariant self-check | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (2500-step model equivalence + RB/max_end/height invariants) |
+| [`wheels/fmx_regex_nfa`](wheels/fmx_regex_nfa/) | Text / Parsing | Deterministic Thompson NFA regex engine with fixed 256-state table, iterative shunting-yard compile and O(N*M) ReDoS-immune matching | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (classes/anchors/escapes + malformed patterns + pathological ReDoS) |
+| [`wheels/fmx_deflate`](wheels/fmx_deflate/) | Compression / Codecs | Zero-alloc freestanding RFC 1951 Deflate decompressor covering stored, fixed Huffman and dynamic Huffman blocks | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (zlib stored/fixed/dynamic vectors + 16 malformed stream rejections) |
 
 ## FMXPKG Registry Packaging
 

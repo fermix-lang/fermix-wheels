@@ -1,0 +1,191 @@
+module fmx_slip_cobs;
+
+// Pure-Fermix zero-alloc freestanding SLIP (RFC 1055) + COBS (Consistent
+// Overhead Byte Stuffing) serial link frame codecs.
+//
+// SLIP wire format:
+//   END = 0xC0, ESC = 0xDB, ESC_END = 0xDC, ESC_ESC = 0xDD
+//   - slip_encode appends a trailing END delimiter.
+//   - slip_decode accepts an optional leading END + one trailing END, rejects
+//     dangling ESC, invalid escape pairs, missing END, and trailing bytes after END.
+//
+// COBS wire format (encoded frame excludes the trailing 0x00 delimiter):
+//   - cobs_encode produces zero-free code/data bytes; empty input -> {0x01}.
+//   - cobs_decode rejects embedded 0x00, truncated blocks, and invalid code 0.
+
+const SLIP_END: u8 = 0xC0;
+const SLIP_ESC: u8 = 0xDB;
+const SLIP_ESC_END: u8 = 0xDC;
+const SLIP_ESC_ESC: u8 = 0xDD;
+
+@no_recursion
+export "C" fn slip_encode(inout out: [u8], input: [u8]) -> i64 {
+    var op: usize = 0;
+    var i: usize = 0;
+    while i < input.len {
+        let b: u8 = input[i];
+        if b == SLIP_END {
+            if op + 2 > out.len {
+                return -1;
+            }
+            out[op] = SLIP_ESC;
+            out[op + 1] = SLIP_ESC_END;
+            op = op + 2;
+        } else if b == SLIP_ESC {
+            if op + 2 > out.len {
+                return -1;
+            }
+            out[op] = SLIP_ESC;
+            out[op + 1] = SLIP_ESC_ESC;
+            op = op + 2;
+        } else {
+            if op + 1 > out.len {
+                return -1;
+            }
+            out[op] = b;
+            op = op + 1;
+        }
+        i = i + 1;
+    }
+    if op + 1 > out.len {
+        return -1;
+    }
+    out[op] = SLIP_END;
+    op = op + 1;
+    return op as i64;
+}
+
+@no_recursion
+export "C" fn slip_decode(inout out: [u8], input: [u8]) -> i64 {
+    if input.len == 0 {
+        return -4;
+    }
+    var i: usize = 0;
+    // Allow one optional leading END delimiter for back-to-back framing.
+    if input.len > 1 && input[0] == SLIP_END {
+        i = 1;
+    }
+    var op: usize = 0;
+    var ended: bool = false;
+    while i < input.len {
+        let rb: u8 = input[i];
+        i = i + 1;
+        if ended {
+            return -5;
+        }
+        if rb == SLIP_END {
+            ended = true;
+            continue;
+        }
+        var b: u8 = rb;
+        if rb == SLIP_ESC {
+            if i >= input.len {
+                return -2;
+            }
+            let nb: u8 = input[i];
+            i = i + 1;
+            if nb == SLIP_ESC_END {
+                b = SLIP_END;
+            } else if nb == SLIP_ESC_ESC {
+                b = SLIP_ESC;
+            } else {
+                return -3;
+            }
+        }
+        if op + 1 > out.len {
+            return -1;
+        }
+        out[op] = b;
+        op = op + 1;
+    }
+    if !ended {
+        return -4;
+    }
+    return op as i64;
+}
+
+@no_recursion
+export "C" fn cobs_encode(inout out: [u8], input: [u8]) -> i64 {
+    if out.len == 0 {
+        return -1;
+    }
+    var code_idx: usize = 0;
+    var code: u32 = 1;
+    var op: usize = 1;
+    out[0] = 1;
+    var i: usize = 0;
+    while i < input.len {
+        let b: u8 = input[i];
+        if b == 0 {
+            out[code_idx] = code as u8;
+            if op + 1 > out.len {
+                return -1;
+            }
+            code_idx = op;
+            out[op] = 1;
+            op = op + 1;
+            code = 1;
+        } else {
+            if code == 255 {
+                out[code_idx] = 255;
+                if op + 1 > out.len {
+                    return -1;
+                }
+                code_idx = op;
+                out[op] = 1;
+                op = op + 1;
+                code = 1;
+            }
+            if op + 1 > out.len {
+                return -1;
+            }
+            out[op] = b;
+            op = op + 1;
+            code = code + 1;
+        }
+        i = i + 1;
+    }
+    out[code_idx] = code as u8;
+    return op as i64;
+}
+
+@no_recursion
+export "C" fn cobs_decode(inout out: [u8], input: [u8]) -> i64 {
+    if input.len == 0 {
+        return -3;
+    }
+    var ip: usize = 0;
+    var op: usize = 0;
+    while ip < input.len {
+        let code: usize = input[ip] as usize;
+        ip = ip + 1;
+        if code == 0 {
+            return -2;
+        }
+        var j: usize = 1;
+        while j < code {
+            if ip >= input.len {
+                return -3;
+            }
+            let b: u8 = input[ip];
+            ip = ip + 1;
+            if b == 0 {
+                return -2;
+            }
+            if op + 1 > out.len {
+                return -1;
+            }
+            out[op] = b;
+            op = op + 1;
+            j = j + 1;
+        }
+        if code < 255 && ip < input.len {
+            if op + 1 > out.len {
+                return -1;
+            }
+            out[op] = 0;
+            op = op + 1;
+        }
+    }
+    return op as i64;
+}

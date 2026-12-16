@@ -13,7 +13,7 @@
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 
-## 轮子目录（45 个轮子）
+## 轮子目录（51 个轮子）
 
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
@@ -62,6 +62,12 @@
 | [`wheels/fmx_protobuf_wire`](wheels/fmx_protobuf_wire/) | 协议 / 二进制 | 纯 Fermix 裸机 Protobuf 线缆格式 Varint/ZigZag/Tag/消息校验器，含 10 字节溢出门禁与有界字段扫描 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（Varint/ZigZag/Tag 向量 + 9 项截断/溢出对抗门禁） |
 | [`wheels/fmx_msgpack`](wheels/fmx_msgpack/) | 协议 / 二进制 | 纯 Fermix 裸机 MessagePack 大端解码器与 16 层迭代有界容器校验器，含 0xC1/长度/深度门禁 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（官方 map/array 向量 + 10 项长度/深度对抗门禁） |
 | [`wheels/fmx_bloom_filter`](wheels/fmx_bloom_filter/) | 集合 / 数据结构 | 纯 Fermix 裸机切片型布隆过滤器，FNV-1a + splitmix64 双重哈希、`k` 限 1..8，含并集与位计数辅助 | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（哈希/插入/查询/并集 + k/空/尺寸/金丝雀门禁） |
+| [`wheels/fmx_blake3`](wheels/fmx_blake3/) | 密码学 / 哈希 | 零堆裸机 BLAKE3 哈希、keyed 哈希、derive-key 与流式 XOF，支持 1024 字节分块 Merkle 树归约 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（官方 BLAKE3 131B 向量 + 单字节流式 + keyed/derive 门禁） |
+| [`wheels/fmx_x25519`](wheels/fmx_x25519/) | 密码学 / 密钥协商 | 零堆裸机恒定时间 Curve25519/X25519 Montgomery 阶梯，拒绝全零与低阶公钥 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（RFC 7748 向量 + 1000 轮迭代 + DH + 弱公钥门禁） |
+| [`wheels/fmx_slip_cobs`](wheels/fmx_slip_cobs/) | 协议 / 嵌入式 | 零堆裸机 RFC 1055 SLIP 与 COBS 串口链路帧编解码器，严格拒绝悬挂转义/截断/溢出 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（SLIP/COBS 向量、254/255 边界与畸形帧） |
+| [`wheels/fmx_interval_tree`](wheels/fmx_interval_tree/) | 集合 / 数据结构 | 零堆静态节点池增广红黑区间树，支持合并插入、分裂删除、重叠区间查询与不变量自检 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（2500 步参考模型等价 + 红黑/max_end/树高不变量） |
+| [`wheels/fmx_regex_nfa`](wheels/fmx_regex_nfa/) | 文本 / 解析 | 确定性 Thompson NFA 正则引擎，256 状态固定容量表、迭代调车场编译与 O(N*M) 抗 ReDoS 匹配 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（字符类/锚点/转义 + 畸形模式 + 病态 ReDoS） |
+| [`wheels/fmx_deflate`](wheels/fmx_deflate/) | 压缩 / 编解码 | 零堆裸机 RFC 1951 Deflate 解压器，完整覆盖 stored、fixed Huffman 与 dynamic Huffman 块 | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（zlib stored/fixed/dynamic 向量 + 16 项畸形流拒绝） |
 
 ## FMXPKG 标准化打包与索引
 
