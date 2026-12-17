@@ -1,0 +1,25 @@
+format = "FMXPKG-LAUNCHER/1"
+
+[[entries]]
+id = "fmx_os_wc"
+command = "wc"
+package = "fmx_os_wc"
+description = "Count lines, words, and bytes"
+
+[[entries]]
+id = "fmx_os_grep"
+command = "grep"
+package = "fmx_os_grep"
+description = "Search text streams"
+
+[[entries]]
+id = "fmx_os_hexdump"
+command = "hexdump"
+package = "fmx_os_hexdump"
+description = "Inspect binary data"
+
+[[entries]]
+id = "fmx_os_sha256sum"
+command = "sha256sum"
+package = "fmx_os_sha256sum"
+description = "Print SHA-256 digests"

@@ -1,0 +1,11 @@
+format = "FMXPKG-ASSET/1"
+group = "fonts"
+encoding = "utf-8"
+fallback = "latin8x8"
+
+[[fonts]]
+name = "latin8x8"
+path = "fonts/latin8x8.fmxfont"
+glyph_width = 8
+glyph_height = 8
+codepoints = "U+0020..U+007E"

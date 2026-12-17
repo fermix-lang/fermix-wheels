@@ -1,0 +1,26 @@
+format = "FMXENC1"
+count = 4
+
+[[glyphs]]
+codepoint = 0x20
+advance_x = 8
+flags = 0
+bitmap = "00,00,00,00,00,00,00,00"
+
+[[glyphs]]
+codepoint = 0x41
+advance_x = 8
+flags = 0
+bitmap = "18,3C,66,66,7E,66,66,00"
+
+[[glyphs]]
+codepoint = 0x30
+advance_x = 8
+flags = 0
+bitmap = "3C,66,6E,76,66,66,3C,00"
+
+[[glyphs]]
+codepoint = 0x2E
+advance_x = 8
+flags = 0
+bitmap = "00,00,00,00,00,18,18,00"

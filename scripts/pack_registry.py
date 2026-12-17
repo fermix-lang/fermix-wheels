@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tomllib
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,12 +53,66 @@ SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Z
 PACKAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{8}$")
+TARGET_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+OS_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 VALID_CAPABILITIES: frozenset[str] = frozenset(
     {"Asm", "Clock", "FFI", "FS", "IO", "Mem", "Net", "Proc", "Rand", "Sync"}
 )
 VALID_C_STDS: frozenset[str] = frozenset({"c89", "c99", "c23"})
-VALID_KINDS: frozenset[str] = frozenset({"library", "bare-metal", "asset", "tool"})
+VALID_KINDS: frozenset[str] = frozenset({"library", "bare-metal", "asset", "tool", "userspace"})
+VALID_RUNTIMES: frozenset[str] = frozenset({"fermix_std", "none"})
+VALID_OS_COMPONENTS: frozenset[str] = frozenset({"asset", "userspace"})
+PACKAGE_ROOTS: tuple[str, ...] = ("wheels", "userspace", "assets")
 EXCLUDED_PACK_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store"})
+_COMPARATOR_RE = re.compile(r"(>=|<=|==|!=|=|>|<|\^|~)?\s*([^\s,]+)")
+_PARTIAL_VERSION_RE = re.compile(
+    r"^(?:v)?([0-9]+|x|X|\*)(?:\.([0-9]+|x|X|\*))?(?:\.([0-9]+|x|X|\*))?"
+    r"(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
+)
+
+
+@dataclass(frozen=True)
+class FmxPkgDependency:
+    name: str
+    constraint: str
+    optional: bool = False
+
+
+@dataclass(frozen=True)
+class FmxPkgTargets:
+    platforms: tuple[str, ...] = ("fermix-os", "freestanding")
+    arches: tuple[str, ...] = ("any",)
+    abis: tuple[str, ...] = ("fmx-abi-1",)
+    runtime: str = "fermix_std"
+
+
+DEFAULT_TARGETS = FmxPkgTargets()
+
+
+@dataclass(frozen=True)
+class SemVer:
+    major: int
+    minor: int
+    patch: int
+    prerelease: tuple[str, ...] = ()
+    build: str = ""
+
+    @classmethod
+    def parse(cls, raw: str, context: str = "version") -> SemVer:
+        text = raw.strip()
+        if not SEMVER_RE.match(text):
+            raise ValueError(f"{context}: invalid SemVer {raw!r}")
+        core, _, build = text.partition("+")
+        core, _, pre = core.partition("-")
+        major_s, minor_s, patch_s = core.split(".")
+        prerelease = tuple(part for part in pre.split(".") if part) if pre else ()
+        return cls(
+            major=int(major_s),
+            minor=int(minor_s),
+            patch=int(patch_s),
+            prerelease=prerelease,
+            build=build,
+        )
 
 
 @dataclass(frozen=True)
@@ -77,6 +132,10 @@ class FmxPkgManifest:
     freestanding: bool
     c_stds: tuple[str, ...]
     directory: Path
+    dependencies: tuple[FmxPkgDependency, ...] = ()
+    targets: FmxPkgTargets = DEFAULT_TARGETS
+    os_component: str | None = None
+    os_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +239,353 @@ def validate_capability_flags(
     return forbid_raw_ffi, freestanding
 
 
+def parse_semver(raw: str, context: str = "version") -> SemVer:
+    return SemVer.parse(raw, context)
+
+
+def compare_semver(a: SemVer, b: SemVer) -> int:
+    for left, right in ((a.major, b.major), (a.minor, b.minor), (a.patch, b.patch)):
+        if left != right:
+            return -1 if left < right else 1
+    if not a.prerelease and not b.prerelease:
+        return 0
+    if not a.prerelease:
+        return 1
+    if not b.prerelease:
+        return -1
+    for left_id, right_id in zip(a.prerelease, b.prerelease, strict=False):
+        if left_id == right_id:
+            continue
+        left_num = left_id.isdigit()
+        right_num = right_id.isdigit()
+        if left_num and right_num:
+            return -1 if int(left_id) < int(right_id) else 1
+        if left_num != right_num:
+            return -1 if left_num else 1
+        return -1 if left_id < right_id else 1
+    if len(a.prerelease) == len(b.prerelease):
+        return 0
+    return -1 if len(a.prerelease) < len(b.prerelease) else 1
+
+
+@dataclass(frozen=True)
+class _PartialVersion:
+    major: int | None
+    minor: int | None
+    patch: int | None
+    prerelease: tuple[str, ...]
+    build: str
+
+
+@dataclass(frozen=True)
+class _Comparator:
+    op: str
+    version: _PartialVersion
+
+
+def _parse_partial_version(raw: str, context: str) -> _PartialVersion:
+    match = _PARTIAL_VERSION_RE.match(raw.strip())
+    if match is None:
+        raise ValueError(f"{context}: invalid version spec {raw!r}")
+    parts = match.groups()
+    major_s, minor_s, patch_s, pre_s, build_s = parts
+
+    def _part_to_int(part: str | None) -> int | None:
+        if part is None or part in ("x", "X", "*"):
+            return None
+        return int(part)
+
+    major = _part_to_int(major_s)
+    minor = _part_to_int(minor_s)
+    patch = _part_to_int(patch_s)
+    if major is None and (minor is not None or patch is not None or pre_s):
+        raise ValueError(f"{context}: invalid wildcard version {raw!r}")
+    if patch is None and pre_s:
+        raise ValueError(f"{context}: prerelease requires full SemVer, got {raw!r}")
+    prerelease = tuple(part for part in pre_s.split(".") if part) if pre_s else ()
+    return _PartialVersion(
+        major=major,
+        minor=minor,
+        patch=patch,
+        prerelease=prerelease,
+        build=build_s or "",
+    )
+
+
+def _full_semver(part: _PartialVersion) -> SemVer:
+    return SemVer(
+        major=part.major or 0,
+        minor=part.minor or 0,
+        patch=part.patch or 0,
+        prerelease=part.prerelease,
+        build=part.build,
+    )
+
+
+def _lower_bound(part: _PartialVersion, major: int, minor: int, patch: int) -> SemVer:
+    return SemVer(
+        major=major,
+        minor=minor,
+        patch=patch,
+        prerelease=part.prerelease,
+        build=part.build,
+    )
+
+
+def _validate_comparator(comp: _Comparator, context: str) -> None:
+    part = comp.version
+    if part.major is None and comp.op not in ("", "^", "~", "=", "=="):
+        raise ValueError(f"{context}: wildcard cannot be combined with operator {comp.op!r}")
+    if comp.op == "!=" and part.major is None:
+        raise ValueError(f"{context}: wildcard cannot be combined with operator '!='")
+
+
+def _comparator_matches(version: SemVer, comp: _Comparator, context: str) -> bool:
+    op = comp.op
+    part = comp.version
+    if part.major is None:
+        return True
+
+    major = part.major
+    minor = part.minor
+    patch = part.patch
+    if op in ("", "^", "~", "=", "==", "!=") and (minor is None or patch is None):
+        low_minor = minor or 0
+        low_patch = patch or 0
+        low = SemVer(major, low_minor, low_patch, part.prerelease, part.build)
+        if minor is None:
+            high = SemVer(major + 1, 0, 0)
+        elif op in ("", "^"):
+            if major > 0:
+                high = SemVer(major + 1, 0, 0)
+            elif low_minor > 0:
+                high = SemVer(0, low_minor + 1, 0)
+            else:
+                high = SemVer(0, 0, low_patch + 1)
+        else:
+            high = SemVer(major, low_minor + 1, 0)
+        in_range = compare_semver(version, low) >= 0 and compare_semver(version, high) < 0
+        return not in_range if op == "!=" else in_range
+
+    full = _full_semver(part)
+    if op == "=" or op == "==":
+        return compare_semver(version, full) == 0
+    if op == "!=":
+        return compare_semver(version, full) != 0
+    if op == ">":
+        return compare_semver(version, full) > 0
+    if op == ">=":
+        return compare_semver(version, full) >= 0
+    if op == "<":
+        return compare_semver(version, full) < 0
+    if op == "<=":
+        return compare_semver(version, full) <= 0
+    if op == "~":
+        high = SemVer(full.major, full.minor + 1, 0)
+        return compare_semver(version, full) >= 0 and compare_semver(version, high) < 0
+    # Bare version and caret both use SemVer caret compatibility.
+    if full.major > 0:
+        high = SemVer(full.major + 1, 0, 0)
+    elif full.minor > 0:
+        high = SemVer(0, full.minor + 1, 0)
+    else:
+        high = SemVer(0, 0, full.patch + 1)
+    return compare_semver(version, full) >= 0 and compare_semver(version, high) < 0
+
+
+def parse_version_constraint(
+    raw: str, context: str = "version constraint"
+) -> tuple[tuple[_Comparator, ...], ...]:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{context}: empty version constraint")
+    groups: list[tuple[_Comparator, ...]] = []
+    for group_raw in text.split("||"):
+        group_text = group_raw.strip()
+        if not group_text:
+            raise ValueError(f"{context}: empty alternation in constraint {raw!r}")
+        if group_text.startswith(",") or group_text.endswith(",") or ",," in group_text:
+            raise ValueError(f"{context}: malformed comma in constraint {raw!r}")
+        comparators: list[_Comparator] = []
+        pos = 0
+        while pos < len(group_text):
+            while pos < len(group_text) and (
+                group_text[pos].isspace() or group_text[pos] == ","
+            ):
+                pos += 1
+            if pos >= len(group_text):
+                break
+            match = _COMPARATOR_RE.match(group_text, pos)
+            if match is None:
+                raise ValueError(
+                    f"{context}: malformed version constraint {raw!r} near {group_text[pos:]!r}"
+                )
+            op = match.group(1) or ""
+            part = _parse_partial_version(match.group(2), context)
+            comp = _Comparator(op=op, version=part)
+            _validate_comparator(comp, context)
+            comparators.append(comp)
+            pos = match.end()
+        if not comparators:
+            raise ValueError(f"{context}: empty version constraint group in {raw!r}")
+        groups.append(tuple(comparators))
+    return tuple(groups)
+
+
+def normalize_version_constraint(raw: object, context: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{context}: dependency version constraint must be a non-empty string")
+    text = raw.strip()
+    parse_version_constraint(text, context)
+    return text
+
+
+def version_satisfies(version: str | SemVer, constraint: str) -> bool:
+    parsed_version = parse_semver(version) if isinstance(version, str) else version
+    groups = parse_version_constraint(constraint)
+    for comparators in groups:
+        if parsed_version.prerelease:
+            same_base = any(
+                comp.version.prerelease
+                and _full_semver(comp.version).major == parsed_version.major
+                and _full_semver(comp.version).minor == parsed_version.minor
+                and _full_semver(comp.version).patch == parsed_version.patch
+                for comp in comparators
+            )
+            if not same_base:
+                continue
+        if all(_comparator_matches(parsed_version, comp, "constraint") for comp in comparators):
+            return True
+    return False
+
+
+def _normalize_target_tokens(
+    raw: object,
+    *,
+    field: str,
+    default: tuple[str, ...],
+    context: str,
+) -> tuple[str, ...]:
+    if raw is None:
+        return default
+    if not isinstance(raw, list) or not raw or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{context}: targets.{field} must be a non-empty list of strings")
+    tokens = [item.strip() for item in raw]
+    if any(not TARGET_TOKEN_RE.match(token) for token in tokens):
+        raise ValueError(f"{context}: targets.{field} contains an invalid token: {tokens!r}")
+    if len(set(tokens)) != len(tokens):
+        raise ValueError(f"{context}: targets.{field} must not contain duplicates")
+    return tuple(sorted(tokens))
+
+
+def load_dependencies(raw: object, context: str) -> tuple[FmxPkgDependency, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: [dependencies] must be a table")
+    dependencies: list[FmxPkgDependency] = []
+    for raw_name in sorted(raw):
+        name = str(raw_name).strip()
+        if not PACKAGE_NAME_RE.match(name):
+            raise ValueError(f"{context}: invalid dependency package name {name!r}")
+        value = raw[raw_name]
+        optional = False
+        if isinstance(value, str):
+            constraint_raw: object = value
+        elif isinstance(value, dict):
+            unknown_keys = sorted(set(value) - {"version", "optional"})
+            if unknown_keys:
+                raise ValueError(
+                    f"{context}: dependency `{name}` has unsupported key(s): {unknown_keys!r}"
+                )
+            constraint_raw = value.get("version")
+            optional_raw = value.get("optional", False)
+            if not isinstance(optional_raw, bool):
+                raise ValueError(f"{context}: dependency `{name}` optional must be a boolean")
+            optional = optional_raw
+        else:
+            raise ValueError(
+                f"{context}: dependency `{name}` must be a version string or inline table"
+            )
+        constraint = normalize_version_constraint(constraint_raw, f"{context} dependency `{name}`")
+        dependencies.append(FmxPkgDependency(name=name, constraint=constraint, optional=optional))
+    return tuple(dependencies)
+
+
+def load_targets(raw: object, context: str) -> FmxPkgTargets:
+    if raw is None:
+        return DEFAULT_TARGETS
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: [targets] must be a table")
+    aliases = {"platform": "platforms", "arch": "arches", "abi": "abis"}
+    normalized: dict[str, object] = {}
+    for key, value in raw.items():
+        canonical_key = aliases.get(str(key), str(key))
+        if canonical_key in normalized:
+            raise ValueError(f"{context}: duplicate targets key {canonical_key!r}")
+        normalized[canonical_key] = value
+    unknown_keys = sorted(set(normalized) - {"platforms", "arches", "abis", "runtime"})
+    if unknown_keys:
+        raise ValueError(f"{context}: targets has unsupported key(s): {unknown_keys!r}")
+    platforms = _normalize_target_tokens(
+        normalized.get("platforms"),
+        field="platforms",
+        default=DEFAULT_TARGETS.platforms,
+        context=context,
+    )
+    arches = _normalize_target_tokens(
+        normalized.get("arches"),
+        field="arches",
+        default=DEFAULT_TARGETS.arches,
+        context=context,
+    )
+    abis = _normalize_target_tokens(
+        normalized.get("abis"),
+        field="abis",
+        default=DEFAULT_TARGETS.abis,
+        context=context,
+    )
+    runtime_raw = normalized.get("runtime", DEFAULT_TARGETS.runtime)
+    if not isinstance(runtime_raw, str) or runtime_raw.strip() not in VALID_RUNTIMES:
+        raise ValueError(
+            f"{context}: targets.runtime must be one of {sorted(VALID_RUNTIMES)!r}, "
+            f"got {runtime_raw!r}"
+        )
+    return FmxPkgTargets(
+        platforms=platforms,
+        arches=arches,
+        abis=abis,
+        runtime=runtime_raw.strip(),
+    )
+
+
+def load_os_metadata(
+    raw: object, *, kind: str, category: str, context: str
+) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: [os] must be a table")
+    unknown_keys = sorted(set(raw) - {"component", "group"})
+    if unknown_keys:
+        raise ValueError(f"{context}: [os] has unsupported key(s): {unknown_keys!r}")
+    component = str(raw.get("component", "")).strip()
+    if component not in VALID_OS_COMPONENTS:
+        raise ValueError(
+            f"{context}: os.component must be one of {sorted(VALID_OS_COMPONENTS)!r}, "
+            f"got {component!r}"
+        )
+    if kind in VALID_OS_COMPONENTS and component != kind:
+        raise ValueError(
+            f"{context}: os.component ({component!r}) must match package.kind ({kind!r})"
+        )
+    group_raw = raw.get("group", category)
+    group = str(group_raw).strip()
+    if not OS_GROUP_RE.match(group):
+        raise ValueError(f"{context}: os.group must match {OS_GROUP_RE.pattern}, got {group!r}")
+    return component, group
+
+
 def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     pkg = data.get("package")
@@ -243,8 +649,12 @@ def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
         or not verifier_path.is_relative_to(resolved_dir)
     ):
         raise ValueError(f"{path}: entrypoints.verifier missing or not found: {verifier!r}")
-    if abi_header not in ("export-h", "lib"):
-        raise ValueError(f"{path}: entrypoints.abi_header must be 'export-h' or 'lib'")
+    if abi_header not in ("export-h", "lib", "none"):
+        raise ValueError(
+            f"{path}: entrypoints.abi_header must be 'export-h', 'lib', or 'none'"
+        )
+    if abi_header == "none" and kind != "asset":
+        raise ValueError(f"{path}: entrypoints.abi_header 'none' is only valid for kind 'asset'")
 
     using = normalize_using(caps.get("using"), str(path))
     c_stds = normalize_c_stds(caps.get("c_stds"), str(path))
@@ -254,6 +664,13 @@ def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
         freestanding=caps.get("freestanding", True),
         c_stds=c_stds,
         context=str(path),
+    )
+    dependencies = load_dependencies(data.get("dependencies"), str(path))
+    if any(dep.name == name for dep in dependencies):
+        raise ValueError(f"{path}: package `{name}` must not depend on itself")
+    targets = load_targets(data.get("targets"), str(path))
+    os_component, os_group = load_os_metadata(
+        data.get("os"), kind=kind, category=category, context=str(path)
     )
 
     return FmxPkgManifest(
@@ -272,14 +689,144 @@ def load_fmxpkg_manifest(path: Path) -> FmxPkgManifest:
         freestanding=freestanding,
         c_stds=c_stds,
         directory=directory,
+        dependencies=dependencies,
+        targets=targets,
+        os_component=os_component,
+        os_group=os_group,
     )
 
 
 def discover_fmxpkgs(root: Path = ROOT) -> list[FmxPkgManifest]:
-    wheels_dir = root / "wheels"
-    if not wheels_dir.is_dir():
-        return []
-    return [load_fmxpkg_manifest(p) for p in sorted(wheels_dir.glob("*/fmxpkg.toml"))]
+    discovered: dict[str, FmxPkgManifest] = {}
+    for group in PACKAGE_ROOTS:
+        group_dir = root / group
+        if not group_dir.is_dir():
+            continue
+        for manifest_path in sorted(group_dir.glob("*/fmxpkg.toml")):
+            pkg = load_fmxpkg_manifest(manifest_path)
+            if pkg.name in discovered:
+                raise ValueError(
+                    f"Duplicate FMXPKG package name `{pkg.name}`: "
+                    f"{discovered[pkg.name].directory} and {pkg.directory}"
+                )
+            discovered[pkg.name] = pkg
+    return [discovered[name] for name in sorted(discovered)]
+
+
+@dataclass(frozen=True)
+class DependencyResolution:
+    topological_order: tuple[str, ...]
+    closures: dict[str, tuple[str, ...]]
+
+
+def resolve_dependency_graph(packages: Sequence[FmxPkgManifest]) -> DependencyResolution:
+    """Validate dependency constraints, reject cycles, and compute closures/topological order."""
+    by_name: dict[str, FmxPkgManifest] = {}
+    for pkg in packages:
+        if pkg.name in by_name:
+            raise ValueError(f"Duplicate FMXPKG package name `{pkg.name}`")
+        by_name[pkg.name] = pkg
+
+    edges: dict[str, tuple[str, ...]] = {}
+    for name in sorted(by_name):
+        pkg = by_name[name]
+        resolved_deps: list[str] = []
+        for dep in pkg.dependencies:
+            if dep.name == name:
+                raise ValueError(f"Package `{name}` must not depend on itself")
+            if dep.name not in by_name:
+                if dep.optional:
+                    continue
+                raise ValueError(
+                    f"Package `{name}` depends on missing package `{dep.name}` "
+                    f"({dep.constraint})"
+                )
+            target = by_name[dep.name]
+            if not version_satisfies(target.version, dep.constraint):
+                raise ValueError(
+                    f"Package `{name}` requires `{dep.name}` {dep.constraint}, "
+                    f"but registry provides {target.version}"
+                )
+            if dep.name not in resolved_deps:
+                resolved_deps.append(dep.name)
+        edges[name] = tuple(sorted(resolved_deps))
+
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    order: list[str] = []
+
+    def visit(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for dep_name in edges[node]:
+            dep_state = state.get(dep_name, 0)
+            if dep_state == 0:
+                visit(dep_name)
+            elif dep_state == 1:
+                cycle_start = stack.index(dep_name)
+                cycle = [*stack[cycle_start:], dep_name]
+                raise ValueError("Dependency cycle detected: " + " -> ".join(cycle))
+        stack.pop()
+        state[node] = 2
+        order.append(node)
+
+    for name in sorted(edges):
+        if state.get(name, 0) == 0:
+            visit(name)
+
+    closures: dict[str, tuple[str, ...]] = {}
+    for name in sorted(edges):
+        seen: set[str] = set()
+        pending = list(edges[name])
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(edges[current])
+        closures[name] = tuple(sorted(seen))
+    return DependencyResolution(topological_order=tuple(order), closures=closures)
+
+
+def validate_dependency_graph(packages: Sequence[FmxPkgManifest]) -> list[str]:
+    try:
+        resolve_dependency_graph(packages)
+    except ValueError as exc:
+        return [str(exc)]
+    return []
+
+
+def detect_dependency_cycles(packages: Sequence[FmxPkgManifest]) -> list[list[str]]:
+    """Return every dependency cycle (as node paths) without raising on cycles."""
+    by_name = {pkg.name: pkg for pkg in packages}
+    edges: dict[str, list[str]] = {
+        name: sorted({dep.name for dep in pkg.dependencies if dep.name in by_name})
+        for name, pkg in by_name.items()
+    }
+    cycles: list[list[str]] = []
+    seen_cycles: set[tuple[str, ...]] = set()
+    for start in sorted(by_name):
+        stack: list[tuple[str, ...]] = [(start,)]
+        while stack:
+            path = stack.pop()
+            node = path[-1]
+            for nxt in edges.get(node, []):
+                if nxt == start:
+                    canonical = tuple(sorted(set(path)))
+                    if canonical not in seen_cycles:
+                        seen_cycles.add(canonical)
+                        cycles.append([*path, start])
+                elif nxt not in path:
+                    stack.append((*path, nxt))
+    return cycles
+
+
+def compute_content_sha256(files: Sequence[tuple[str, bytes]]) -> str:
+    sorted_files = sorted(files, key=lambda item: item[0].encode("utf-8"))
+    canonical = "".join(
+        f"{sha256_bytes(content)}  {rel_path}\n" for rel_path, content in sorted_files
+    )
+    return sha256_bytes(canonical.encode("utf-8"))
 
 
 def collect_package_files(pkg_dir: Path) -> list[tuple[str, bytes]]:
@@ -499,17 +1046,24 @@ def pack_registry(
     out_dir: Path | None = None,
     wheel_filter: str | None = None,
 ) -> dict[str, Any]:
-    """Pack wheels into `out_dir/packages/*.fmxpkg` and emit `manifest.json` + `SHA256SUMS`."""
+    """Pack packages into `out_dir/packages/*.fmxpkg` and emit `manifest.json` + `SHA256SUMS`."""
     dest = out_dir if out_dir is not None else (root / "dist")
     packages_dir = dest / "packages"
     packages_dir.mkdir(parents=True, exist_ok=True)
 
     contract = load_toolchain_contract(root / "TOOLCHAIN.toml")
-    manifests = discover_fmxpkgs(root)
+    all_manifests = discover_fmxpkgs(root)
+    resolution_all = resolve_dependency_graph(all_manifests)
     if wheel_filter:
-        manifests = [m for m in manifests if m.name == wheel_filter]
+        selected = {m.name for m in all_manifests if m.name == wheel_filter}
+        if selected:
+            selected.update(resolution_all.closures[wheel_filter])
+        manifests = [m for m in all_manifests if m.name in selected]
+    else:
+        manifests = all_manifests
     if not manifests:
         raise ValueError("No FMXPKG manifests found to pack.")
+    resolution = resolve_dependency_graph(manifests)
 
     # Remove stale artifacts when doing a full pack so dist/ stays strictly deterministic
     if wheel_filter is None:
@@ -540,37 +1094,63 @@ def pack_registry(
             }
             for rel_path, content in pkg_files
         ]
+        content_sha = compute_content_sha256(pkg_files)
 
-        package_records.append(
-            {
-                "artifact": {
-                    "crc32": f"{header.crc32:08x}",
-                    "entry_count": header.entry_count,
-                    "filename": artifact_rel,
-                    "sha256": artifact_sha,
-                    "size_bytes": header.total_size,
-                },
-                "capabilities": {
-                    "c_stds": list(pkg.c_stds),
-                    "forbid_raw_ffi": pkg.forbid_raw_ffi,
-                    "freestanding": pkg.freestanding,
-                    "using": list(pkg.using),
-                },
-                "category": pkg.category,
-                "description": pkg.description,
-                "entrypoints": {
-                    "abi_header": pkg.abi_header,
-                    "source": pkg.source,
-                    "verifier": pkg.verifier,
-                },
-                "files": file_records,
-                "format": pkg.format,
-                "kind": pkg.kind,
-                "license": pkg.license,
-                "name": pkg.name,
-                "version": pkg.version,
+        record: dict[str, Any] = {
+            "artifact": {
+                "crc32": f"{header.crc32:08x}",
+                "entry_count": header.entry_count,
+                "filename": artifact_rel,
+                "sha256": artifact_sha,
+                "size_bytes": header.total_size,
+            },
+            "capabilities": {
+                "c_stds": list(pkg.c_stds),
+                "forbid_raw_ffi": pkg.forbid_raw_ffi,
+                "freestanding": pkg.freestanding,
+                "using": list(pkg.using),
+            },
+            "category": pkg.category,
+            "dependencies": [
+                {
+                    "constraint": dep.constraint,
+                    "name": dep.name,
+                    "optional": dep.optional,
+                }
+                for dep in pkg.dependencies
+            ],
+            "dependency_closure": list(resolution.closures[pkg.name]),
+            "description": pkg.description,
+            "entrypoints": {
+                "abi_header": pkg.abi_header,
+                "source": pkg.source,
+                "verifier": pkg.verifier,
+            },
+            "files": file_records,
+            "format": pkg.format,
+            "integrity": {
+                "algorithm": "sha256",
+                "artifact_sha256": artifact_sha,
+                "content_sha256": content_sha,
+            },
+            "kind": pkg.kind,
+            "license": pkg.license,
+            "name": pkg.name,
+            "root": pkg.directory.parent.name,
+            "targets": {
+                "abis": list(pkg.targets.abis),
+                "arches": list(pkg.targets.arches),
+                "platforms": list(pkg.targets.platforms),
+                "runtime": pkg.targets.runtime,
+            },
+            "version": pkg.version,
+        }
+        if pkg.os_component is not None:
+            record["os"] = {
+                "component": pkg.os_component,
+                "group": pkg.os_group,
             }
-        )
+        package_records.append(record)
 
     manifest_obj: dict[str, Any] = {
         "container": {
@@ -584,10 +1164,27 @@ def pack_registry(
             "toc_sorted": True,
             "version": FMXPKG_FORMAT_VERSION,
         },
+        "dependency_closures": {
+            name: list(closure) for name, closure in sorted(resolution.closures.items())
+        },
+        "dependency_order": list(resolution.topological_order),
         "format": "FMXPKG/1",
+        "os": {
+            "assets": sorted(
+                pkg.name for pkg in manifests if pkg.os_component == "asset"
+            ),
+            "userspace": sorted(
+                pkg.name for pkg in manifests if pkg.os_component == "userspace"
+            ),
+        },
         "package_count": len(package_records),
         "packages": package_records,
         "repository": "fermix-lang/fermix-wheels",
+        "runtime": {
+            "c_runtime": "fermix_std",
+            "path_hint": "runtime/fermix_std.{c,h}",
+            "requires_rust": False,
+        },
         "schema_version": 1,
         "toolchain": {
             "bootstrap": contract.bootstrap,
@@ -692,6 +1289,22 @@ def verify_dist(dist_dir: Path) -> list[str]:
     if manifest.get("repository") != "fermix-lang/fermix-wheels":
         errors.append("manifest.json: repository must be 'fermix-lang/fermix-wheels'")
 
+    runtime_meta = manifest.get("runtime")
+    expected_runtime: dict[str, Any] = {
+        "c_runtime": "fermix_std",
+        "path_hint": "runtime/fermix_std.{c,h}",
+        "requires_rust": False,
+    }
+    if not isinstance(runtime_meta, dict):
+        errors.append("manifest.json: missing runtime metadata object")
+    else:
+        for key, expected_val in expected_runtime.items():
+            if runtime_meta.get(key) != expected_val:
+                errors.append(
+                    f"manifest.json: runtime.{key} must be {expected_val!r}, "
+                    f"got {runtime_meta.get(key)!r}"
+                )
+
     container = manifest.get("container")
     expected_container: dict[str, Any] = {
         "checksum": "crc32-ieee",
@@ -735,6 +1348,10 @@ def verify_dist(dist_dir: Path) -> list[str]:
     seen_names: set[str] = set()
     seen_artifacts: set[str] = set()
     prev_pkg_name: str | None = None
+    version_by_name: dict[str, str] = {}
+    deps_by_name: dict[str, list[tuple[str, str, bool]]] = {}
+    closures_by_name: dict[str, list[str]] = {}
+    os_components: dict[str, str] = {}
     for pkg_idx, pkg in enumerate(packages):
         if not isinstance(pkg, dict):
             errors.append(f"manifest.json: package[{pkg_idx}] must be an object")
@@ -756,6 +1373,8 @@ def verify_dist(dist_dir: Path) -> list[str]:
 
         if not SEMVER_RE.match(version):
             errors.append(f"{pkg_label}: invalid SemVer version {version!r}")
+        else:
+            version_by_name[name] = version
         if pkg.get("format") != "FMXPKG/1":
             errors.append(f"{pkg_label}: format must be 'FMXPKG/1'")
         if pkg.get("kind") not in VALID_KINDS:
@@ -764,6 +1383,101 @@ def verify_dist(dist_dir: Path) -> list[str]:
             val = pkg.get(field)
             if not isinstance(val, str) or not val.strip():
                 errors.append(f"{pkg_label}: missing or invalid {field}")
+        if pkg.get("root") not in PACKAGE_ROOTS:
+            errors.append(f"{pkg_label}: root must be one of {list(PACKAGE_ROOTS)!r}")
+
+        targets_raw = pkg.get("targets")
+        if not isinstance(targets_raw, dict):
+            errors.append(f"{pkg_label}: missing targets object")
+        else:
+            try:
+                load_targets(targets_raw, pkg_label)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        deps_raw = pkg.get("dependencies")
+        parsed_deps: list[tuple[str, str, bool]] = []
+        if not isinstance(deps_raw, list):
+            errors.append(f"{pkg_label}: dependencies must be a list")
+        else:
+            prev_dep_name: str | None = None
+            seen_dep_names: set[str] = set()
+            for d_idx, dep_rec in enumerate(deps_raw):
+                if not isinstance(dep_rec, dict):
+                    errors.append(f"{pkg_label}: dependencies[{d_idx}] must be an object")
+                    continue
+                dep_name_raw = dep_rec.get("name")
+                dep_name = dep_name_raw if isinstance(dep_name_raw, str) else ""
+                if not PACKAGE_NAME_RE.match(dep_name):
+                    errors.append(f"{pkg_label}: dependencies[{d_idx}].name invalid")
+                    continue
+                if dep_name in seen_dep_names:
+                    errors.append(f"{pkg_label}: duplicate dependency `{dep_name}`")
+                seen_dep_names.add(dep_name)
+                if prev_dep_name is not None and dep_name <= prev_dep_name:
+                    errors.append(f"{pkg_label}: dependencies are not sorted by name")
+                prev_dep_name = dep_name
+                if dep_name == name:
+                    errors.append(f"{pkg_label}: package must not depend on itself")
+                constraint_raw = dep_rec.get("constraint")
+                try:
+                    constraint = normalize_version_constraint(
+                        constraint_raw, f"{pkg_label} dependency `{dep_name}`"
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                optional_raw = dep_rec.get("optional", False)
+                if not isinstance(optional_raw, bool):
+                    errors.append(
+                        f"{pkg_label}: dependency `{dep_name}` optional must be a boolean"
+                    )
+                    continue
+                parsed_deps.append((dep_name, constraint, optional_raw))
+        deps_by_name[name] = parsed_deps
+
+        closure_raw = pkg.get("dependency_closure")
+        if not isinstance(closure_raw, list) or not all(
+            isinstance(item, str) for item in closure_raw
+        ):
+            errors.append(f"{pkg_label}: dependency_closure must be a list of strings")
+        else:
+            if len(set(closure_raw)) != len(closure_raw):
+                errors.append(f"{pkg_label}: dependency_closure contains duplicates")
+            if closure_raw != sorted(closure_raw):
+                errors.append(f"{pkg_label}: dependency_closure must be sorted by name")
+            closures_by_name[name] = list(closure_raw)
+
+        os_meta = pkg.get("os")
+        if os_meta is not None:
+            if not isinstance(os_meta, dict):
+                errors.append(f"{pkg_label}: os must be an object")
+            else:
+                comp = os_meta.get("component")
+                if comp not in VALID_OS_COMPONENTS:
+                    errors.append(f"{pkg_label}: invalid os.component {comp!r}")
+                else:
+                    if pkg.get("kind") in VALID_OS_COMPONENTS and comp != pkg.get("kind"):
+                        errors.append(f"{pkg_label}: os.component must match package kind")
+                    os_components[name] = str(comp)
+                group = os_meta.get("group")
+                if not isinstance(group, str) or not OS_GROUP_RE.match(group):
+                    errors.append(f"{pkg_label}: invalid os.group {group!r}")
+
+        integrity = pkg.get("integrity")
+        if not isinstance(integrity, dict):
+            errors.append(f"{pkg_label}: missing integrity object")
+        else:
+            if integrity.get("algorithm") != "sha256":
+                errors.append(f"{pkg_label}: integrity.algorithm must be 'sha256'")
+            integrity_art = integrity.get("artifact_sha256")
+            if not isinstance(integrity_art, str) or not SHA256_HEX_RE.match(integrity_art):
+                errors.append(f"{pkg_label}: integrity.artifact_sha256 invalid")
+            integrity_content = integrity.get("content_sha256")
+            if not isinstance(integrity_content, str) or not SHA256_HEX_RE.match(
+                integrity_content
+            ):
+                errors.append(f"{pkg_label}: integrity.content_sha256 invalid")
 
         entrypoints = pkg.get("entrypoints")
         if not isinstance(entrypoints, dict):
@@ -778,8 +1492,10 @@ def verify_dist(dist_dir: Path) -> list[str]:
                         validate_relative_posix_path(val, f"{pkg_label} entrypoints.{field}")
                     except ValueError as exc:
                         errors.append(str(exc))
-            if entrypoints.get("abi_header") not in ("export-h", "lib"):
-                errors.append(f"{pkg_label}: entrypoints.abi_header must be 'export-h' or 'lib'")
+            if entrypoints.get("abi_header") not in ("export-h", "lib", "none"):
+                errors.append(
+                    f"{pkg_label}: entrypoints.abi_header must be 'export-h', 'lib', or 'none'"
+                )
 
         caps = pkg.get("capabilities")
         if not isinstance(caps, dict):
@@ -912,8 +1628,10 @@ def verify_dist(dist_dir: Path) -> list[str]:
         manifest_paths = [f["path"] for f in file_records if isinstance(f.get("path"), str)]
         if [e.path for e in entries] != manifest_paths:
             errors.append(f"manifest.json file list disagrees with FMXPKG1 TOC for `{rel}`")
+        payload_pairs: list[tuple[str, bytes]] = []
         for entry, frec in zip(entries, file_records, strict=False):
             payload = raw_artifact[entry.data_offset : entry.data_offset + entry.data_size]
+            payload_pairs.append((entry.path, payload))
             if entry.data_size != frec.get("size_bytes"):
                 errors.append(
                     f"manifest.json size mismatch for `{rel}:{entry.path}`"
@@ -926,8 +1644,129 @@ def verify_dist(dist_dir: Path) -> list[str]:
                 errors.append(
                     f"manifest.json SHA-256 mismatch for `{rel}:{entry.path}`"
                 )
+        if isinstance(integrity, dict):
+            computed_content = compute_content_sha256(payload_pairs)
+            if integrity.get("content_sha256") != computed_content:
+                errors.append(
+                    f"manifest.json integrity.content_sha256 mismatch for `{rel}`"
+                )
+            if integrity.get("artifact_sha256") != artifact_sha:
+                errors.append(
+                    f"manifest.json integrity.artifact_sha256 mismatch for `{rel}`"
+                )
+
+    _validate_dist_dependency_graph(
+        errors=errors,
+        version_by_name=version_by_name,
+        deps_by_name=deps_by_name,
+        closures_by_name=closures_by_name,
+        manifest=manifest,
+    )
+    os_summary = manifest.get("os")
+    expected_os = {
+        "assets": sorted(name for name, comp in os_components.items() if comp == "asset"),
+        "userspace": sorted(
+            name for name, comp in os_components.items() if comp == "userspace"
+        ),
+    }
+    if not isinstance(os_summary, dict):
+        errors.append("manifest.json: missing os metadata object")
+    else:
+        for key, expected_names in expected_os.items():
+            if os_summary.get(key) != expected_names:
+                errors.append(
+                    f"manifest.json: os.{key} must be {expected_names!r}, "
+                    f"got {os_summary.get(key)!r}"
+                )
 
     return errors
+
+
+def _validate_dist_dependency_graph(
+    *,
+    errors: list[str],
+    version_by_name: dict[str, str],
+    deps_by_name: dict[str, list[tuple[str, str, bool]]],
+    closures_by_name: dict[str, list[str]],
+    manifest: dict[str, Any],
+) -> None:
+    edges: dict[str, tuple[str, ...]] = {}
+    for name in sorted(deps_by_name):
+        resolved: list[str] = []
+        for dep_name, constraint, optional in deps_by_name[name]:
+            if dep_name not in version_by_name:
+                if optional:
+                    continue
+                errors.append(
+                    f"manifest.json: package `{name}` depends on missing package `{dep_name}`"
+                )
+                continue
+            try:
+                ok = version_satisfies(version_by_name[dep_name], constraint)
+            except ValueError as exc:
+                errors.append(
+                    f"manifest.json: invalid constraint for `{name}` -> `{dep_name}`: {exc}"
+                )
+                continue
+            if not ok:
+                errors.append(
+                    f"manifest.json: package `{name}` requires `{dep_name}` {constraint}, "
+                    f"got {version_by_name[dep_name]}"
+                )
+                continue
+            if dep_name not in resolved:
+                resolved.append(dep_name)
+        edges[name] = tuple(sorted(resolved))
+
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    order: list[str] = []
+    cycle_found = False
+
+    def visit(node: str) -> None:
+        nonlocal cycle_found
+        state[node] = 1
+        stack.append(node)
+        for dep_name in edges[node]:
+            dep_state = state.get(dep_name, 0)
+            if dep_state == 0:
+                visit(dep_name)
+            elif dep_state == 1:
+                cycle_found = True
+                cycle_start = stack.index(dep_name)
+                cycle = [*stack[cycle_start:], dep_name]
+                errors.append("manifest.json: dependency cycle detected: " + " -> ".join(cycle))
+        stack.pop()
+        state[node] = 2
+        order.append(node)
+
+    for name in sorted(edges):
+        if state.get(name, 0) == 0:
+            visit(name)
+
+    if not cycle_found:
+        declared_order = manifest.get("dependency_order")
+        if not isinstance(declared_order, list) or declared_order != order:
+            errors.append("manifest.json: dependency_order must match computed topological order")
+
+    computed_closures: dict[str, list[str]] = {}
+    for name in sorted(edges):
+        seen: set[str] = set()
+        pending = list(edges[name])
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(edges[current])
+        computed_closures[name] = sorted(seen)
+
+    declared_closures = manifest.get("dependency_closures")
+    if not isinstance(declared_closures, dict) or declared_closures != computed_closures:
+        errors.append("manifest.json: dependency_closures mismatch")
+    for name, closure in closures_by_name.items():
+        if computed_closures.get(name) != closure:
+            errors.append(f"manifest.json: package `{name}` dependency_closure mismatch")
 
 
 def main() -> int:
@@ -945,9 +1784,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--wheel",
+        "--package",
+        dest="wheel",
         type=str,
         default=None,
-        help="Pack only a single wheel by name.",
+        help="Pack a package (plus its dependency closure) by name.",
     )
     parser.add_argument(
         "--verify",
@@ -959,7 +1800,23 @@ def main() -> int:
         action="store_true",
         help="Verify an existing dist directory instead of packing.",
     )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Validate manifests, dependency closure/cycles, and hashes without packing.",
+    )
     args = parser.parse_args()
+
+    if args.validate:
+        from validate_fmxpkg import validate_repository
+
+        validation_errors = validate_repository(ROOT, check_pack=False)
+        if validation_errors:
+            for err in validation_errors:
+                print(f"[pack] FAIL: {err}", file=sys.stderr)
+            return 1
+        print("[pack] FMXPKG manifest/dependency validation PASSED")
+        return 0
 
     if args.verify_dist:
         errors = verify_dist(args.out_dir)

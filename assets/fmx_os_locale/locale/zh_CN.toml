@@ -1,0 +1,7 @@
+format = "FMXPKG-LOCALE/1"
+locale = "zh_CN"
+
+[messages]
+shell_ready = "fermix-os 已就绪"
+command_not_found = "未找到命令"
+package_verified = "软件包校验通过"

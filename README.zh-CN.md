@@ -77,16 +77,36 @@
 | [`wheels/fmx_png`](wheels/fmx_png/) | 媒体 / 图像编解码 | 零堆 PNG 解码器（签名/IHDR/IDAT/IEND + CRC-32、zlib/Deflate 解压、Adler-32、全部 5 种扫描线滤波器） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（灰度/RGB/GA/RGBA 多滤波器图像 + stored/多 IDAT + 23 项畸形 Chunk/尺寸/截断拒绝） |
 | [`wheels/fmx_ttf`](wheels/fmx_ttf/) | 媒体 / 字体 | 零堆 TrueType TTF 字表解析与简单字形轮廓提取（Offset Table、head/maxp/hhea/hmtx/cmap format 4/loca/glyf） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（长/短 loca 字体 + cmap/度量/轮廓 + 19 项畸形表偏移拒绝） |
 
-## FMXPKG 标准化打包与索引
+## FMXPKG 版本化软件包与 OS 资产仓库
 
-每个轮子均提供标准化 `FMXPKG/1` 元数据清单 `fmxpkg.toml`（声明 `name`、SemVer `version`、`entrypoints` 与 `capabilities.using` 边界）。运行 `scripts/pack_registry.py` 可生成字节级确定性的 `FMXPKG1` 二进制容器（8 字节魔数 `"FMXPKG1\0"`、IEEE CRC-32、8 字节对齐载荷、预排序 `O(log N)` TOC，直接兼容 `fermix-os`），并输出 `dist/manifest.json` 与 `dist/SHA256SUMS`：
+本仓是可供 `fermix` 与 `fermix-os` 直接消费的版本化 `FMXPKG/1` 软件与只读资产源。每个包在 `fmxpkg.toml` 中声明标准化元数据（`name`、SemVer `version`、`kind`、`entrypoints`、`capabilities.using`），并可按需声明依赖约束（`[dependencies]`）、目标平台/ABI/运行时元数据（`[targets]`）与 OS 组件元数据（`[os]`）：
+
+| 根目录 | 内容 |
+| --- | --- |
+| `wheels/` | 59 个纯 Fermix 系统库 / 编译器压测轮子 |
+| `userspace/` | 首批 `fermix-os` L1 静态 ELF64 用户态软件包（`fmx_os_wc`、`fmx_os_grep`、`fmx_os_hexdump`、`fmx_os_sha256sum`） |
+| `assets/` | 架构无关的只读 OS 资产包（`fmx_os_fonts`、`fmx_os_encoding`、`fmx_os_locale`、`fmx_os_desktop`） |
+
+- SemVer 依赖约束支持 `=`、`==`、`!=`、`>`、`>=`、`<`、`<=`、`^`、`~`、通配符、逗号 AND 与 `||` OR；解析器会拒绝缺失依赖、不满足版本约束与依赖环，并计算确定性传递闭包与拓扑序。
+- 目标元数据记录 `platforms`、`arches`、`abis` 与 `runtime`（纯 C 运行时 `runtime/fermix_std.{c,h}` 对应 `fermix_std`，纯数据资产对应 `none`），全程不引入任何 Rust/Cargo 依赖。
+- 生成的索引包含逐文件/产物 SHA-256 与 CRC-32 摘要及规范化 `content_sha256` 完整性字段，`dist/SHA256SUMS` 覆盖 `manifest.json` 与全部 `.fmxpkg` 容器。
+- 完整规范与使用说明见 [docs/FMXPKG.zh-CN.md](docs/FMXPKG.zh-CN.md)。
 
 ```bash
+# 校验清单 schema、依赖闭包/无环、目标平台/ABI、纯 Fermix 卫生、无 Rust/Cargo，
+# 以及两轮确定性打包与 SHA-256 往返校验
+python3 scripts/validate_fmxpkg.py
+
+# 生成字节级确定性的 FMXPKG1 容器、manifest.json 与 SHA256SUMS
 python3 scripts/pack_registry.py
 python3 scripts/pack_registry.py --verify-dist
+
+# 仅做清单/依赖校验，或连同依赖闭包一起打包指定软件包
+python3 scripts/pack_registry.py --validate
+python3 scripts/pack_registry.py --package fmx_os_desktop
 ```
 
-`--verify-dist` 强制校验 `manifest.json` 的规范确定性排序、`SHA256SUMS` 的完整覆盖/排序/路径卫生、能力集/`c_stds`/SemVer 声明，以及与 FMXPKG1 容器 TOC/载荷的字节级 SHA-256/CRC-32 交叉一致性。
+`--verify-dist` 强制校验 `manifest.json` 的规范确定性排序、`SHA256SUMS` 的完整覆盖/排序/路径卫生、能力集/`c_stds`/SemVer/目标平台/ABI/OS 元数据、依赖闭包与无环性、完整性摘要，以及与 FMXPKG1 容器 TOC/载荷的字节级 SHA-256/CRC-32 交叉一致性。`scripts/pack_registry.py` 与 `scripts/validate_fmxpkg.py` 均仅使用 Python 标准库。
 
 ## 快速开始
 

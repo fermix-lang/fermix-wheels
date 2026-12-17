@@ -81,16 +81,36 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_png`](wheels/fmx_png/) | Media / Image Codec | Zero-alloc PNG decoder (signature/IHDR/IDAT/IEND + CRC-32, zlib/Deflate inflate, Adler-32, all 5 scanline filters) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (gray/RGB/GA/RGBA multi-filter images + stored/multi-IDAT + 23 malformed chunk/size/truncation rejections) |
 | [`wheels/fmx_ttf`](wheels/fmx_ttf/) | Media / Fonts | Zero-alloc TrueType TTF table parser and simple glyph outline extractor (Offset Table, head/maxp/hhea/hmtx/cmap format 4/loca/glyf) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (long/short-loca fonts + cmap/metrics/outlines + 19 malformed table/offset rejections) |
 
-## FMXPKG Registry Packaging
+## FMXPKG Package & OS Asset Registry
 
-Every wheel declares standardized `FMXPKG/1` metadata in `fmxpkg.toml` (`name`, SemVer `version`, `entrypoints`, and `capabilities.using`). Run `scripts/pack_registry.py` to build byte-for-byte deterministic `FMXPKG1` binary containers (8-byte magic `"FMXPKG1\0"`, IEEE CRC-32, 8-byte-aligned payloads, and pre-sorted `O(log N)` TOC compatible with `fermix-os`) alongside `dist/manifest.json` and `dist/SHA256SUMS`:
+The repository is a versioned `FMXPKG/1` software and read-only asset source consumed by `fermix` and `fermix-os`. Every package declares standardized metadata in `fmxpkg.toml` (`name`, SemVer `version`, `kind`, `entrypoints`, `capabilities.using`), and optionally dependency constraints (`[dependencies]`), target platform/ABI/runtime metadata (`[targets]`), and OS component metadata (`[os]`):
+
+| Root | Contents |
+| --- | --- |
+| `wheels/` | 59 pure-Fermix systems libraries / dogfooding wheels |
+| `userspace/` | First batch of `fermix-os` L1 static ELF64 userspace packages (`fmx_os_wc`, `fmx_os_grep`, `fmx_os_hexdump`, `fmx_os_sha256sum`) |
+| `assets/` | Architecture-independent read-only OS asset bundles (`fmx_os_fonts`, `fmx_os_encoding`, `fmx_os_locale`, `fmx_os_desktop`) |
+
+- SemVer dependency constraints support `=`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `^`, `~`, wildcards, comma-separated AND and `||` OR; the resolver rejects missing dependencies, unsatisfied versions, and cycles while computing deterministic closures and topological order.
+- Target metadata records `platforms`, `arches`, `abis`, and `runtime` (`fermix_std` for the pure C runtime `runtime/fermix_std.{c,h}`, or `none` for data assets). No Rust/Cargo dependency is introduced anywhere.
+- The generated index includes per-file/artifact SHA-256 and CRC-32 digests plus canonical `content_sha256` integrity fields, and `dist/SHA256SUMS` covers `manifest.json` and every `.fmxpkg` container.
+- Full schema and usage details: [docs/FMXPKG.md](docs/FMXPKG.md).
 
 ```bash
+# Validate manifests, dependency closure/cycles, targets/ABI, pure-Fermix hygiene,
+# absence of Rust/Cargo, and deterministic pack + SHA-256 roundtrip
+python3 scripts/validate_fmxpkg.py
+
+# Build deterministic FMXPKG1 containers, manifest.json, and SHA256SUMS
 python3 scripts/pack_registry.py
 python3 scripts/pack_registry.py --verify-dist
+
+# Validate only, or pack a package together with its dependency closure
+python3 scripts/pack_registry.py --validate
+python3 scripts/pack_registry.py --package fmx_os_desktop
 ```
 
-`--verify-dist` enforces canonical deterministic `manifest.json` ordering, strict `SHA256SUMS` coverage/ordering/path hygiene, capability/`c_stds`/SemVer validation, and byte-level TOC/payload SHA-256/CRC-32 cross-checks.
+`--verify-dist` enforces canonical deterministic `manifest.json` ordering, strict `SHA256SUMS` coverage/ordering/path hygiene, capability/`c_stds`/SemVer/target/ABI/OS metadata, dependency closure/acyclicity, integrity digests, and byte-level TOC/payload SHA-256/CRC-32 cross-checks. Both `scripts/pack_registry.py` and `scripts/validate_fmxpkg.py` use only the Python standard library.
 
 ## Quick Start
 

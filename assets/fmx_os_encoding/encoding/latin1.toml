@@ -1,0 +1,9 @@
+format = "FMXENC1"
+count = 1
+fallback_codepoint = 0xFFFD
+
+[[glyphs]]
+codepoint = 0xA0
+advance_x = 4
+flags = 1
+bitmap = "00,00,00,00,00,00,00,00"

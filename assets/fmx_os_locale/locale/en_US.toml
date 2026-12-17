@@ -1,0 +1,7 @@
+format = "FMXPKG-LOCALE/1"
+locale = "en_US"
+
+[messages]
+shell_ready = "fermix-os ready"
+command_not_found = "command not found"
+package_verified = "package verified"
