@@ -3,19 +3,21 @@
 
 Reads `TOOLCHAIN.toml` (40-char SHA-1 or 64-char SHA-256 commit SHA from `fermix-lang/fermix`),
 the auditable ISO C23 seed (`bootstrap/seed/fermix1.c`) and C23 runtime
-(`crates/fermix-std/runtime/fermix_std.{h,c}`) — or loads them from a local
-checkout when `--fermix-dir` / `FERMIX_REPO_DIR` is supplied — and compiles
-`fermix1` into `.cache/fermix1/<ref>/`.
+(`runtime/fermix_std.{h,c}`) — or loads them from a local checkout when
+`--fermix-dir` / `FERMIX_REPO_DIR` is supplied — and compiles `fermix1` into
+`.cache/fermix1/<ref>/`.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import tomllib
 import urllib.error
 import urllib.request
@@ -86,11 +88,35 @@ def detect_cc(requested_cc: str | None = None) -> list[str]:
     )
 
 
+def _atomic_write_bytes(dest: Path, payload: bytes) -> None:
+    """Write `payload` via a same-directory temp file + fsync + `os.replace()`."""
+    if not payload:
+        raise RuntimeError(f"Refusing to write empty file: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if tmp_path.stat().st_size != len(payload):
+            raise OSError(f"Short atomic write for {dest}")
+        os.replace(tmp_path, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
 def _download_raw(repo: str, ref: str, rel_path: str, dest: Path) -> None:
     url = f"https://raw.githubusercontent.com/{repo}/{ref}/{rel_path}"
     req = urllib.request.Request(url, headers={"User-Agent": "fermix-wheels-bootstrap"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        dest.write_bytes(resp.read())
+        payload = resp.read()
+    if not payload:
+        raise RuntimeError(f"Downloaded empty file from {url}")
+    _atomic_write_bytes(dest, payload)
 
 
 def _download_raw_with_fallback(
@@ -153,17 +179,17 @@ def bootstrap_fermix1(
         fermix1_bin = cache_dir / f"fermix1{exe_suffix}"
         source_label = f"{contract.repo}@{contract.ref[:12]}"
 
-        if not seed_c.is_file():
+        if not seed_c.is_file() or seed_c.stat().st_size == 0:
             print(f"[bootstrap] downloading fermix1.c from {source_label}...")
             _download_raw(contract.repo, contract.ref, "bootstrap/seed/fermix1.c", seed_c)
-        if not std_c.is_file():
+        if not std_c.is_file() or std_c.stat().st_size == 0:
             _download_raw_with_fallback(
                 contract.repo,
                 contract.ref,
                 ("runtime/fermix_std.c", "crates/fermix-std/runtime/fermix_std.c"),
                 std_c,
             )
-        if not std_h.is_file():
+        if not std_h.is_file() or std_h.stat().st_size == 0:
             _download_raw_with_fallback(
                 contract.repo,
                 contract.ref,
@@ -171,8 +197,17 @@ def bootstrap_fermix1(
                 std_h,
             )
 
-    if local_dir is not None or not fermix1_bin.is_file():
+    if (
+        local_dir is not None
+        or not fermix1_bin.is_file()
+        or fermix1_bin.stat().st_size == 0
+    ):
         print(f"[bootstrap] compiling fermix1 ({source_label}) via {' '.join(cc)}...")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{fermix1_bin.name}.", suffix=".tmp", dir=cache_dir
+        )
+        os.close(fd)
+        tmp_bin = Path(tmp_name)
         cmd = [
             *cc,
             "-std=c23",
@@ -181,14 +216,22 @@ def bootstrap_fermix1(
             str(seed_c),
             str(std_c),
             "-o",
-            str(fermix1_bin),
+            str(tmp_bin),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to compile fermix1:\nCMD: {' '.join(cmd)}\n"
-                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-            )
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to compile fermix1:\nCMD: {' '.join(cmd)}\n"
+                    f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+                )
+            if not tmp_bin.is_file() or tmp_bin.stat().st_size == 0:
+                raise RuntimeError(f"Compiled fermix1 is missing or empty: {tmp_bin}")
+            os.replace(tmp_bin, fermix1_bin)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_bin.unlink()
+            raise
 
     return BootstrappedToolchain(
         fermix1=fermix1_bin,

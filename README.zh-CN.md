@@ -39,7 +39,7 @@
 | [`wheels/fmx_hexdump`](wheels/fmx_hexdump/) | 基础工具 / 二进制 | 纯 Fermix 零堆裸机标准 `hexdump -C` 十六进制/ASCII 格式化器与严格 Hex 编解码器 | `fermix check`、裸机 C99/C89 `-Werror`、`--profile=audit`、`emit-lean`、`bindgen-rust`、ASan+UBSan（16B/残行 `hexdump -C` + Hex 往返 + 5 项对抗 PoC） |
 | [`wheels/fmx_can`](wheels/fmx_can/) | 嵌入式 / 车载总线 | 纯 Fermix 零堆裸机 ISO 11898-1 CAN 2.0A/B 与 CAN-FD 帧编解码器（`@bitfield` 仲裁字与 FD 标志、DLC 长度映射、CRC-15 `0x4599`） | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（CAN 2.0A 8B + CAN-FD 64B + CRC-15 单比特篡改拒绝） |
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | 密码学 / AEAD | 纯 Fermix 零堆裸机 RFC 8439 ChaCha20-Poly1305 认证加密（常时间 20 轮 ChaCha20 + $2^{26}$ 基 Poly1305 + 常时间标签校验） | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（RFC 8439 §2.5.2 与 §2.8.2 官方向量 + 篡改拒绝） |
-| [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | ABI v1.0.1 RC / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
+| [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | Fermix ABI 1.0.0-beta.2 / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
 | [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、`@packed` 硬件描述符（`HwRingDesc`/`IdtGateDesc`）、`@offset_of`/`@alignof`、`raw(Mem)` 下 `static var`、受审计 `@asm`/`@global_asm`、`@interrupt`/`@naked` 处理函数、`E2` 栈闭包、`E4` 能力集别名与 `emit --lib` 原生 `FmxClosure` + 顶层 `type` 别名 | `fermix check`、`emit --lib` 头文件审计（`FmxClosure`/`FMX_PACKED`/`typedef`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`@global_asm` 符号与 256 项 IDT 向量边界 dogfood） |
 | [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | 资源包 / 编码表 | 纯 Fermix 架构无关 `FMXPKG1` 只读资源包校验器（`O(log N)` TOC + IEEE CRC-32）与 `FMXENC1` Unicode 字形/编码表查找 + 严格 UTF-8 步进器，直接服务 `fermix-os#27` | `fermix check`、`emit --lib` 头文件审计、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan 联合 `pack_registry.py` 真实 `FMXPKG1` 镜像验证 |
 | [`wheels/fmx_str_fmt`](wheels/fmx_str_fmt/) | 文本 / 格式化 | 零堆分配字节切片检索/裁剪工具及防溢出十进制与十六进制整数格式化/解析器（`fmt_u64_dec`、`fmt_i64_dec`、`fmt_u64_hex`、`parse_*`） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`INT64_MIN`/`UINT64_MAX` 边界与溢出拦截） |
@@ -84,11 +84,11 @@
 | 根目录 | 内容 |
 | --- | --- |
 | `wheels/` | 59 个纯 Fermix 系统库 / 编译器压测轮子 |
-| `userspace/` | 首批 `fermix-os` L1 静态 ELF64 用户态软件包（`fmx_os_wc`、`fmx_os_grep`、`fmx_os_hexdump`、`fmx_os_sha256sum`） |
+| `userspace/` | 首批 `fermix-os` L1 静态 ELF64 用户态软件包（`fmx_os_wc`、`fmx_os_grep`、`fmx_os_hexdump`、`fmx_os_sha256sum`、`fmx_os_tar`、`fmx_os_base64`、`fmx_os_crc32`） |
 | `assets/` | 架构无关的只读 OS 资产包（`fmx_os_fonts`、`fmx_os_encoding`、`fmx_os_locale`、`fmx_os_desktop`） |
 
 - SemVer 依赖约束支持 `=`、`==`、`!=`、`>`、`>=`、`<`、`<=`、`^`、`~`、通配符、逗号 AND 与 `||` OR；解析器会拒绝缺失依赖、不满足版本约束与依赖环，并计算确定性传递闭包与拓扑序。
-- 目标元数据记录 `platforms`、`arches`、`abis` 与 `runtime`（纯 C 运行时 `runtime/fermix_std.{c,h}` 对应 `fermix_std`，纯数据资产对应 `none`），全程不引入任何 Rust/Cargo 依赖。
+- 目标元数据记录 `platforms`、`arches`、`abis` 与 `runtime`（纯 C 运行时 `runtime/fermix_std.{c,h}` 对应 `fermix_std`，纯数据资产对应 `none`），全程不引入任何 Rust/Cargo 依赖；对启用 `bindgen-rust` 的轮子额外以零 Cargo `#![no_std]` `rustc --crate-type lib --edition 2021 --emit=metadata` 校验生成绑定（`rustc >= 1.82` 时启用）。
 - 生成的索引包含逐文件/产物 SHA-256 与 CRC-32 摘要及规范化 `content_sha256` 完整性字段，`dist/SHA256SUMS` 覆盖 `manifest.json` 与全部 `.fmxpkg` 容器。
 - 完整规范与使用说明见 [docs/FMXPKG.zh-CN.md](docs/FMXPKG.zh-CN.md)。
 

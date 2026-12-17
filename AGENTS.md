@@ -17,6 +17,7 @@
 uv run --with ruff ruff check scripts tests wheels
 uv run --with mypy mypy scripts tests
 python3 scripts/verify_governance.py
+python3 scripts/validate_fmxpkg.py --check-pack
 python3 -m unittest discover -s tests -v
 python3 scripts/verify_wheels.py
 ```
@@ -24,5 +25,6 @@ python3 scripts/verify_wheels.py
 ## 3. 组织级圆桌治理与 Trae 云端 4-Lane 认领协议
 
 - **Doc Tavern 圆桌治理**：文档、门禁、测试与工程治理评审统一遵循组织级 [Doc Tavern 圆桌协议](https://github.com/fermix-lang/.github/blob/main/governance/doc-tavern/README.md)，所有结论须以可复现命令与真实输出为依据。
+- **PR 治理门禁**：`scripts/verify_governance.py --pr-only` 仅校验 PR 元数据并透传 `PR_LABELS`，同时接受 `<details><summary>简体中文</summary>` 折叠区块（兼容旧 `## 简体中文`）、`human:fast-track` 与测试命名卫生门禁。
 - **Trae 云端 4-Lane 认领协议**：无人值守 Agent 仅可认领带 `agent:ready` 标签的 Issue；开工前须先贴上对应通道标签 `lane:agent-1`..`lane:agent-4` 与 `status:in-progress` 以避免多路冲突；严禁触碰标记 `human:architecture` 的架构决策项；涉及无种子 / 纯源码路线任务须显式标注 `track:no-seed`。
 - **Trae Hook 监工**：本仓通过 `.trae/hooks.json` 与 [`scripts/trae_hook_guard.py`](scripts/trae_hook_guard.py) 在 `SessionStart` / `PreToolUse` / `Stop` 强制执行上述红线与北京时间闲时门禁。

@@ -22,6 +22,8 @@ FORBIDDEN_PURE_FERMIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 FORBIDDEN_FREESTANDING_RE = re.compile(r"<stdio\.h>|<stdlib\.h>|<string\.h>|\bfprintf\b|\babort\b")
 DEFAULT_C_STDS: tuple[str, ...] = ("c89", "c99", "c23")
+MIN_RUSTC_VERSION: tuple[int, int, int] = (1, 82, 0)
+RUSTC_VERSION_RE = re.compile(r"rustc\s+(\d+)\.(\d+)(?:\.(\d+))?")
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class WheelManifest:
     directory: Path
     c_stds: tuple[str, ...] = DEFAULT_C_STDS
     abi_header: str = "export-h"
+    bindgen_rust: bool = False
 
 
 def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
@@ -63,16 +66,26 @@ def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
             )
         if not entry_rel:
             raise ValueError(f"{manifest_path}: missing wheel.entry")
+        verifier_path = directory / verifier_rel
+        bindgen_raw = wheel.get("bindgen_rust")
+        if isinstance(bindgen_raw, bool):
+            bindgen_rust = bindgen_raw
+        else:
+            bindgen_rust = (
+                verifier_path.is_file()
+                and "bindgen-rust" in verifier_path.read_text(encoding="utf-8")
+            )
         manifests.append(
             WheelManifest(
                 name=name,
                 category=category,
                 entry=directory / entry_rel,
-                verifier=directory / verifier_rel,
+                verifier=verifier_path,
                 forbid_raw_ffi=forbid_raw_ffi,
                 directory=directory,
                 c_stds=c_stds,
                 abi_header=abi_header,
+                bindgen_rust=bindgen_rust,
             )
         )
     return manifests
@@ -91,6 +104,87 @@ def check_pure_fermix_hygiene(fmx_path: Path) -> list[str]:
                     f"{fmx_path.name}:{lineno}: pure-Fermix wheel must not contain `{label}`"
                 )
     return errors
+
+
+def detect_rustc_version(rustc: str = "rustc") -> tuple[int, int, int] | None:
+    """Return the host `rustc` version triple, or None when unavailable."""
+    try:
+        res = subprocess.run(
+            [rustc, "--version"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    match = RUSTC_VERSION_RE.search(res.stdout)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def uses_bindgen_rust(wheel: WheelManifest) -> bool:
+    if wheel.bindgen_rust:
+        return True
+    if not wheel.verifier.is_file():
+        return False
+    try:
+        return "bindgen-rust" in wheel.verifier.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def verify_bindgen_rust_metadata(
+    wheel: WheelManifest,
+    tc: BootstrappedToolchain,
+    rustc: str = "rustc",
+) -> str:
+    """Compile EACH `bindgen-rust` wheel output as zero-Cargo `#![no_std]` metadata."""
+    if not uses_bindgen_rust(wheel):
+        return "not-applicable"
+    version = detect_rustc_version(rustc)
+    if version is None:
+        return "skipped (rustc unavailable)"
+    if version < MIN_RUSTC_VERSION:
+        got = ".".join(str(part) for part in version)
+        return f"skipped (rustc {got} < 1.82)"
+    with tempfile.TemporaryDirectory(prefix=f"fmx_rs_meta_{wheel.name}_") as tmp:
+        td = Path(tmp)
+        rs_path = td / f"{wheel.name}.rs"
+        meta_path = td / f"lib{wheel.name}.rmeta"
+        subprocess.run(
+            [str(tc.fermix1), "bindgen-rust", str(wheel.entry), "-o", str(rs_path)],
+            cwd=str(td),
+            check=True,
+        )
+        source = rs_path.read_text(encoding="utf-8")
+        if "#![no_std]" not in source:
+            source = "#![no_std]\n" + source
+        rs_path.write_text(source, encoding="utf-8")
+        res = subprocess.run(
+            [
+                rustc,
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "--emit=metadata",
+                str(rs_path),
+                "-o",
+                str(meta_path),
+            ],
+            cwd=str(td),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"{wheel.name}: zero-Cargo #![no_std] rustc metadata check failed:\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        if not meta_path.is_file() or meta_path.stat().st_size == 0:
+            raise RuntimeError(f"{wheel.name}: rustc metadata output missing or empty")
+    return "PASS"
 
 
 def verify_freestanding_c_stds_and_abi(wheel: WheelManifest, tc: BootstrappedToolchain) -> str:
@@ -246,6 +340,12 @@ def main() -> int:
     parser.add_argument("--fermix-dir", type=Path, default=None, help="Local fermix checkout dir.")
     parser.add_argument("--cc", type=str, default=None, help="Override C23 compiler.")
     parser.add_argument(
+        "--rustc",
+        type=str,
+        default="rustc",
+        help="Override rustc executable for zero-Cargo #![no_std] bindgen metadata checks.",
+    )
+    parser.add_argument(
         "--wheel",
         type=str,
         default=None,
@@ -282,6 +382,9 @@ def main() -> int:
         ilp32 = verify_freestanding_c_stds_and_abi(wheel, tc)
         stds_str = "/".join(wheel.c_stds)
         print(f"[wheels]   freestanding {stds_str} LP64 + ILP32={ilp32} OK")
+        rust_status = verify_bindgen_rust_metadata(wheel, tc, rustc=args.rustc)
+        if rust_status != "not-applicable":
+            print(f"[wheels]   bindgen-rust zero-Cargo #![no_std] metadata: {rust_status}")
         cmd = [
             sys.executable,
             str(wheel.verifier),

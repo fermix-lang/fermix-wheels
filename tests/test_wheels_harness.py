@@ -61,19 +61,147 @@ class WheelsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
         self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
-    def test_pr_metadata_enforces_plain_zh_heading(self) -> None:
+    def test_pr_metadata_accepts_plain_and_collapsed_zh_heading(self) -> None:
         ok_body = (
             "## 简体中文\n\n新增轮子\n\n## Summary\n\nAdd wheel.\n\n"
             "## Verification\n\n- [x] ok\n"
         )
         self.assertEqual(gov.check_pr_metadata("feat(wheel): add fmx_crc32", ok_body), [])
 
-        bad_body = (
-            "<details open>\n<summary>简体中文</summary>\n\n摘要\n</details>\n\n"
+        collapsed_body = (
+            "<details>\n<summary>简体中文</summary>\n\n摘要\n</details>\n\n"
             "## Summary\n\nAdd wheel.\n\n## Verification\n\n- [x] ok\n"
         )
-        errors = gov.check_pr_metadata("feat(wheel): add fmx_crc32", bad_body)
-        self.assertTrue(any("<details>" in err for err in errors))
+        self.assertEqual(
+            gov.check_pr_metadata("feat(wheel): add fmx_crc32", collapsed_body), []
+        )
+
+        missing_zh = "## Summary\n\nAdd wheel.\n\n## Verification\n\n- [x] ok\n"
+        errors = gov.check_pr_metadata("feat(wheel): add fmx_crc32", missing_zh)
+        self.assertTrue(any("简体中文" in err for err in errors))
+
+        fast_track = gov.check_pr_metadata(
+            "feat(wheel): add fmx_crc32",
+            missing_zh,
+            pr_labels="agent:ready,human:fast-track",
+        )
+        self.assertEqual(fast_track, [])
+
+    def test_test_naming_hygiene_rejects_bad_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_good_name.py").write_text(
+                "def test_good_case() -> None:\n    pass\n", encoding="utf-8"
+            )
+            self.assertEqual(gov.check_test_naming_hygiene(root), [])
+            (tests_dir / "test-BadName.py").write_text(
+                "def test_BadCase() -> None:\n    pass\n", encoding="utf-8"
+            )
+            errors = gov.check_test_naming_hygiene(root)
+            self.assertTrue(any("test-BadName.py" in err for err in errors))
+            self.assertTrue(any("test_BadCase" in err for err in errors))
+
+    def test_rustc_version_detection_and_bindgen_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_rustc = root / "fake-rustc"
+            fake_rustc.write_text("#!/bin/sh\necho 'rustc 1.81.9 (deadbeef)'\n", encoding="utf-8")
+            fake_rustc.chmod(0o755)
+            self.assertEqual(vw.detect_rustc_version(str(fake_rustc)), (1, 81, 9))
+
+            wheel = vw.WheelManifest(
+                name="fmx_demo",
+                category="test",
+                entry=root / "fmx_demo.fmx",
+                verifier=root / "verify.py",
+                forbid_raw_ffi=True,
+                directory=root,
+                bindgen_rust=True,
+            )
+            tc = bc.BootstrappedToolchain(
+                fermix1=root / "fermix1",
+                runtime_dir=root / "runtime",
+                cc=["cc"],
+                source_label="test",
+            )
+            self.assertEqual(
+                vw.verify_bindgen_rust_metadata(wheel, tc, rustc=str(fake_rustc)),
+                "skipped (rustc 1.81.9 < 1.82)",
+            )
+
+            fake_rustc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('rustc 1.92.0 (test)')\n"
+                "    raise SystemExit(0)\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "assert '--crate-type' in sys.argv and '--emit=metadata' in sys.argv\n"
+                "open(out, 'wb').write(b'rmeta')\n",
+                encoding="utf-8",
+            )
+            fake_rustc.chmod(0o755)
+            fake_fermix = root / "fermix1"
+            fake_fermix.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "open(out, 'w', encoding='utf-8').write('pub fn demo() {}\\n')\n",
+                encoding="utf-8",
+            )
+            fake_fermix.chmod(0o755)
+            (wheel.entry).write_text("module fmx_demo;\n", encoding="utf-8")
+            tc2 = bc.BootstrappedToolchain(
+                fermix1=fake_fermix,
+                runtime_dir=root / "runtime",
+                cc=["cc"],
+                source_label="test",
+            )
+            self.assertEqual(
+                vw.verify_bindgen_rust_metadata(wheel, tc2, rustc=str(fake_rustc)),
+                "PASS",
+            )
+
+    def test_bootstrap_download_is_atomic_and_rejects_empty(self) -> None:
+        from unittest import mock
+
+        class FakeResponse:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> FakeResponse:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "seed.c"
+            with mock.patch(
+                "bootstrap_compiler.urllib.request.urlopen",
+                return_value=FakeResponse(b"int main(void){return 0;}\n"),
+            ):
+                bc._download_raw("o/r", "a" * 40, "seed.c", dest)
+            self.assertEqual(dest.read_bytes(), b"int main(void){return 0;}\n")
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+            self.assertEqual(list(Path(td).glob(".*.tmp")), [])
+
+            dest2 = Path(td) / "empty.c"
+            with (
+                mock.patch(
+                    "bootstrap_compiler.urllib.request.urlopen",
+                    return_value=FakeResponse(b""),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                bc._download_raw("o/r", "a" * 40, "empty.c", dest2)
+            self.assertFalse(dest2.exists())
+            self.assertEqual(list(Path(td).glob(".*.tmp")), [])
 
     def test_toolchain_contract_accepts_sha1_and_sha256_and_rejects_invalid(self) -> None:
         sha1 = "a" * 40

@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  issues: read
 
 concurrency:
   group: pr-governance-${{ github.ref }}
@@ -18,6 +17,9 @@ jobs:
     name: PR Governance Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -29,11 +31,15 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: python3 scripts/verify_governance.py --check-pr
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 scripts/verify_governance.py --pr-only
 
   org-pr-governance:
     name: Org PR Governance & Actionlint
-    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+    permissions:
+      contents: read
+      issues: read
+    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@a663f606c9eafce266d8ec3f57824bdd54d94054
     with:
-      control_plane_ref: 2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+      control_plane_ref: a663f606c9eafce266d8ec3f57824bdd54d94054
       run_actionlint: true
