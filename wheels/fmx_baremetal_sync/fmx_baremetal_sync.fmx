@@ -76,13 +76,13 @@ static var g_sync_global_ops: u64 = 0;
 static var g_hw_desc_ring: [HwRingDesc; 4] = @zeroed;
 
 @section(".text.sync")
-fn cpu_relax() using (BareMetal) {
+fn cpu_relax() using (Asm) {
     raw(Asm) {
         @asm("pause");
     }
 }
 
-fn compiler_barrier() using (BareMetal) {
+fn compiler_barrier() using (Asm) {
     raw(Asm) {
         @asm("", clobber("memory"));
     }
@@ -283,7 +283,7 @@ export "C" fn sync_seq_force_odd_for_test(inout sc: SeqCounter) {
     @atomic_store(@ptr_mut(sc.seq), s0 | 1, Release);
 }
 
-export "C" fn sync_asm_bswap32(v: u32) -> u32 using (BareMetal) {
+export "C" fn sync_asm_bswap32(v: u32) -> u32 using (Asm) {
     var out_v: u32 = v;
     raw(Asm) {
         @asm("bswap %0", inout("+r", out_v));
