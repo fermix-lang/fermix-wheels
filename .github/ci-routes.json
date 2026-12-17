@@ -1,0 +1,51 @@
+{
+  "schema": "fermix-ci-routes-v1",
+  "always_full_events": [
+    "push",
+    "merge_group",
+    "workflow_dispatch"
+  ],
+  "always_full_paths": [
+    ".github/ci-routes.json",
+    ".github/workflows/ci.yml"
+  ],
+  "known_top_level_paths": [
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    ".trae",
+    "AGENTS.md",
+    "LICENSE",
+    "LICENSE-MULAN",
+    "README.md",
+    "README.zh-CN.md",
+    "TOOLCHAIN.toml",
+    "assets",
+    "docs",
+    "pyproject.toml",
+    "scripts",
+    "tests",
+    "userspace",
+    "uv.lock",
+    "wheels"
+  ],
+  "lanes": {
+    "governance": {
+      "always_run": true,
+      "patterns": []
+    },
+    "wheels_verify": {
+      "patterns": [
+        "TOOLCHAIN.toml",
+        "pyproject.toml",
+        "uv.lock",
+        "wheels/**",
+        "userspace/**",
+        "scripts/bootstrap_compiler.py",
+        "scripts/pack_registry.py",
+        "scripts/validate_fmxpkg.py",
+        "scripts/verify_wheels.py"
+      ]
+    }
+  }
+}
