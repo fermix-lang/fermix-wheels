@@ -1,0 +1,12 @@
+format = "FMXPKG-ASSET/1"
+group = "desktop"
+theme = "fermix-default"
+font_package = "fmx_os_fonts"
+encoding_package = "fmx_os_encoding"
+locale_package = "fmx_os_locale"
+launcher_index = "desktop/launcher.toml"
+
+[colors]
+background = "#101418"
+foreground = "#E6EDF3"
+accent = "#2F81F7"

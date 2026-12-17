@@ -1,0 +1,12 @@
+module fmx_os_wc;
+
+// L1 static ELF64 fermix-os userspace command descriptor.
+// Links the fmx_wc, fmx_cli_args, and fmx_str_fmt FMXPKG wheels.
+
+export "C" fn fmx_os_wc_abi_version() -> u32 {
+    return 1;
+}
+
+export "C" fn fmx_os_wc_package_kind() -> u32 {
+    return 2;
+}

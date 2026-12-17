@@ -1,0 +1,15 @@
+format = "FMXPKG-ASSET/1"
+group = "encoding"
+unicode_version = "15.1.0"
+
+[[tables]]
+name = "ascii"
+path = "encoding/ascii.toml"
+encoding = "utf-8"
+range = "U+0000..U+007F"
+
+[[tables]]
+name = "latin1"
+path = "encoding/latin1.toml"
+encoding = "utf-8"
+range = "U+0080..U+00FF"

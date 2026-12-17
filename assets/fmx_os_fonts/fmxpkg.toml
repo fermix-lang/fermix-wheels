@@ -1,0 +1,32 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_os_fonts"
+version = "0.1.0"
+kind = "asset"
+category = "os-assets"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Architecture-independent fermix-os read-only font registry and bitmap glyph asset bundle"
+
+[entrypoints]
+source = "fonts/registry.toml"
+verifier = "verify.py"
+abi_header = "none"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]
+
+[targets]
+platforms = ["fermix-os"]
+arches = ["any"]
+abis = ["fmx-abi-1"]
+runtime = "none"
+
+[dependencies]
+fmx_asset_codec = "^0.1.0"
+
+[os]
+component = "asset"
+group = "fonts"

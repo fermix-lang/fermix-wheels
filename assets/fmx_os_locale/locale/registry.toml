@@ -1,0 +1,11 @@
+format = "FMXPKG-ASSET/1"
+group = "locale"
+default = "en_US"
+
+[[catalogs]]
+name = "en_US"
+path = "locale/en_US.toml"
+
+[[catalogs]]
+name = "zh_CN"
+path = "locale/zh_CN.toml"
