@@ -120,12 +120,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip deterministic pack/digest roundtrip validation.",
     )
+    parser.add_argument(
+        "--check-pack",
+        action="store_true",
+        help="Explicitly run the deterministic pack/digest roundtrip (default).",
+    )
     args = parser.parse_args(argv)
 
     errors = validate_repository(args.root, check_pack=False)
     if args.dist is not None:
         errors.extend(pr.verify_dist(args.dist))
-    elif not args.no_pack_check:
+    elif args.check_pack or not args.no_pack_check:
         errors.extend(validate_pack_roundtrip(args.root))
 
     if errors:

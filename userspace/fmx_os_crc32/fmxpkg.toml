@@ -1,0 +1,34 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_os_crc32"
+version = "0.1.0"
+kind = "userspace"
+category = "checksums"
+license = "Apache-2.0 OR MulanPSL-2.0"
+description = "Static ELF64 fermix-os userspace crc32 command package linking fmx_crc32, fmx_cli_args, and fmx_str_fmt"
+
+[entrypoints]
+source = "fmx_os_crc32.fmx"
+verifier = "verify.py"
+abi_header = "export-h"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]
+
+[targets]
+platforms = ["fermix-os"]
+arches = ["aarch64", "riscv64", "x86_64"]
+abis = ["fmx-abi-1"]
+runtime = "fermix_std"
+
+[dependencies]
+fmx_cli_args = "^0.1.0"
+fmx_crc32 = "^0.1.0"
+fmx_str_fmt = "^0.1.0"
+
+[os]
+component = "userspace"
+group = "checksums"

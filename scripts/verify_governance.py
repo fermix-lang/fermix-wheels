@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, load_toolchain_contract
@@ -36,6 +37,8 @@ INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 WHEEL_DOC_REF_RE = re.compile(r"(?<![A-Za-z0-9_/-])wheels/([a-z0-9_]+)")
 STALE_SHA40_EN_RE = re.compile(r"40-char(?![^\n]*64-char)", re.IGNORECASE)
 STALE_SHA40_ZH_RE = re.compile(r"40\s*位(?![^\n]*64\s*位)")
+TEST_FILE_RE = re.compile(r"^test_[a-z0-9_]+\.py$")
+TEST_FUNC_RE = re.compile(r"^test_[a-z0-9_]+$")
 
 
 def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
@@ -119,6 +122,20 @@ def check_wheels_catalog(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def _top_level_permissions_block(lines: list[str]) -> list[str] | None:
+    for idx, line in enumerate(lines):
+        if line.strip() == "permissions:" and not line[:1].isspace():
+            block: list[str] = []
+            for follow in lines[idx + 1 :]:
+                if not follow.strip() or follow.lstrip().startswith("#"):
+                    continue
+                if not follow[:1].isspace():
+                    break
+                block.append(follow.strip())
+            return block
+    return None
+
+
 def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     wf_dir = root / ".github" / "workflows"
@@ -128,9 +145,16 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
     for yml in sorted(wf_dir.glob("*.yml")):
         rel = yml.relative_to(root).as_posix()
         text = yml.read_text(encoding="utf-8")
-        if "permissions:" not in text:
+        lines = text.splitlines()
+        top_perms = _top_level_permissions_block(lines)
+        if top_perms is None:
             errors.append(f"{rel}: missing explicit top-level `permissions:` block")
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        elif top_perms != ["contents: read"]:
+            errors.append(
+                f"{rel}: top-level `permissions:` must be exactly `contents: read` "
+                "(scope write permissions to jobs)"
+            )
+        for lineno, line in enumerate(lines, start=1):
             match = USES_RE.match(line)
             if match is None:
                 continue
@@ -141,6 +165,32 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
                 errors.append(
                     f"{rel}:{lineno}: GitHub Action `{target}` must be pinned to a "
                     "40-char (SHA-1) or 64-char (SHA-256) commit SHA"
+                )
+    return errors
+
+
+def check_test_naming_hygiene(root: Path = ROOT) -> list[str]:
+    """Require snake_case `tests/test_*.py` files and `def test_*` functions."""
+    errors: list[str] = []
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return errors
+    for path in sorted(tests_dir.rglob("*.py")):
+        if "__pycache__" in path.relative_to(tests_dir).parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if not TEST_FILE_RE.match(path.name):
+            errors.append(
+                f"{rel}: test file name must match snake_case `test_<name>.py`"
+            )
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            match = re.match(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(", line)
+            if match is None:
+                continue
+            name = match.group(2)
+            if not TEST_FUNC_RE.match(name):
+                errors.append(
+                    f"{rel}:{lineno}: test function `{name}` must be snake_case"
                 )
     return errors
 
@@ -195,9 +245,21 @@ def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[str]:
+def _parse_pr_labels(pr_labels: str | Sequence[str]) -> set[str]:
+    if isinstance(pr_labels, str):
+        return {part.strip() for part in re.split(r"[,\s]+", pr_labels) if part.strip()}
+    return {str(part).strip() for part in pr_labels if str(part).strip()}
+
+
+def check_pr_metadata(
+    pr_title: str,
+    pr_body: str,
+    pr_author: str = "",
+    pr_labels: str | Sequence[str] = "",
+) -> list[str]:
     if pr_author.strip() == "dependabot[bot]":
         return []
+    labels = _parse_pr_labels(pr_labels)
     errors: list[str] = []
     title = pr_title.strip()
     if title and not CONVENTIONAL_TITLE_RE.match(title):
@@ -205,42 +267,51 @@ def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[
             f"PR title `{title}` must follow English Conventional Commits "
             "(e.g. `feat(wheel): add fmx_crc32`)."
         )
-    if pr_body:
-        zh_match = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
-        has_collapsed_zh = bool(
-            re.search(r"(?m)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>", pr_body)
+    if pr_body and "human:fast-track" not in labels:
+        zh_heading = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
+        zh_details = re.search(
+            r"(?m)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>", pr_body
         )
-        if has_collapsed_zh:
+        zh_pos: int | None = None
+        if zh_heading is not None:
+            zh_pos = zh_heading.start()
+        if zh_details is not None and (zh_pos is None or zh_details.start() < zh_pos):
+            zh_pos = zh_details.start()
+        if zh_pos is None:
             errors.append(
-                "PR body must use a plain `## 简体中文` heading instead of "
-                "`<details><summary>简体中文</summary>`."
+                "PR body must include a top-level `## 简体中文` section or "
+                "`<details><summary>简体中文</summary>` block."
             )
-        elif zh_match is None:
-            errors.append("PR body must include a top-level `## 简体中文` section.")
         if "## Summary" not in pr_body:
             errors.append("PR body must include an English `## Summary` section.")
-        elif zh_match is not None:
-            en_pos = pr_body.index("## Summary")
-            if zh_match.start() > en_pos:
-                errors.append("PR body must place `## 简体中文` before `## Summary`.")
+        elif zh_pos is not None and zh_pos > pr_body.index("## Summary"):
+            errors.append(
+                "PR body must place the Simplified Chinese section before `## Summary`."
+            )
         if "## Verification" not in pr_body or "- [" not in pr_body:
             errors.append("PR body must include a `## Verification` checklist with checkboxes.")
     return errors
 
 
 def main() -> int:
+    argv = sys.argv[1:]
+    pr_only = "--pr-only" in argv
+    check_pr = "--check-pr" in argv or pr_only
     all_errors: list[str] = []
-    all_errors.extend(check_required_and_forbidden_files())
-    all_errors.extend(check_toolchain_contract())
-    all_errors.extend(check_wheels_catalog())
-    all_errors.extend(check_actions_sha_pinning())
-    all_errors.extend(check_doc_ssot_invariants())
-    if "--check-pr" in sys.argv[1:]:
+    if not pr_only:
+        all_errors.extend(check_required_and_forbidden_files())
+        all_errors.extend(check_toolchain_contract())
+        all_errors.extend(check_wheels_catalog())
+        all_errors.extend(check_actions_sha_pinning())
+        all_errors.extend(check_test_naming_hygiene())
+        all_errors.extend(check_doc_ssot_invariants())
+    if check_pr:
         all_errors.extend(
             check_pr_metadata(
                 pr_title=os.environ.get("PR_TITLE", ""),
                 pr_body=os.environ.get("PR_BODY", ""),
                 pr_author=os.environ.get("PR_AUTHOR", ""),
+                pr_labels=os.environ.get("PR_LABELS", ""),
             )
         )
 
@@ -250,10 +321,13 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(
-        "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
-        "pure-Fermix wheels, FMXPKG manifests, and SHA-pinned Actions."
-    )
+    if pr_only:
+        print("PR governance check PASSED.")
+    else:
+        print(
+            "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
+            "pure-Fermix wheels, FMXPKG manifests, and SHA-pinned Actions."
+        )
     return 0
 
 

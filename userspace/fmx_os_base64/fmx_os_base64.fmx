@@ -1,0 +1,12 @@
+module fmx_os_base64;
+
+// L1 static ELF64 fermix-os userspace command descriptor.
+// Links the fmx_base64 and fmx_cli_args FMXPKG wheels.
+
+export "C" fn fmx_os_base64_abi_version() -> u32 {
+    return 1;
+}
+
+export "C" fn fmx_os_base64_package_kind() -> u32 {
+    return 2;
+}
