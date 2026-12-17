@@ -19,7 +19,7 @@ struct DogfoodLock {
 }
 
 @section(".text.sync")
-fn relax_cpu() using (BareMetal) {
+fn relax_cpu() using (Asm) {
     raw(Asm) {
         @asm("pause");
         @asm("", clobber("memory"));
