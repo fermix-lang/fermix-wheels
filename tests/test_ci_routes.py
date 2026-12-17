@@ -13,7 +13,7 @@ MANIFEST_PATH = ROOT / ".github" / "ci-routes.json"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 PINNED_ACTION = (
     "fermix-lang/.github/.github/actions/ci-route@"
-    "325862f938b82b5dc14fe4426dae9304e1e900ab"
+    "67772cb2a70072e5ad747cdd354d548ca8cdf56e"
 )
 
 
