@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -15,6 +16,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  route:
+    name: CI Manifest Route
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.ci-route.outputs.mode }}
+      reason: ${{ steps.ci-route.outputs.reason }}
+      lanes_json: ${{ steps.ci-route.outputs.lanes-json }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Evaluate CI routes manifest
+        id: ci-route
+        uses: fermix-lang/.github/.github/actions/ci-route@325862f938b82b5dc14fe4426dae9304e1e900ab # main
+        with:
+          manifest: .github/ci-routes.json
+
   governance-and-harness:
     name: Governance, Lint & Harness Tests
     runs-on: ubuntu-latest
@@ -42,20 +66,32 @@ jobs:
 
   verify-wheels:
     name: Verify Wheels (Zero-Rust Stage-1 + C23 ASan/UBSan)
-    needs: governance-and-harness
+    needs: [route, governance-and-harness]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Skip notice (wheels_verify lane not triggered)
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify != true }}
+        env:
+          ROUTE_MODE: ${{ needs.route.outputs.mode }}
+          ROUTE_REASON: ${{ needs.route.outputs.reason }}
+        run: |
+          echo "Skipping wheel build & C23 verification (mode=${ROUTE_MODE}: ${ROUTE_REASON})."
+
       - name: Checkout
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Install multilib headers for ILP32 (-m32) ABI gate
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
 
       - name: Verify C23 compiler
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
         run: gcc --version
 
       - name: Bootstrap pinned fermix1 & verify all wheels
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
         run: python3 scripts/verify_wheels.py
