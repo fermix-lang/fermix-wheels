@@ -4,7 +4,7 @@ name = "fmx_arena_pool"
 version = "0.1.0"
 kind = "library"
 category = "memory"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-heap freestanding bump arena with scoped scratch marks and 64-slot generational slab object pool"
 
 [entrypoints]

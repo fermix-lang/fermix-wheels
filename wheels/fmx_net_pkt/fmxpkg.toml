@@ -4,7 +4,7 @@ name = "fmx_net_pkt"
 version = "0.1.0"
 kind = "library"
 category = "networking"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding Ethernet II, ARP, IPv4, UDP, and TCP header parsers with RFC 1071 Internet checksum"
 
 [entrypoints]

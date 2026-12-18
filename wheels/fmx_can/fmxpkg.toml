@@ -4,7 +4,7 @@ name = "fmx_can"
 version = "0.1.0"
 kind = "library"
 category = "embedded-protocol"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc freestanding ISO 11898-1 CAN 2.0A/B and CAN-FD frame codec with CRC-15"
 
 [entrypoints]

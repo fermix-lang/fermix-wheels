@@ -4,7 +4,7 @@ name = "fmx_sort"
 version = "0.1.0"
 kind = "library"
 category = "algorithms"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding in-place iterative heapsort, insertion sort, sorted check, and binary search / bounds"
 
 [entrypoints]

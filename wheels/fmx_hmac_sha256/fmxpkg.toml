@@ -4,7 +4,7 @@ name = "fmx_hmac_sha256"
 version = "0.1.0"
 kind = "library"
 category = "crypto"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix RFC 2104 / RFC 4231 HMAC-SHA256 streaming MAC engine with constant-time verify"
 
 [entrypoints]

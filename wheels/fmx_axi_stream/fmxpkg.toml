@@ -4,7 +4,7 @@ name = "fmx_axi_stream"
 version = "0.1.0"
 kind = "library"
 category = "fpga"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Freestanding HLS-compatible AXI4-Stream @packed beat/frame framing, TLAST/TKEEP packing, and bounded zero-alloc FIFO/skid-buffer helpers"
 
 [entrypoints]

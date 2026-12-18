@@ -4,7 +4,7 @@ name = "fmx_aes_gcm"
 version = "0.1.0"
 kind = "library"
 category = "crypto"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc freestanding AES-128/256-GCM AEAD with NIST SP 800-38D vectors and tamper rejection"
 
 [entrypoints]

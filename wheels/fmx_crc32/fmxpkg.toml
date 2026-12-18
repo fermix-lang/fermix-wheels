@@ -4,7 +4,7 @@ name = "fmx_crc32"
 version = "0.1.0"
 kind = "library"
 category = "checksums"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix IEEE 802.3 CRC-32 & RFC 3720 Castagnoli CRC-32C streaming engine"
 
 [entrypoints]

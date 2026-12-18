@@ -4,7 +4,7 @@ name = "fmx_bloom_filter"
 version = "0.1.0"
 kind = "library"
 category = "collections"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix freestanding slice-backed Bloom filter with FNV-1a/splitmix64 double hashing and bounded k/bit-window gates"
 
 [entrypoints]

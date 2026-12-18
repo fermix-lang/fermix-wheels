@@ -4,7 +4,7 @@ name = "fmx_time"
 version = "0.1.0"
 kind = "library"
 category = "time"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding UTC civil calendar conversion (Howard Hinnant, Y2038-safe i64) and RFC 3339 formatter/parser"
 
 [entrypoints]

@@ -4,7 +4,7 @@ name = "fmx_asset_codec"
 version = "0.1.0"
 kind = "asset"
 category = "assets"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix arch-independent FMXPKG1 read-only asset bundle & FMXENC1 Unicode encoding/glyph table codec for fermix-os"
 
 [entrypoints]

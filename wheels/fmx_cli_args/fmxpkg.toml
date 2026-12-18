@@ -4,7 +4,7 @@ name = "fmx_cli_args"
 version = "0.1.0"
 kind = "library"
 category = "cli"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding command-line flag, option, terminator, and quoted positional byte-stream tokenizer"
 
 [entrypoints]

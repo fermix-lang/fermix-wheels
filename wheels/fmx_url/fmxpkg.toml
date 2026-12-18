@@ -4,7 +4,7 @@ name = "fmx_url"
 version = "0.1.0"
 kind = "library"
 category = "networking"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding RFC 3986 URI/URL parser (IPv6, port validation) and strict percent-encoder/decoder using @copy_slice"
 
 [entrypoints]

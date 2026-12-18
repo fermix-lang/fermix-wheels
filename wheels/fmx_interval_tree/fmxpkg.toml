@@ -4,7 +4,7 @@ name = "fmx_interval_tree"
 version = "0.1.0"
 kind = "library"
 category = "collections"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc static-pool augmented red-black interval tree with coalescing insert, split remove, overlap query and invariant self-check"
 
 [entrypoints]

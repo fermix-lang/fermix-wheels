@@ -4,7 +4,7 @@ name = "fmx_pid_fixed"
 version = "0.1.0"
 kind = "library"
 category = "control"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Freestanding HLS-compatible saturating anti-windup Q16.16 fixed-point PID controller with bump-less mode switch and derivative-on-measurement"
 
 [entrypoints]

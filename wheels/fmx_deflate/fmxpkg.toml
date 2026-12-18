@@ -4,7 +4,7 @@ name = "fmx_deflate"
 version = "0.1.0"
 kind = "library"
 category = "compression"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc freestanding RFC 1951 Deflate decompressor (stored, fixed Huffman, dynamic Huffman)"
 
 [entrypoints]

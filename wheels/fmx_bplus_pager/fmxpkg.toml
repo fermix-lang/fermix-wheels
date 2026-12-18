@@ -4,7 +4,7 @@ name = "fmx_bplus_pager"
 version = "0.1.0"
 kind = "library"
 category = "storage"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc static page-pool B+ tree with CRC-32 page checksums, split/delete and invariant self-verification"
 
 [entrypoints]

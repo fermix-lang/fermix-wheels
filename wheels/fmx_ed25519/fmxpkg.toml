@@ -4,7 +4,7 @@ name = "fmx_ed25519"
 version = "0.1.0"
 kind = "library"
 category = "crypto"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signatures with strict canonical and low-order point rejection"
 
 [entrypoints]

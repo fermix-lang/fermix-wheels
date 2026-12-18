@@ -4,7 +4,7 @@ name = "fmx_wasm_interp"
 version = "0.1.0"
 kind = "library"
 category = "vm"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc WebAssembly MVP subset decoder and stack interpreter with LEB128, section validation and traps"
 
 [entrypoints]

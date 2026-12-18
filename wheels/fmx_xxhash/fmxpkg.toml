@@ -4,7 +4,7 @@ name = "fmx_xxhash"
 version = "0.1.0"
 kind = "library"
 category = "hashing"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding XXH32 and XXH64 non-cryptographic checksums verified against official Cyan4973 xxHash vectors"
 
 [entrypoints]

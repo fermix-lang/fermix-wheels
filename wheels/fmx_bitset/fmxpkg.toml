@@ -4,7 +4,7 @@ name = "fmx_bitset"
 version = "0.1.0"
 kind = "library"
 category = "collections"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding slice-backed bitset and bitmap frame allocator using @fill_slice and dominated interval BCE"
 
 [entrypoints]

@@ -4,7 +4,7 @@ name = "fmx_csv"
 version = "0.1.0"
 kind = "library"
 category = "parsers"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-alloc freestanding RFC 4180 streaming CSV row/field iterator with quoted fields, doubled quotes, and CRLF/LF"
 
 [entrypoints]

@@ -3,7 +3,7 @@
 # Fermix 真实系统基建轮子库（`fermix-lang/fermix-wheels`）
 
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
-[![License: Apache-2.0 OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
+[![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
 
 使用 **100% 纯 Fermix** 编写的真实系统级基础设施轮子库——通过版本化工具链契约（[`TOOLCHAIN.toml`](TOOLCHAIN.toml)）与编译器本体仓库（[`fermix-lang/fermix`](https://github.com/fermix-lang/fermix)）严格隔离，专职承担「**以造真实基建检验编译器（Wheel-Driven Dogfooding）**」的端到端狗粮压测与生态孵化。
 
@@ -133,5 +133,5 @@ python3 scripts/verify_wheels.py --fermix-dir ../fermix
 
 本项目采用双协议发布，使用者可任选其一遵守：
 
-- Apache License, Version 2.0（[LICENSE](LICENSE)）
+- Apache License, Version 2.0（含 LLVM-exception，[LICENSE](LICENSE)）
 - 木兰宽松许可证第 2 版（[LICENSE-MULAN](LICENSE-MULAN)）

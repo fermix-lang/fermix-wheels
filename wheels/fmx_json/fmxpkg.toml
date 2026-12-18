@@ -4,7 +4,7 @@ name = "fmx_json"
 version = "0.1.0"
 kind = "library"
 category = "protocols"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-copy streaming RFC 8259 JSON lexer and structural validator"
 
 [entrypoints]
