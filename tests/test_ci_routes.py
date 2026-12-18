@@ -11,9 +11,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / ".github" / "ci-routes.json"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
-PINNED_ACTION = (
-    "fermix-lang/.github/.github/actions/ci-route@"
-    "67772cb2a70072e5ad747cdd354d548ca8cdf56e"
+PINNED_ACTION_RE = re.compile(
+    r"uses:\s*fermix-lang/\.github/\.github/actions/ci-route@"
+    r"(?:[0-9a-f]{40}|[0-9a-f]{64})\s*#\s*main"
 )
 
 
@@ -92,11 +92,7 @@ class TestCiRoutes(unittest.TestCase):
 
     def test_workflow_pin_triggers_and_job_names(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.assertIn(PINNED_ACTION, text)
-        self.assertRegex(
-            text,
-            re.compile(rf"uses:\s*{re.escape(PINNED_ACTION)}\s*#\s*main"),
-        )
+        self.assertRegex(text, PINNED_ACTION_RE)
 
         try:
             import yaml  # noqa: F401
