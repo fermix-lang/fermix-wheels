@@ -103,7 +103,7 @@ class TestCiRoutes(unittest.TestCase):
 
         # PyYAML 1.1 parses top-level `on:` as boolean True.
         triggers = doc.get(True, doc.get("on", {}))
-        self.assertIn("merge_group", triggers)
+        self.assertNotIn("merge_group", triggers)
         self.assertIn("pull_request", triggers)
         self.assertIn("push", triggers)
 
