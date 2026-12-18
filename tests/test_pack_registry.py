@@ -136,6 +136,7 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
         self.assertIn("fmx_str_fmt", names)
         self.assertIn("fmx_arena_pool", names)
         self.assertIn("fmx_hashmap", names)
+        self.assertIn("fmx_dag_arena", names)
         self.assertIn("fmx_ini_toml", names)
         self.assertIn("fmx_net_pkt", names)
         self.assertIn("fmx_time", names)
