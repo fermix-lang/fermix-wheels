@@ -1,0 +1,607 @@
+module fmx_dag_arena;
+
+// Pure-Fermix zero-heap hash-consed Arena DAG, explicit worklist stack, and
+// bidirectional (NodeId, NodeId) -> bool memoization cache.
+// Zero raw(FFI), zero extern "C", zero heap allocation, @no_recursion,
+// iterative DFS/post-order traversal immune to deep proof-term stack overflow.
+
+const DAG_CAP: usize = 16384;
+const DAG_BUCKET_CAP: usize = 32768;
+const DAG_BUCKET_MASK: usize = 32767;
+
+const WORKSTACK_CAP: usize = 32768;
+
+const PAIR_ENTRY_CAP: usize = 4096;
+const PAIR_TABLE_CAP: usize = 8192;
+const PAIR_TABLE_MASK: usize = 8191;
+
+const NODE_NULL_ID: u32 = 0;
+const KN_ATOM: u8 = 0;
+const KN_APP: u8 = 1;
+const KN_BIND: u8 = 2;
+const KN_MAX: u8 = 2;
+
+pub type NodeId = u32;
+
+pub enum DagErr {
+    InvalidHandle,
+    CapacityExhausted,
+    InvalidKind,
+    InvalidIndex,
+    InvalidValue,
+    StackEmpty,
+    CycleDetected,
+}
+
+pub frozen struct DagArena {
+    kinds: [u8; 16384],
+    left: [u32; 16384],
+    right: [u32; 16384],
+    hashes: [u64; 16384],
+    buckets: [u32; 32768],
+    marks: [u8; 16384],
+    count: u32,
+}
+
+pub frozen struct WorkStack {
+    nodes: [u32; 32768],
+    states: [u8; 32768],
+    len: u32,
+    max_depth: u32,
+    pushes: u64,
+    pops: u64,
+}
+
+pub frozen struct PairLookup {
+    hit: bool,
+    value: bool,
+}
+
+pub frozen struct PairCache {
+    keys_a: [u32; 8192],
+    keys_b: [u32; 8192],
+    vals: [u8; 8192],
+    states: [u8; 8192],
+    count: u32,
+    hits: u64,
+    misses: u64,
+}
+
+@no_recursion
+fn dag_mix64(x: u64) -> u64 {
+    var z: u64 = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+@no_recursion
+fn dag_handle_valid(a: DagArena, id: NodeId) -> bool {
+    if id == 0 {
+        return false;
+    }
+    return id <= a.count;
+}
+
+@no_recursion
+export "C" fn dag_null_node() -> NodeId {
+    return NODE_NULL_ID;
+}
+
+@no_recursion
+export "C" fn dag_kind_atom() -> u8 {
+    return KN_ATOM;
+}
+
+@no_recursion
+export "C" fn dag_kind_app() -> u8 {
+    return KN_APP;
+}
+
+@no_recursion
+export "C" fn dag_kind_bind() -> u8 {
+    return KN_BIND;
+}
+
+@no_recursion
+export "C" fn dag_capacity() -> u32 {
+    return DAG_CAP as u32;
+}
+
+@no_recursion
+export "C" fn dag_bucket_capacity() -> u32 {
+    return DAG_BUCKET_CAP as u32;
+}
+
+@no_recursion
+export "C" fn dag_hash_parts(kind: u8, x: u32, y: u32) -> u64 {
+    var h: u64 = dag_mix64((kind as u64) + (1 as u64));
+    h = h ^ dag_mix64((x as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ dag_mix64((y as u64) + 0x517CC1B727220A95);
+    return dag_mix64(h);
+}
+
+@no_recursion
+export "C" fn dag_init(inout a: DagArena) {
+    var i: usize = 0;
+    while i < DAG_CAP {
+        a.kinds[i] = 0;
+        a.left[i] = 0;
+        a.right[i] = 0;
+        a.hashes[i] = 0;
+        a.marks[i] = 0;
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while j < DAG_BUCKET_CAP {
+        a.buckets[j] = 0;
+        j = j + 1;
+    }
+    a.count = 0;
+}
+
+@no_recursion
+export "C" fn dag_reset(inout a: DagArena) {
+    dag_init(inout a);
+}
+
+@no_recursion
+export "C" fn dag_len(inout a: DagArena) -> u32 {
+    return a.count;
+}
+
+@no_recursion
+export "C" fn dag_is_valid(inout a: DagArena, id: NodeId) -> bool {
+    return dag_handle_valid(a, id);
+}
+
+@no_recursion
+export "C" fn dag_intern(inout a: DagArena, kind: u8, x: u32, y: u32) -> NodeId ! DagErr {
+    if kind > KN_MAX {
+        fail DagErr.InvalidKind;
+    }
+    if kind == KN_APP {
+        if !dag_handle_valid(a, x) || !dag_handle_valid(a, y) {
+            fail DagErr.InvalidHandle;
+        }
+    } else if kind == KN_BIND {
+        if !dag_handle_valid(a, x) {
+            fail DagErr.InvalidHandle;
+        }
+    }
+    let h: u64 = dag_hash_parts(kind, x, y);
+    let start: usize = (h as usize) & DAG_BUCKET_MASK;
+    var step: usize = 0;
+    while step < DAG_BUCKET_CAP {
+        let idx: usize = (start + step) & DAG_BUCKET_MASK;
+        let id: NodeId = a.buckets[idx];
+        if id == 0 {
+            if (a.count as usize) >= DAG_CAP {
+                fail DagErr.CapacityExhausted;
+            }
+            let new_id: NodeId = a.count + 1;
+            let slot: usize = a.count as usize;
+            a.kinds[slot] = kind;
+            a.left[slot] = x;
+            a.right[slot] = y;
+            a.hashes[slot] = h;
+            a.marks[slot] = 0;
+            a.count = new_id;
+            a.buckets[idx] = new_id;
+            return new_id;
+        }
+        if dag_handle_valid(a, id) {
+            let si: usize = (id - 1) as usize;
+            if a.kinds[si] == kind && a.left[si] == x && a.right[si] == y {
+                return id;
+            }
+        }
+        step = step + 1;
+    }
+    fail DagErr.CapacityExhausted;
+}
+
+@no_recursion
+export "C" fn dag_node_kind(inout a: DagArena, id: NodeId) -> u8 ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    return a.kinds[(id - 1) as usize];
+}
+
+@no_recursion
+export "C" fn dag_node_left(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    return a.left[(id - 1) as usize];
+}
+
+@no_recursion
+export "C" fn dag_node_right(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    return a.right[(id - 1) as usize];
+}
+
+@no_recursion
+export "C" fn dag_node_hash(inout a: DagArena, id: NodeId) -> u64 ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    return a.hashes[(id - 1) as usize];
+}
+
+@no_recursion
+export "C" fn dag_node_eq(inout a: DagArena, lhs: NodeId, rhs: NodeId) -> u8 ! DagErr {
+    if !dag_handle_valid(a, lhs) || !dag_handle_valid(a, rhs) {
+        fail DagErr.InvalidHandle;
+    }
+    if lhs == rhs {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn dag_child_count(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    let kind: u8 = a.kinds[(id - 1) as usize];
+    if kind == KN_APP {
+        return 2;
+    }
+    if kind == KN_BIND {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn dag_child_at(inout a: DagArena, id: NodeId, index: u32) -> NodeId ! DagErr {
+    if !dag_handle_valid(a, id) {
+        fail DagErr.InvalidHandle;
+    }
+    let si: usize = (id - 1) as usize;
+    let kind: u8 = a.kinds[si];
+    if kind == KN_APP {
+        if index == 0 {
+            return a.left[si];
+        }
+        if index == 1 {
+            return a.right[si];
+        }
+        fail DagErr.InvalidIndex;
+    }
+    if kind == KN_BIND {
+        if index == 0 {
+            return a.left[si];
+        }
+        fail DagErr.InvalidIndex;
+    }
+    fail DagErr.InvalidIndex;
+}
+
+@no_recursion
+export "C" fn workstack_init(inout s: WorkStack) {
+    s.len = 0;
+    s.max_depth = 0;
+    s.pushes = 0;
+    s.pops = 0;
+}
+
+@no_recursion
+export "C" fn workstack_clear(inout s: WorkStack) {
+    s.len = 0;
+    s.max_depth = 0;
+}
+
+@no_recursion
+export "C" fn workstack_capacity() -> u32 {
+    return WORKSTACK_CAP as u32;
+}
+
+@no_recursion
+export "C" fn workstack_len(inout s: WorkStack) -> u32 {
+    return s.len;
+}
+
+@no_recursion
+export "C" fn workstack_max_depth(inout s: WorkStack) -> u32 {
+    return s.max_depth;
+}
+
+@no_recursion
+export "C" fn workstack_push_count(inout s: WorkStack) -> u64 {
+    return s.pushes;
+}
+
+@no_recursion
+export "C" fn workstack_pop_count(inout s: WorkStack) -> u64 {
+    return s.pops;
+}
+
+@no_recursion
+fn workstack_push_raw(inout s: WorkStack, node: NodeId, state: u8) -> bool {
+    if node == NODE_NULL_ID {
+        return false;
+    }
+    if state > 1 {
+        return false;
+    }
+    if (s.len as usize) >= WORKSTACK_CAP {
+        return false;
+    }
+    let slot: usize = s.len as usize;
+    s.nodes[slot] = node;
+    s.states[slot] = state;
+    s.len = s.len + 1;
+    if s.len > s.max_depth {
+        s.max_depth = s.len;
+    }
+    s.pushes = s.pushes + (1 as u64);
+    return true;
+}
+
+@no_recursion
+fn workstack_pop_raw(inout s: WorkStack, inout out_node: NodeId, inout out_state: u8) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    let slot: usize = (s.len - 1) as usize;
+    out_node = s.nodes[slot];
+    out_state = s.states[slot];
+    s.nodes[slot] = 0;
+    s.states[slot] = 0;
+    s.len = s.len - 1;
+    s.pops = s.pops + (1 as u64);
+    return true;
+}
+
+@no_recursion
+export "C" fn workstack_push(inout s: WorkStack, node: NodeId, state: u8) -> u32 ! DagErr {
+    if node == NODE_NULL_ID {
+        fail DagErr.InvalidHandle;
+    }
+    if state > 1 {
+        fail DagErr.InvalidValue;
+    }
+    if (s.len as usize) >= WORKSTACK_CAP {
+        fail DagErr.CapacityExhausted;
+    }
+    let ok: bool = workstack_push_raw(inout s, node, state);
+    if !ok {
+        fail DagErr.CapacityExhausted;
+    }
+    return s.len;
+}
+
+@no_recursion
+export "C" fn workstack_pop(
+    inout s: WorkStack,
+    inout out_node: NodeId,
+    inout out_state: u8
+) -> u32 ! DagErr {
+    if s.len == 0 {
+        fail DagErr.StackEmpty;
+    }
+    let ok: bool = workstack_pop_raw(inout s, inout out_node, inout out_state);
+    if !ok {
+        fail DagErr.StackEmpty;
+    }
+    return s.len;
+}
+
+@no_recursion
+export "C" fn dag_postorder(
+    inout arena: DagArena,
+    root: NodeId,
+    inout stack: WorkStack,
+    inout out_ids: [u32],
+    inout out_len: u32
+) -> u32 ! DagErr {
+    if !dag_handle_valid(arena, root) {
+        fail DagErr.InvalidHandle;
+    }
+    out_len = 0;
+    workstack_clear(inout stack);
+    var mi: usize = 0;
+    while mi < DAG_CAP {
+        arena.marks[mi] = 0;
+        mi = mi + 1;
+    }
+    let pushed0: bool = workstack_push_raw(inout stack, root, 0);
+    if !pushed0 {
+        fail DagErr.CapacityExhausted;
+    }
+    let out_cap: usize = out_ids.len;
+    while stack.len > 0 {
+        var node: NodeId = 0;
+        var state: u8 = 0;
+        let popped: bool = workstack_pop_raw(inout stack, inout node, inout state);
+        if !popped {
+            fail DagErr.StackEmpty;
+        }
+        if !dag_handle_valid(arena, node) {
+            fail DagErr.InvalidHandle;
+        }
+        let si: usize = (node - 1) as usize;
+        if state == 1 {
+            arena.marks[si] = 2;
+            if (out_len as usize) >= out_cap {
+                fail DagErr.CapacityExhausted;
+            }
+            out_ids[out_len as usize] = node;
+            out_len = out_len + 1;
+        } else if state == 0 {
+            let mk: u8 = arena.marks[si];
+            if mk == 0 {
+                arena.marks[si] = 1;
+                let pushed1: bool = workstack_push_raw(inout stack, node, 1);
+                if !pushed1 {
+                    fail DagErr.CapacityExhausted;
+                }
+                let kind: u8 = arena.kinds[si];
+                if kind == KN_APP {
+                    let pushed_r: bool = workstack_push_raw(inout stack, arena.right[si], 0);
+                    if !pushed_r {
+                        fail DagErr.CapacityExhausted;
+                    }
+                    let pushed_l: bool = workstack_push_raw(inout stack, arena.left[si], 0);
+                    if !pushed_l {
+                        fail DagErr.CapacityExhausted;
+                    }
+                } else if kind == KN_BIND {
+                    let pushed_c: bool = workstack_push_raw(inout stack, arena.left[si], 0);
+                    if !pushed_c {
+                        fail DagErr.CapacityExhausted;
+                    }
+                }
+            } else if mk == 1 {
+                fail DagErr.CycleDetected;
+            }
+        } else {
+            fail DagErr.InvalidValue;
+        }
+    }
+    return out_len;
+}
+
+@no_recursion
+fn pair_hash(lo: u32, hi: u32) -> u64 {
+    var h: u64 = dag_mix64((lo as u64) + (1 as u64));
+    h = h ^ dag_mix64((hi as u64) + 0x9E3779B97F4A7C15);
+    return dag_mix64(h);
+}
+
+@no_recursion
+export "C" fn pair_cache_capacity() -> u32 {
+    return PAIR_ENTRY_CAP as u32;
+}
+
+@no_recursion
+export "C" fn pair_cache_init(inout pc: PairCache) {
+    var i: usize = 0;
+    while i < PAIR_TABLE_CAP {
+        pc.keys_a[i] = 0;
+        pc.keys_b[i] = 0;
+        pc.vals[i] = 0;
+        pc.states[i] = 0;
+        i = i + 1;
+    }
+    pc.count = 0;
+    pc.hits = 0;
+    pc.misses = 0;
+}
+
+@no_recursion
+export "C" fn pair_cache_clear(inout pc: PairCache) {
+    pair_cache_init(inout pc);
+}
+
+@no_recursion
+export "C" fn pair_cache_len(inout pc: PairCache) -> u32 {
+    return pc.count;
+}
+
+@no_recursion
+export "C" fn pair_cache_hits(inout pc: PairCache) -> u64 {
+    return pc.hits;
+}
+
+@no_recursion
+export "C" fn pair_cache_misses(inout pc: PairCache) -> u64 {
+    return pc.misses;
+}
+
+@no_recursion
+export "C" fn pair_cache_get(
+    inout pc: PairCache,
+    inout arena: DagArena,
+    x: NodeId,
+    y: NodeId
+) -> PairLookup ! DagErr {
+    if !dag_handle_valid(arena, x) || !dag_handle_valid(arena, y) {
+        fail DagErr.InvalidHandle;
+    }
+    var lo: u32 = x;
+    var hi: u32 = y;
+    if lo > hi {
+        lo = y;
+        hi = x;
+    }
+    let h: u64 = pair_hash(lo, hi);
+    let start: usize = (h as usize) & PAIR_TABLE_MASK;
+    var probes: usize = 0;
+    while probes < PAIR_TABLE_CAP {
+        let idx: usize = (start + probes) & PAIR_TABLE_MASK;
+        if pc.states[idx] == 0 {
+            pc.misses = pc.misses + (1 as u64);
+            var miss: PairLookup = @zeroed();
+            miss.hit = false;
+            miss.value = false;
+            return miss;
+        }
+        if pc.keys_a[idx] == lo && pc.keys_b[idx] == hi {
+            pc.hits = pc.hits + (1 as u64);
+            var found: PairLookup = @zeroed();
+            found.hit = true;
+            found.value = pc.vals[idx] != 0;
+            return found;
+        }
+        probes = probes + 1;
+    }
+    fail DagErr.CapacityExhausted;
+}
+
+@no_recursion
+export "C" fn pair_cache_put(
+    inout pc: PairCache,
+    inout arena: DagArena,
+    x: NodeId,
+    y: NodeId,
+    value: bool
+) -> u32 ! DagErr {
+    if !dag_handle_valid(arena, x) || !dag_handle_valid(arena, y) {
+        fail DagErr.InvalidHandle;
+    }
+    var lo: u32 = x;
+    var hi: u32 = y;
+    if lo > hi {
+        lo = y;
+        hi = x;
+    }
+    let h: u64 = pair_hash(lo, hi);
+    let start: usize = (h as usize) & PAIR_TABLE_MASK;
+    var probes: usize = 0;
+    while probes < PAIR_TABLE_CAP {
+        let idx: usize = (start + probes) & PAIR_TABLE_MASK;
+        if pc.states[idx] == 0 {
+            if (pc.count as usize) >= PAIR_ENTRY_CAP {
+                fail DagErr.CapacityExhausted;
+            }
+            pc.keys_a[idx] = lo;
+            pc.keys_b[idx] = hi;
+            if value {
+                pc.vals[idx] = 1;
+            } else {
+                pc.vals[idx] = 0;
+            }
+            pc.states[idx] = 1;
+            pc.count = pc.count + 1;
+            return pc.count;
+        }
+        if pc.keys_a[idx] == lo && pc.keys_b[idx] == hi {
+            if value {
+                pc.vals[idx] = 1;
+            } else {
+                pc.vals[idx] = 0;
+            }
+            return pc.count;
+        }
+        probes = probes + 1;
+    }
+    fail DagErr.CapacityExhausted;
+}
