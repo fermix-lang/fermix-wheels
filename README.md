@@ -17,7 +17,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 
-## Wheel Catalog (59 Wheels)
+## Wheel Catalog (60 Wheels)
 
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
@@ -80,6 +80,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_wasm_interp`](wheels/fmx_wasm_interp/) | VM / Sandboxing | Zero-alloc WebAssembly MVP subset decoder and stack interpreter (LEB128, section bounds, i32/i64 arithmetic, block/loop/if/br) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (16 valid programs + stack/div/overflow traps + 18 malformed module rejections) |
 | [`wheels/fmx_png`](wheels/fmx_png/) | Media / Image Codec | Zero-alloc PNG decoder (signature/IHDR/IDAT/IEND + CRC-32, zlib/Deflate inflate, Adler-32, all 5 scanline filters) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (gray/RGB/GA/RGBA multi-filter images + stored/multi-IDAT + 23 malformed chunk/size/truncation rejections) |
 | [`wheels/fmx_ttf`](wheels/fmx_ttf/) | Media / Fonts | Zero-alloc TrueType TTF table parser and simple glyph outline extractor (Offset Table, head/maxp/hhea/hmtx/cmap format 4/loca/glyf) | `fermix check`, emit freestanding C89/C99/C23 `-Werror` + LP64/ILP32, C23 ASan+UBSan (long/short-loca fonts + cmap/metrics/outlines + 19 malformed table/offset rejections) |
+| [`wheels/fmx_biguint`](wheels/fmx_biguint/) | Math / Arbitrary Precision | Pure-Fermix zero-alloc arbitrary-precision unsigned integer (`BigUint`, 128 canonical little-endian `u64` limbs, typed `BigUintErr`) with Lean 4 `Nat` kernel arithmetic (`add`/`sub_sat`/`sub_checked`/`mul`/`div_rem`/`pow`/`shl`/`shr`/`cmp`/`beq`/`ble`/`bit_len`/decimal codec) | `fermix check`, `fermix emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (`0`/`1`/`u64::MAX`/`2^64`/`2^128+`, multi-limb carry/borrow chains, div-by-zero & invalid decimal rejection, `a == q*b+r && r < b` invariants) |
 
 ## FMXPKG Package & OS Asset Registry
 
@@ -87,7 +88,7 @@ The repository is a versioned `FMXPKG/1` software and read-only asset source con
 
 | Root | Contents |
 | --- | --- |
-| `wheels/` | 59 pure-Fermix systems libraries / dogfooding wheels |
+| `wheels/` | 60 pure-Fermix systems libraries / dogfooding wheels |
 | `userspace/` | First batch of `fermix-os` L1 static ELF64 userspace packages (`fmx_os_wc`, `fmx_os_grep`, `fmx_os_hexdump`, `fmx_os_sha256sum`, `fmx_os_tar`, `fmx_os_base64`, `fmx_os_crc32`) |
 | `assets/` | Architecture-independent read-only OS asset bundles (`fmx_os_fonts`, `fmx_os_encoding`, `fmx_os_locale`, `fmx_os_desktop`) |
 

@@ -13,7 +13,7 @@
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 
-## 轮子目录（59 个轮子）
+## 轮子目录（60 个轮子）
 
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
@@ -76,6 +76,7 @@
 | [`wheels/fmx_wasm_interp`](wheels/fmx_wasm_interp/) | 虚拟机 / 沙箱执行 | 零堆 WebAssembly MVP 子集解码与栈式解释器（LEB128、段边界校验、i32/i64 算术、block/loop/if/br） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（16 个有效程序 + 栈溢出/除零/溢出陷阱 + 18 项畸形模块拒绝） |
 | [`wheels/fmx_png`](wheels/fmx_png/) | 媒体 / 图像编解码 | 零堆 PNG 解码器（签名/IHDR/IDAT/IEND + CRC-32、zlib/Deflate 解压、Adler-32、全部 5 种扫描线滤波器） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（灰度/RGB/GA/RGBA 多滤波器图像 + stored/多 IDAT + 23 项畸形 Chunk/尺寸/截断拒绝） |
 | [`wheels/fmx_ttf`](wheels/fmx_ttf/) | 媒体 / 字体 | 零堆 TrueType TTF 字表解析与简单字形轮廓提取（Offset Table、head/maxp/hhea/hmtx/cmap format 4/loca/glyf） | `fermix check`、裸机 C89/C99/C23 `-Werror` + LP64/ILP32、C23 ASan+UBSan（长/短 loca 字体 + cmap/度量/轮廓 + 19 项畸形表偏移拒绝） |
+| [`wheels/fmx_biguint`](wheels/fmx_biguint/) | 数学 / 任意精度 | 纯 Fermix 零堆任意精度无符号大整数（`BigUint`，128 个规范小端 `u64` limb，类型化 `BigUintErr`），覆盖 Lean 4 `Nat` 内核算术（`add`/`sub_sat`/`sub_checked`/`mul`/`div_rem`/`pow`/`shl`/`shr`/`cmp`/`beq`/`ble`/`bit_len` 与十进制编解码） | `fermix check`、`fermix emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`0`/`1`/`u64::MAX`/`2^64`/`2^128+`、多 limb 进位借位链、除零与非法十进制拒绝、`a == q*b+r && r < b` 往返不变量） |
 
 ## FMXPKG 版本化软件包与 OS 资产仓库
 
@@ -83,7 +84,7 @@
 
 | 根目录 | 内容 |
 | --- | --- |
-| `wheels/` | 59 个纯 Fermix 系统库 / 编译器压测轮子 |
+| `wheels/` | 60 个纯 Fermix 系统库 / 编译器压测轮子 |
 | `userspace/` | 首批 `fermix-os` L1 静态 ELF64 用户态软件包（`fmx_os_wc`、`fmx_os_grep`、`fmx_os_hexdump`、`fmx_os_sha256sum`、`fmx_os_tar`、`fmx_os_base64`、`fmx_os_crc32`） |
 | `assets/` | 架构无关的只读 OS 资产包（`fmx_os_fonts`、`fmx_os_encoding`、`fmx_os_locale`、`fmx_os_desktop`） |
 
