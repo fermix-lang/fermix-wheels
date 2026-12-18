@@ -39,6 +39,7 @@ class WheelsHarnessTests(unittest.TestCase):
             "fmx_can",
             "fmx_chacha20_poly1305",
             "fmx_kv_handle",
+            "fmx_biguint",
         }
         self.assertTrue(expected.issubset(names), f"Missing wheels: {expected - names}")
 

@@ -1,0 +1,7 @@
+[wheel]
+name = "fmx_biguint"
+category = "math"
+entry = "fmx_biguint.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix zero-alloc arbitrary-precision unsigned integer (BigUint) with canonical little-endian limbs and Lean Nat kernel arithmetic"

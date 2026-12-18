@@ -150,6 +150,7 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
         self.assertIn("fmx_dsp_filter", names)
         self.assertIn("fmx_axi_stream", names)
         self.assertIn("fmx_pid_fixed", names)
+        self.assertIn("fmx_biguint", names)
         sync_pkg = next(p for p in pkgs if p.name == "fmx_baremetal_sync")
         self.assertEqual(sync_pkg.using, ("Asm", "Mem"))
         self.assertTrue(sync_pkg.forbid_raw_ffi)

@@ -10,7 +10,7 @@ Python 标准库，零第三方 Python 依赖、零 Rust/Cargo 依赖，并与�
 
 | 根目录 | 用途 | 当前包 |
 | --- | --- | --- |
-| `wheels/` | 纯 Fermix 系统库与编译器压测轮子 | 59 个轮子，各自包含 `wheel.toml` + `fmxpkg.toml` |
+| `wheels/` | 纯 Fermix 系统库与编译器压测轮子 | 60 个轮子，各自包含 `wheel.toml` + `fmxpkg.toml` |
 | `userspace/` | `fermix-os` L1 静态 ELF64 用户态软件源 | 首批 L1 命令包 |
 | `assets/` | 架构无关的 `fermix-os` 只读资产包 | 首批字体 / 编码 / 区域设置 / 桌面资源包 |
 
