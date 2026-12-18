@@ -4,7 +4,7 @@ name = "fmx_varint_ring"
 version = "0.1.0"
 kind = "library"
 category = "encoding"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix Protobuf Varint + ZigZag streaming ring buffer with static-contract bounds"
 
 [entrypoints]

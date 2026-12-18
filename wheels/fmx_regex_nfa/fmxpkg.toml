@@ -4,7 +4,7 @@ name = "fmx_regex_nfa"
 version = "0.1.0"
 kind = "library"
 category = "text"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc deterministic Thompson NFA regex engine with fixed state table and O(N*M) ReDoS-resistant matching"
 
 [entrypoints]

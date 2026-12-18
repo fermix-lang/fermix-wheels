@@ -4,7 +4,7 @@ name = "fmx_hashmap"
 version = "0.1.0"
 kind = "library"
 category = "collections"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Zero-heap fixed-capacity open-addressing hash map with tombstone reuse and FNV-1a 64-bit byte hashing"
 
 [entrypoints]

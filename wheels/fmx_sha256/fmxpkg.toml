@@ -4,7 +4,7 @@ name = "fmx_sha256"
 version = "0.1.0"
 kind = "library"
 category = "crypto"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine"
 
 [entrypoints]

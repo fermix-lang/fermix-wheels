@@ -4,7 +4,7 @@ name = "fmx_tar"
 version = "0.1.0"
 kind = "library"
 category = "archives"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix freestanding C89/C99/C23 POSIX USTAR tar header parser and builder (zero-alloc, for fermix-os initrd/coreutils)"
 
 [entrypoints]

@@ -4,7 +4,7 @@ name = "fmx_http1"
 version = "0.1.0"
 kind = "library"
 category = "protocols"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix adversarial-hardened HTTP/1.1 request parser with smuggling and CRLF rejection"
 
 [entrypoints]

@@ -3,7 +3,7 @@
 # Fermix Wheels (`fermix-lang/fermix-wheels`)
 
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
-[![License: Apache-2.0 OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
 
 Real-world systems infrastructure wheels written in **100% pure Fermix** — strictly isolated from the compiler repository ([`fermix-lang/fermix`](https://github.com/fermix-lang/fermix)) behind a versioned toolchain contract ([`TOOLCHAIN.toml`](TOOLCHAIN.toml)).
 
@@ -137,5 +137,5 @@ python3 scripts/verify_wheels.py --fermix-dir ../fermix
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE](LICENSE))
+- Apache License, Version 2.0 with LLVM Exceptions ([LICENSE](LICENSE))
 - Mulan Permissive Software License, Version 2 ([LICENSE-MULAN](LICENSE-MULAN))

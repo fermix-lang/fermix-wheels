@@ -4,7 +4,7 @@ name = "fmx_msgpack"
 version = "0.1.0"
 kind = "library"
 category = "protocols"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix freestanding MessagePack big-endian decoder and bounded iterative container validator with adversarial length/depth gates"
 
 [entrypoints]

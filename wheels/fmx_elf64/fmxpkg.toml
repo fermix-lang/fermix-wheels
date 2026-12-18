@@ -4,7 +4,7 @@ name = "fmx_elf64"
 version = "0.1.0"
 kind = "library"
 category = "binary-formats"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix ELF64 header and PT_LOAD program header parser/validator with strict overflow and W^X checks"
 
 [entrypoints]

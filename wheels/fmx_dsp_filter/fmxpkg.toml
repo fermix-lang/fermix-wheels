@@ -4,7 +4,7 @@ name = "fmx_dsp_filter"
 version = "0.1.0"
 kind = "library"
 category = "dsp"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Freestanding HLS-compatible Q15/Q31 fixed-point FIR and IIR biquad filter kernels using @sat_mul/@sat_add and bounded loop(max = N)"
 
 [entrypoints]

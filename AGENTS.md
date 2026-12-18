@@ -9,7 +9,7 @@
 3. **真向量 + 消毒器硬验证**：每个轮子必须自带 `wheel.toml` 与可独立运行的 `verify.py`，覆盖官方标准测试向量（RFC / NIST / IEEE / 对抗输入）并通过 ISO C23 `-Wall -Wextra -Werror -fsanitize=address,undefined`（并发轮子加 TSan）验证。
 4. **供应链与门禁底线**：GitHub Actions 第三方 Action 必须锁定 40 位（SHA-1）或 64 位（SHA-256）完整 Commit SHA 并声明最小 `permissions:`；禁止根目录 `TODO.md`；保持 `.gitattributes` 统一 `eol=lf`。
 5. **分支与 PR 规范**：所有改动必须经独立分支（`feat/*`、`fix/*`、`wheel/*`、`agent/*`）提交 PR，严禁直推或擅自合并 `main`；PR 标题使用英文 Conventional Commits，正文顶部使用原生 `## 简体中文` 章节（禁止套 `<details>`）置于 `## Summary` 之前。
-6. **双语与双协议**：保持 `README.md` / `README.zh-CN.md` 中英双语互链，保留 `LICENSE`（Apache-2.0）与 `LICENSE-MULAN`（MulanPSL-2.0）。
+6. **双语与双协议**：保持 `README.md` / `README.zh-CN.md` 中英双语互链，保留 `LICENSE`（Apache-2.0 WITH LLVM-exception）与 `LICENSE-MULAN`（MulanPSL-2.0）。
 
 ## 2. 本地验证命令
 

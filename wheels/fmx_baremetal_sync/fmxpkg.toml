@@ -4,7 +4,7 @@ name = "fmx_baremetal_sync"
 version = "0.2.0"
 kind = "bare-metal"
 category = "bare-metal"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix bare-metal ticket lock, sequence counter, packed hardware descriptors, static var storage, and emit-lib FmxClosure/typedef primitives"
 
 [entrypoints]

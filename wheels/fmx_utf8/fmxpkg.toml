@@ -4,7 +4,7 @@ name = "fmx_utf8"
 version = "0.1.0"
 kind = "library"
 category = "text"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix strict RFC 3629 UTF-8 streaming validator and scalar codepoint decoder"
 
 [entrypoints]

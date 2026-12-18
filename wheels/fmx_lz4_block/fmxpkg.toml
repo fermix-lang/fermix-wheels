@@ -4,7 +4,7 @@ name = "fmx_lz4_block"
 version = "0.1.0"
 kind = "library"
 category = "compression"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Freestanding slice-based LZ4 Block codec (lz4_decompress_safe & lz4_compress_default) using @copy_slice/@move_slice/@fill_slice and dominated interval BCE"
 
 [entrypoints]

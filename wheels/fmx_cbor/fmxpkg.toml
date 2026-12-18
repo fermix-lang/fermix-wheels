@@ -4,7 +4,7 @@ name = "fmx_cbor"
 version = "0.1.0"
 kind = "library"
 category = "protocols"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix freestanding C89/C99/C23 RFC 8949 CBOR decoder with bounded container traversal (tinycbor safe replacement)"
 
 [entrypoints]

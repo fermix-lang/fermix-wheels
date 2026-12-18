@@ -4,7 +4,7 @@ name = "fmx_rv32i_vm"
 version = "0.1.0"
 kind = "library"
 category = "vm"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix zero-alloc RISC-V RV32I base integer ISA emulator with fixed memory bounds and trap enforcement"
 
 [entrypoints]

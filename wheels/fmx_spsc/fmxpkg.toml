@@ -4,7 +4,7 @@ name = "fmx_spsc"
 version = "0.1.0"
 kind = "library"
 category = "queues"
-license = "Apache-2.0 OR MulanPSL-2.0"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
 description = "Pure-Fermix heapless fixed-capacity SPSC ring queue with power-of-2 bitmask indexing"
 
 [entrypoints]
