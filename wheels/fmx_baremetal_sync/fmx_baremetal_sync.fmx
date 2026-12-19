@@ -174,11 +174,18 @@ export "C" fn sync_hw_ring_read_flags(slot: u64) -> u16 using (Mem) {
 
 @no_recursion
 fn sync_atomic_cas_u64(addr: *u64, expected: u64, desired: u64) -> bool using (Asm) {
-    var old: u64 = expected;
+    // `cmpxchg8b` operates on a 64-bit memory word in both x86_64 (LP64) and
+    // 32-bit (ILP32) compilation modes, keeping the wheel ABI probe portable.
+    let exp_lo: u32 = (expected & 0xFFFFFFFF) as u32;
+    let exp_hi: u32 = (expected >> 32) as u32;
+    let des_lo: u32 = (desired & 0xFFFFFFFF) as u32;
+    let des_hi: u32 = (desired >> 32) as u32;
+    var lo: u32 = exp_lo;
+    var hi: u32 = exp_hi;
     raw(Asm) {
-        @asm("lock cmpxchgq %1, (%2)", inout("+a", old), in("r", desired), in("r", addr), clobber("cc"), clobber("memory"));
+        @asm("lock cmpxchg8b (%4)", inout("+a", lo), inout("+d", hi), in("b", des_lo), in("c", des_hi), in("r", addr), clobber("cc"), clobber("memory"));
     }
-    return old == expected;
+    return lo == exp_lo && hi == exp_hi;
 }
 
 export "C" fn sync_ticket_lock_init(inout lock: TicketLock) using (Mem) {

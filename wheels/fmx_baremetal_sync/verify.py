@@ -257,8 +257,8 @@ def main() -> int:
                     f"emit --lib header missing expected token `{required_token}`:\n{header_text}"
                 )
 
-        if "lock cmpxchgq" not in emitted_c.read_text(encoding="utf-8"):
-            raise RuntimeError("emit --lib output missing atomic CAS `lock cmpxchgq`")
+        if "lock cmpxchg8b" not in emitted_c.read_text(encoding="utf-8"):
+            raise RuntimeError("emit --lib output missing atomic CAS `lock cmpxchg8b`")
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
