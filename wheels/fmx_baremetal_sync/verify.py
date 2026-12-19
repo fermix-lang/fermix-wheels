@@ -21,6 +21,8 @@ HOST_C_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "fmx_baremetal_sync_lib.h"
 
@@ -45,6 +47,81 @@ typedef struct HostEnv {
 static uint64_t host_add_cb(void *env_raw, uint64_t v) {
     const HostEnv *env = (const HostEnv *)env_raw;
     return v + env->addend;
+}
+
+
+#define CONTENTION_THREADS 4
+#define CONTENTION_ITERS 4000
+
+typedef struct TicketWorkerCtx {
+    TicketLock *lock;
+    int mode;
+    int iters;
+    int successes;
+} TicketWorkerCtx;
+
+static atomic_int g_ticket_active = 0;
+static atomic_int g_ticket_violation = 0;
+static atomic_uint_fast64_t g_ticket_ops = 0;
+
+static void ticket_enter_critical(void) {
+    int prev = atomic_fetch_add(&g_ticket_active, 1);
+    if (prev != 0) {
+        atomic_store(&g_ticket_violation, 1);
+    }
+    if (atomic_load(&g_ticket_active) != 1) {
+        atomic_store(&g_ticket_violation, 1);
+    }
+    atomic_fetch_add(&g_ticket_ops, 1);
+    atomic_fetch_sub(&g_ticket_active, 1);
+}
+
+static void *ticket_contention_worker(void *raw) {
+    TicketWorkerCtx *ctx = (TicketWorkerCtx *)raw;
+    if (ctx->mode == 0) {
+        for (int i = 0; i < ctx->iters; ++i) {
+            Ticket t = sync_ticket_lock_acquire(ctx->lock);
+            assert(t == sync_ticket_lock_serving(ctx->lock));
+            ticket_enter_critical();
+            sync_ticket_lock_release(ctx->lock);
+        }
+        ctx->successes = ctx->iters;
+    } else {
+        int attempts = 0;
+        while (ctx->successes < ctx->iters && attempts < ctx->iters * 10000) {
+            attempts++;
+            if (sync_ticket_lock_try_acquire(ctx->lock, 64) == 0) {
+                ticket_enter_critical();
+                sync_ticket_lock_release(ctx->lock);
+                ctx->successes++;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void run_ticket_contention_test(TicketLock *lock, int mode) {
+    sync_ticket_lock_init(lock);
+    atomic_store(&g_ticket_active, 0);
+    atomic_store(&g_ticket_violation, 0);
+    atomic_store(&g_ticket_ops, 0);
+    pthread_t th[CONTENTION_THREADS];
+    TicketWorkerCtx ctx[CONTENTION_THREADS];
+    for (int i = 0; i < CONTENTION_THREADS; ++i) {
+        ctx[i].lock = lock;
+        ctx[i].mode = mode;
+        ctx[i].iters = CONTENTION_ITERS;
+        ctx[i].successes = 0;
+        assert(pthread_create(&th[i], NULL, ticket_contention_worker, &ctx[i]) == 0);
+    }
+    for (int i = 0; i < CONTENTION_THREADS; ++i) {
+        assert(pthread_join(th[i], NULL) == 0);
+        assert(ctx[i].successes == CONTENTION_ITERS);
+    }
+    assert(atomic_load(&g_ticket_violation) == 0);
+    assert(atomic_load(&g_ticket_ops) == (uint64_t)CONTENTION_THREADS * CONTENTION_ITERS);
+    assert(sync_ticket_lock_serving(lock) ==
+           (Ticket)((uint64_t)CONTENTION_THREADS * CONTENTION_ITERS));
 }
 
 int main(void) {
@@ -122,6 +199,10 @@ int main(void) {
     // 7. Top-level @global_asm symbol emitted from pure Fermix
     assert(fmx_dogfood_asm_marker == 0x1122334455667788ULL);
 
+    // 8. Concurrent ticket contention (blocking acquire + CAS try_acquire)
+    run_ticket_contention_test(lock, 0);
+    run_ticket_contention_test(lock, 1);
+
     free(lock);
     free(sc);
     printf(
@@ -176,6 +257,9 @@ def main() -> int:
                     f"emit --lib header missing expected token `{required_token}`:\n{header_text}"
                 )
 
+        if "lock cmpxchg8b" not in emitted_c.read_text(encoding="utf-8"):
+            raise RuntimeError("emit --lib output missing atomic CAS `lock cmpxchg8b`")
+
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
         host_bin = work / "host_c"
@@ -189,6 +273,7 @@ def main() -> int:
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
+                "-pthread",
                 f"-I{work}",
                 f"-I{args.runtime_dir}",
                 str(host_c),

@@ -76,7 +76,7 @@ fn dag_mix64(x: u64) -> u64 {
 }
 
 @no_recursion
-fn dag_handle_valid(a: DagArena, id: NodeId) -> bool {
+fn dag_handle_valid(in a: DagArena, id: NodeId) -> bool {
     if id == 0 {
         return false;
     }
@@ -152,7 +152,7 @@ export "C" fn dag_len(inout a: DagArena) -> u32 {
 
 @no_recursion
 export "C" fn dag_is_valid(inout a: DagArena, id: NodeId) -> bool {
-    return dag_handle_valid(a, id);
+    return dag_handle_valid(in a, id);
 }
 
 @no_recursion
@@ -161,11 +161,11 @@ export "C" fn dag_intern(inout a: DagArena, kind: u8, x: u32, y: u32) -> NodeId 
         fail DagErr.InvalidKind;
     }
     if kind == KN_APP {
-        if !dag_handle_valid(a, x) || !dag_handle_valid(a, y) {
+        if !dag_handle_valid(in a, x) || !dag_handle_valid(in a, y) {
             fail DagErr.InvalidHandle;
         }
     } else if kind == KN_BIND {
-        if !dag_handle_valid(a, x) {
+        if !dag_handle_valid(in a, x) {
             fail DagErr.InvalidHandle;
         }
     }
@@ -190,7 +190,7 @@ export "C" fn dag_intern(inout a: DagArena, kind: u8, x: u32, y: u32) -> NodeId 
             a.buckets[idx] = new_id;
             return new_id;
         }
-        if dag_handle_valid(a, id) {
+        if dag_handle_valid(in a, id) {
             let si: usize = (id - 1) as usize;
             if a.kinds[si] == kind && a.left[si] == x && a.right[si] == y {
                 return id;
@@ -203,7 +203,7 @@ export "C" fn dag_intern(inout a: DagArena, kind: u8, x: u32, y: u32) -> NodeId 
 
 @no_recursion
 export "C" fn dag_node_kind(inout a: DagArena, id: NodeId) -> u8 ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     return a.kinds[(id - 1) as usize];
@@ -211,7 +211,7 @@ export "C" fn dag_node_kind(inout a: DagArena, id: NodeId) -> u8 ! DagErr {
 
 @no_recursion
 export "C" fn dag_node_left(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     return a.left[(id - 1) as usize];
@@ -219,7 +219,7 @@ export "C" fn dag_node_left(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
 
 @no_recursion
 export "C" fn dag_node_right(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     return a.right[(id - 1) as usize];
@@ -227,7 +227,7 @@ export "C" fn dag_node_right(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
 
 @no_recursion
 export "C" fn dag_node_hash(inout a: DagArena, id: NodeId) -> u64 ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     return a.hashes[(id - 1) as usize];
@@ -235,7 +235,7 @@ export "C" fn dag_node_hash(inout a: DagArena, id: NodeId) -> u64 ! DagErr {
 
 @no_recursion
 export "C" fn dag_node_eq(inout a: DagArena, lhs: NodeId, rhs: NodeId) -> u8 ! DagErr {
-    if !dag_handle_valid(a, lhs) || !dag_handle_valid(a, rhs) {
+    if !dag_handle_valid(in a, lhs) || !dag_handle_valid(in a, rhs) {
         fail DagErr.InvalidHandle;
     }
     if lhs == rhs {
@@ -246,7 +246,7 @@ export "C" fn dag_node_eq(inout a: DagArena, lhs: NodeId, rhs: NodeId) -> u8 ! D
 
 @no_recursion
 export "C" fn dag_child_count(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     let kind: u8 = a.kinds[(id - 1) as usize];
@@ -261,7 +261,7 @@ export "C" fn dag_child_count(inout a: DagArena, id: NodeId) -> u32 ! DagErr {
 
 @no_recursion
 export "C" fn dag_child_at(inout a: DagArena, id: NodeId, index: u32) -> NodeId ! DagErr {
-    if !dag_handle_valid(a, id) {
+    if !dag_handle_valid(in a, id) {
         fail DagErr.InvalidHandle;
     }
     let si: usize = (id - 1) as usize;
@@ -402,7 +402,7 @@ export "C" fn dag_postorder(
     inout out_ids: [u32],
     inout out_len: u32
 ) -> u32 ! DagErr {
-    if !dag_handle_valid(arena, root) {
+    if !dag_handle_valid(in arena, root) {
         fail DagErr.InvalidHandle;
     }
     out_len = 0;
@@ -424,7 +424,7 @@ export "C" fn dag_postorder(
         if !popped {
             fail DagErr.StackEmpty;
         }
-        if !dag_handle_valid(arena, node) {
+        if !dag_handle_valid(in arena, node) {
             fail DagErr.InvalidHandle;
         }
         let si: usize = (node - 1) as usize;
@@ -523,7 +523,7 @@ export "C" fn pair_cache_get(
     x: NodeId,
     y: NodeId
 ) -> PairLookup ! DagErr {
-    if !dag_handle_valid(arena, x) || !dag_handle_valid(arena, y) {
+    if !dag_handle_valid(in arena, x) || !dag_handle_valid(in arena, y) {
         fail DagErr.InvalidHandle;
     }
     var lo: u32 = x;
@@ -564,7 +564,7 @@ export "C" fn pair_cache_put(
     y: NodeId,
     value: bool
 ) -> u32 ! DagErr {
-    if !dag_handle_valid(arena, x) || !dag_handle_valid(arena, y) {
+    if !dag_handle_valid(in arena, x) || !dag_handle_valid(in arena, y) {
         fail DagErr.InvalidHandle;
     }
     var lo: u32 = x;
