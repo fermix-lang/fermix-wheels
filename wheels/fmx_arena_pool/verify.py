@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end C23 ASan+UBSan verifier for fmx_arena_pool."""
+"""End-to-end C23 ASan+UBSan and freestanding C89/C99/C23 verifier for fmx_arena_pool."""
 
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import subprocess
 import tempfile
@@ -11,56 +12,157 @@ from pathlib import Path
 
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_arena_pool.fmx"
+FORBIDDEN_FREESTANDING_RE = re.compile(
+    r"#\s*include\s*<(?:stdio|stdlib|string|pthread)\.h>|\b(?:malloc|calloc|realloc|free|printf)\s*\("
+)
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "fmx_arena_pool_lib.h"
 
-int main(void) {
-    // 1. BumpArena alignment, scratch mark/restore, and OOM guards
-    BumpArena a = {0};
-    assert(arena_init(&a, 256) == 0);
-    uint64_t off = 0;
+static uint64_t xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
 
+static void test_bump_arena_basics_and_boundaries(void) {
+    BumpArena a = {0};
+    uint64_t off = 0xDEADBEEFULL;
+
+    // 1. Zero-capacity arena: zero-size alloc succeeds, non-zero fails without mutation
+    assert(arena_init(&a, 0) == 0);
+    assert(arena_used(&a) == 0 && arena_remaining(&a) == 0);
+    assert(arena_alloc(&a, 0, 1, &off) == 0 && off == 0);
+    off = 0xBEEFULL;
+    assert(arena_alloc(&a, 1, 1, &off) == -2 && off == 0xBEEFULL);
+    assert(arena_used(&a) == 0 && arena_remaining(&a) == 0);
+
+    // 2. Standard alignment, mark/restore, and OOM guards
+    assert(arena_init(&a, 256) == 0);
     assert(arena_alloc(&a, 13, 1, &off) == 0 && off == 0);
     assert(arena_alloc(&a, 16, 16, &off) == 0 && off == 16);
     assert(arena_used(&a) == 32 && arena_remaining(&a) == 224);
 
-    // Non-power-of-two alignment rejected
-    assert(arena_alloc(&a, 8, 3, &off) == -1);
-    assert(arena_alloc(&a, 8, 0, &off) == -1);
+    // Zero-size aligned alloc advances offset to the requested boundary
+    assert(arena_alloc(&a, 0, 64, &off) == 0 && off == 64);
+    assert(arena_used(&a) == 64 && arena_remaining(&a) == 192);
 
-    // Scoped mark & restore
-    uint64_t mark = arena_mark(&a);
-    assert(arena_alloc(&a, 128, 64, &off) == 0 && off == 64);
+    // Non-power-of-two alignments rejected without mutating offset or out_offset
+    const uint64_t bad_aligns[] = {
+        0ULL, 3ULL, 5ULL, 6ULL, 12ULL, 100ULL,
+        UINT64_MAX, (1ULL << 63) | 1ULL,
+    };
+    for (size_t i = 0; i < sizeof(bad_aligns) / sizeof(bad_aligns[0]); i++) {
+        off = 0xCAFEULL;
+        assert(arena_alloc(&a, 8, bad_aligns[i], &off) == -1);
+        assert(off == 0xCAFEULL);
+        assert(arena_used(&a) == 64);
+    }
+
+    // Nested scratch marks & repeated/invalid restore
+    uint64_t m0 = arena_mark(&a);
+    assert(m0 == 64);
+    assert(arena_alloc(&a, 32, 32, &off) == 0 && off == 64);
+    uint64_t m1 = arena_mark(&a);
+    assert(m1 == 96);
+    assert(arena_alloc(&a, 64, 64, &off) == 0 && off == 128);
     assert(arena_used(&a) == 192);
-    assert(arena_restore(&a, 200) == -3);
-    assert(arena_restore(&a, mark) == 0 && arena_used(&a) == 32);
 
-    // Overflow / OOM rejected without mutating offset
-    assert(arena_alloc(&a, 225, 1, &off) == -2);
-    assert(arena_used(&a) == 32);
+    // Restore past current offset fails without mutating offset
+    assert(arena_restore(&a, 193) == -3 && arena_used(&a) == 192);
+    assert(arena_restore(&a, UINT64_MAX) == -3 && arena_used(&a) == 192);
+    // Repeated restore to m1, then unwind to m0, then 0
+    assert(arena_restore(&a, m1) == 0 && arena_used(&a) == 96);
+    assert(arena_restore(&a, m1) == 0 && arena_used(&a) == 96);
+    assert(arena_restore(&a, m0) == 0 && arena_used(&a) == 64);
+    assert(arena_restore(&a, 0) == 0 && arena_used(&a) == 0);
+
+    // Exact-fit boundary vs off-by-one OOM
+    assert(arena_alloc(&a, 256, 1, &off) == 0 && off == 0);
+    assert(arena_remaining(&a) == 0);
+    assert(arena_alloc(&a, 1, 1, &off) == -2 && arena_used(&a) == 256);
     arena_reset(&a);
     assert(arena_used(&a) == 0 && arena_remaining(&a) == 256);
 
-    // 2. Generational SlabPool (64 slots + stale handle / double-free defense)
+    assert(arena_alloc(&a, 255, 1, &off) == 0 && off == 0);
+    assert(arena_alloc(&a, 2, 1, &off) == -2 && arena_used(&a) == 255);
+    assert(arena_alloc(&a, 1, 1, &off) == 0 && off == 255);
+    assert(arena_remaining(&a) == 0);
+
+    // Overflow guard: offset + (align - 1) would wrap u64
+    assert(arena_init(&a, UINT64_MAX) == 0);
+    assert(arena_alloc(&a, 1, 1, &off) == 0 && off == 0);
+    off = 0x1234ULL;
+    assert(arena_alloc(&a, 1, 1ULL << 63, &off) == 0 && off == (1ULL << 63));
+    assert(arena_alloc(&a, 1, 1ULL << 63, &off) == -2);
+    assert(arena_used(&a) == (1ULL << 63) + 1ULL);
+    assert(arena_alloc(&a, UINT64_MAX, 1, &off) == -2);
+}
+
+static void test_bump_arena_stress(void) {
+    BumpArena a = {0};
+    const uint64_t cap = 65536ULL;
+    assert(arena_init(&a, cap) == 0);
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    uint64_t prev_end = 0;
+    uint64_t successes = 0;
+    for (int i = 0; i < 2000; i++) {
+        uint64_t r = xorshift64(&rng);
+        uint64_t align = 1ULL << (r & 7ULL); // 1..128
+        uint64_t size = (r >> 8) & 127ULL;
+        uint64_t off = 0;
+        int64_t rc = arena_alloc(&a, size, align, &off);
+        if (rc == 0) {
+            assert((off & (align - 1ULL)) == 0);
+            assert(off >= prev_end);
+            assert(off <= cap && size <= cap - off);
+            prev_end = off + size;
+            assert(arena_used(&a) == prev_end);
+            assert(arena_remaining(&a) == cap - prev_end);
+            successes++;
+        } else {
+            assert(rc == -2);
+            assert(arena_used(&a) == prev_end);
+        }
+        if (arena_remaining(&a) < 16ULL) {
+            arena_reset(&a);
+            prev_end = 0;
+        }
+    }
+    assert(successes > 1000);
+}
+
+static void test_slab_pool_boundaries_and_stress(void) {
     SlabPool pool = {0};
     assert(slab_init(&pool) == 0);
     uint64_t handles[64];
+    uint64_t seen_mask = 0;
+
     for (int i = 0; i < 64; i++) {
         assert(slab_alloc(&pool, &handles[i]) == 0);
         assert(slab_is_valid(&pool, handles[i]) == 1);
+        uint64_t idx = handles[i] & 0xFFFFFFFFULL;
+        assert(idx < 64ULL);
+        assert((seen_mask & (1ULL << idx)) == 0);
+        seen_mask |= (1ULL << idx);
     }
+    assert(seen_mask == UINT64_MAX);
     assert(slab_active_count(&pool) == 64);
 
-    // Pool exhaustion
-    uint64_t extra = 0;
-    assert(slab_alloc(&pool, &extra) == -2);
+    // Exhaustion does not mutate out_handle
+    uint64_t extra = 0x55AA55AAULL;
+    assert(slab_alloc(&pool, &extra) == -2 && extra == 0x55AA55AAULL);
 
-    // Free slot 7, verify double-free rejection, realloc slot 7 with bumped generation
+    // Double-free, stale generation, zero handle, and out-of-range defense
     uint64_t old_h7 = handles[7];
     assert(slab_free(&pool, old_h7) == 0);
     assert(slab_is_valid(&pool, old_h7) == 0);
@@ -73,9 +175,85 @@ int main(void) {
     assert(slab_is_valid(&pool, old_h7) == 0);
     assert(slab_is_valid(&pool, new_h7) == 1);
     assert(slab_free(&pool, old_h7) == -4);
-    assert(slab_free(&pool, 0x0000000100000099ULL) == -5);
 
-    printf("[fmx_arena_pool] PASS: aligned bump arena + scratch marks + 64-slot generational slab");
+    assert(slab_is_valid(&pool, 0ULL) == 0);
+    assert(slab_free(&pool, 0ULL) == -4);
+    assert(slab_is_valid(&pool, 0x0000000100000040ULL) == 0);
+    assert(slab_free(&pool, 0x0000000100000040ULL) == -5);
+    assert(slab_is_valid(&pool, 0x00000001FFFFFFFFULL) == 0);
+    assert(slab_free(&pool, 0x00000001FFFFFFFFULL) == -5);
+
+    // Generation wraparound: UINT32_MAX -> 1 (never 0)
+    assert(slab_init(&pool) == 0);
+    pool.generations[0] = UINT32_MAX;
+    uint64_t wrap_h0 = 0;
+    assert(slab_alloc(&pool, &wrap_h0) == 0);
+    assert((wrap_h0 >> 32) == UINT32_MAX);
+    assert((wrap_h0 & 0xFFFFFFFFULL) == 0ULL);
+    assert(slab_free(&pool, wrap_h0) == 0);
+    uint64_t post_wrap = 0;
+    assert(slab_alloc(&pool, &post_wrap) == 0);
+    assert((post_wrap >> 32) == 1ULL);
+    assert(slab_is_valid(&pool, wrap_h0) == 0);
+    assert(slab_free(&pool, wrap_h0) == -4);
+
+    // Re-init clears state and resets all generations to 1
+    assert(slab_init(&pool) == 0);
+    assert(slab_active_count(&pool) == 0);
+    assert(slab_is_valid(&pool, post_wrap) == 0);
+
+    // Deterministic 4,096-op churn stress test tracking every slot generation
+    uint64_t live_handle[64];
+    uint64_t stale_handle[64];
+    uint8_t is_live[64];
+    memset(live_handle, 0, sizeof(live_handle));
+    memset(stale_handle, 0, sizeof(stale_handle));
+    memset(is_live, 0, sizeof(is_live));
+    uint32_t expected_active = 0;
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+
+    for (int step = 0; step < 4096; step++) {
+        uint64_t r = xorshift64(&rng);
+        if ((r & 1ULL) == 0 && expected_active < 64) {
+            uint64_t h = 0;
+            assert(slab_alloc(&pool, &h) == 0);
+            uint64_t idx = h & 0xFFFFFFFFULL;
+            assert(idx < 64ULL && is_live[idx] == 0);
+            if (stale_handle[idx] != 0) {
+                assert(stale_handle[idx] != h);
+                assert(slab_is_valid(&pool, stale_handle[idx]) == 0);
+                assert(slab_free(&pool, stale_handle[idx]) == -4);
+            }
+            live_handle[idx] = h;
+            is_live[idx] = 1;
+            expected_active++;
+        } else if (expected_active > 0) {
+            uint64_t pick = (r >> 8) & 63ULL;
+            while (is_live[pick] == 0) {
+                pick = (pick + 1ULL) & 63ULL;
+            }
+            uint64_t h = live_handle[pick];
+            assert(slab_is_valid(&pool, h) == 1);
+            assert(slab_free(&pool, h) == 0);
+            assert(slab_is_valid(&pool, h) == 0);
+            assert(slab_free(&pool, h) == -4);
+            stale_handle[pick] = h;
+            live_handle[pick] = 0;
+            is_live[pick] = 0;
+            expected_active--;
+        }
+        assert(slab_active_count(&pool) == expected_active);
+    }
+}
+
+int main(void) {
+    test_bump_arena_basics_and_boundaries();
+    test_bump_arena_stress();
+    test_slab_pool_boundaries_and_stress();
+    printf(
+        "[fmx_arena_pool] PASS: bump arena overflow/marks/stress + "
+        "64-slot slab gen-wrap/churn + freestanding c89/c99/c23"
+    );
     return 0;
 }
 """
@@ -89,6 +267,44 @@ def run(cmd: list[str], cwd: Path) -> str:
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     return res.stdout.strip()
+
+
+def verify_freestanding_stds(fermix1: Path, cc: list[str], work: Path) -> None:
+    for std in ("c89", "c99", "c23"):
+        stem = f"fmx_arena_pool_fs_{std}"
+        run(
+            [
+                str(fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                f"--c-std={std}",
+                str(FMX_SRC),
+                str(work / stem),
+            ],
+            cwd=work,
+        )
+        c_file = work / f"{stem}.c"
+        c_text = c_file.read_text(encoding="utf-8")
+        if FORBIDDEN_FREESTANDING_RE.search(c_text):
+            raise RuntimeError(f"fmx_arena_pool ({std}) leaked hosted headers/symbols")
+        run(
+            [
+                *cc,
+                f"-std={std}",
+                "-O2",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(c_file),
+                "-o",
+                str(work / f"{stem}.o"),
+            ],
+            cwd=work,
+        )
 
 
 def main() -> int:
@@ -106,6 +322,7 @@ def main() -> int:
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
+        verify_freestanding_stds(args.fermix1, cc, work)
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")

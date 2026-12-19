@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end adversarial verification for pure-Fermix heapless SPSC ring queue."""
+"""End-to-end adversarial and freestanding C89/C99/C23 verifier for fmx_spsc."""
 
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import subprocess
 import tempfile
@@ -11,6 +12,9 @@ from pathlib import Path
 
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_spsc.fmx"
+FORBIDDEN_FREESTANDING_RE = re.compile(
+    r"#\s*include\s*<(?:stdio|stdlib|string|pthread)\.h>|\b(?:malloc|calloc|realloc|free|printf)\s*\("
+)
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
@@ -106,7 +110,7 @@ int main(int argc, char **argv) {
 
     int cases = 0;
 
-    // 1. Freshly initialized invariants & empty rejections
+    // 1. Freshly initialized invariants & empty rejections (out_val untouched)
     fn_init(q);
     assert(fn_len(q) == 0);
     assert(fn_free(q) == cap);
@@ -117,7 +121,9 @@ int main(int argc, char **argv) {
     assert(fn_pop(q, &out) == -2);
     assert(out == 0xDEADBEEFULL);
     assert(fn_peek(q, 0, &out) == -3);
+    assert(out == 0xDEADBEEFULL);
     assert(fn_peek(q, UINT64_MAX, &out) == -3);
+    assert(out == 0xDEADBEEFULL);
     cases += 4;
 
     // 2. Fill to exact capacity + full rejection + dropped counter
@@ -133,13 +139,14 @@ int main(int argc, char **argv) {
     assert(fn_dropped(q) == 2);
     cases += 5;
 
-    // 3. Peek every offset + OOB offsets
+    // 3. Peek every offset + OOB offsets preserve out_val
     for (uint64_t i = 0; i < cap; i++) {
         assert(fn_peek(q, i, &out) == 0);
         assert(out == 0x10000000ULL + i);
     }
-    assert(fn_peek(q, cap, &out) == -3);
-    assert(fn_peek(q, UINT64_MAX, &out) == -3);
+    out = 0x55AA1122ULL;
+    assert(fn_peek(q, cap, &out) == -3 && out == 0x55AA1122ULL);
+    assert(fn_peek(q, UINT64_MAX, &out) == -3 && out == 0x55AA1122ULL);
     cases += 3;
 
     // 4. Drain all 64 in strict FIFO order
@@ -151,7 +158,7 @@ int main(int argc, char **argv) {
     assert(fn_pop(q, &out) == -2);
     cases += 2;
 
-    // 5. Multi-wraparound stress test (10,000 items across prime batch sizes)
+    // 5. Multi-wraparound stress test (5,000+ items across prime batch sizes)
     const uint64_t batches[] = {1, 3, 7, 13, 17, 31, 63, 64};
     uint64_t next_in = 1;
     uint64_t next_out = 1;
@@ -181,31 +188,72 @@ int main(int argc, char **argv) {
     assert(next_in > 5000);
     cases += 1;
 
-    // 6. Monotonic u64 counter wraparound across UINT64_MAX -> 0
+    // 6. Single-element ping-pong across 512 wraparounds
+    for (uint64_t i = 0; i < 512; i++) {
+        uint64_t v = 0xBADC0FFEULL ^ (i * 0x10001ULL);
+        assert(fn_push(q, v) == 0);
+        assert(fn_len(q) == 1 && fn_free(q) == cap - 1);
+        assert(fn_peek(q, 0, &out) == 0 && out == v);
+        assert(fn_pop(q, &out) == 0 && out == v);
+        assert(fn_is_empty(q) == 1);
+    }
+    cases += 1;
+
+    // 7. Alternating full fill / half drain / refill stress
+    fn_reset(q);
+    uint64_t seq_in = 0;
+    uint64_t seq_out = 0;
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_push(q, seq_in++) == 0);
+    }
+    for (int cycle = 0; cycle < 32; cycle++) {
+        assert(fn_is_full(q) == 1);
+        for (uint64_t k = 0; k < 32; k++) {
+            assert(fn_pop(q, &out) == 0 && out == seq_out++);
+        }
+        assert(fn_len(q) == 32 && fn_free(q) == 32);
+        for (uint64_t k = 0; k < 32; k++) {
+            assert(fn_push(q, seq_in++) == 0);
+        }
+        assert(fn_push(q, 0xBADULL) == -1);
+    }
+    assert(fn_dropped(q) == 32);
+    while (fn_is_empty(q) == 0) {
+        assert(fn_pop(q, &out) == 0 && out == seq_out++);
+    }
+    assert(seq_in == seq_out);
+    cases += 2;
+
+    // 8. Monotonic u64 counter wraparound across exact UINT64_MAX -> 0
     fn_reset(q);
     assert(fn_dropped(q) == 0);
-    fn_set_cursors(q, UINT64_MAX - 10ULL, UINT64_MAX - 10ULL);
-    for (uint64_t i = 0; i < 32; i++) {
+    fn_set_cursors(q, UINT64_MAX, UINT64_MAX);
+    assert(fn_is_empty(q) == 1 && fn_len(q) == 0 && fn_free(q) == cap);
+    for (uint64_t i = 0; i < cap; i++) {
         assert(fn_push(q, 0xCAFE0000ULL + i) == 0);
     }
-    assert(fn_len(q) == 32);
-    for (uint64_t i = 0; i < 32; i++) {
-        assert(fn_peek(q, i, &out) == 0);
-        assert(out == 0xCAFE0000ULL + i);
+    assert(fn_is_full(q) == 1 && fn_push(q, 0ULL) == -1);
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_peek(q, i, &out) == 0 && out == 0xCAFE0000ULL + i);
     }
-    for (uint64_t i = 0; i < 32; i++) {
-        assert(fn_pop(q, &out) == 0);
-        assert(out == 0xCAFE0000ULL + i);
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_pop(q, &out) == 0 && out == 0xCAFE0000ULL + i);
     }
-    assert(fn_is_empty(q) == 1);
+    assert(fn_is_empty(q) == 1 && fn_pop(q, &out) == -2);
     cases += 3;
 
-    // 7. Corrupted cursor invariant rejection (tail - head > CAP)
+    // 9. Corrupted cursor invariant rejection (tail - head > CAP) & clamping
     fn_set_cursors(q, 0, cap + 5);
+    assert(fn_len(q) == cap);
+    assert(fn_free(q) == 0);
+    assert(fn_is_full(q) == 1);
+    assert(fn_is_empty(q) == 0);
+    out = 0x1337C0DEULL;
     assert(fn_push(q, 1) == -4);
-    assert(fn_pop(q, &out) == -4);
-    assert(fn_peek(q, 0, &out) == -4);
+    assert(fn_pop(q, &out) == -4 && out == 0x1337C0DEULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0x1337C0DEULL);
     fn_reset(q);
+    assert(fn_dropped(q) == 0);
     assert(fn_push(q, 42) == 0);
     assert(fn_pop(q, &out) == 0 && out == 42);
     cases += 4;
@@ -213,8 +261,8 @@ int main(int argc, char **argv) {
     free(q);
     dlclose(handle);
     printf(
-        "fmx_spsc C23 ASan+UBSan PASS (cases=%d, wrapped_items=%llu, "
-        "state_size=%zuB align=%zuB)\n",
+        "fmx_spsc C23 ASan+UBSan + freestanding c89/c99/c23 PASS "
+        "(cases=%d, wrapped_items=%llu, state_size=%zuB align=%zuB)\n",
         cases, (unsigned long long)(next_in - 1), sz, al
     );
     return 0;
@@ -230,6 +278,44 @@ def run(cmd: list[str], cwd: Path) -> str:
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     return res.stdout.strip()
+
+
+def verify_freestanding_stds(fermix1: Path, cc: list[str], work: Path) -> None:
+    for std in ("c89", "c99", "c23"):
+        stem = f"fmx_spsc_fs_{std}"
+        run(
+            [
+                str(fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                f"--c-std={std}",
+                str(FMX_SRC),
+                str(work / stem),
+            ],
+            cwd=work,
+        )
+        c_file = work / f"{stem}.c"
+        c_text = c_file.read_text(encoding="utf-8")
+        if FORBIDDEN_FREESTANDING_RE.search(c_text):
+            raise RuntimeError(f"fmx_spsc ({std}) leaked hosted headers/symbols")
+        run(
+            [
+                *cc,
+                f"-std={std}",
+                "-O2",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(c_file),
+                "-o",
+                str(work / f"{stem}.o"),
+            ],
+            cwd=work,
+        )
 
 
 def main() -> int:
@@ -248,6 +334,7 @@ def main() -> int:
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
+        verify_freestanding_stds(args.fermix1, cc, work)
         emitted_c = emit_prefix.with_suffix(".c")
 
         run(
