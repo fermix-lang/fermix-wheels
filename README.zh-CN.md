@@ -137,3 +137,7 @@ python3 scripts/verify_wheels.py --fermix-dir ../fermix
 
 - Apache License, Version 2.0（含 LLVM-exception，[LICENSE](LICENSE)）
 - 木兰宽松许可证第 2 版（[LICENSE-MULAN](LICENSE-MULAN)）
+
+## 商标政策
+
+Fermix 名称与标识的使用请遵守 [Fermix 商标政策](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md)。
