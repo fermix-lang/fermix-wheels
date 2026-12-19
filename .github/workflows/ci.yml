@@ -69,8 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Skip notice (wheels_verify lane not triggered)
-        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify != true }}
+      - name: Skip notice (no build/verify lane triggered)
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify != true && fromJSON(needs.route.outputs.lanes_json).wheels_baremetal != true && fromJSON(needs.route.outputs.lanes_json).userspace_freestanding != true }}
         env:
           ROUTE_MODE: ${{ needs.route.outputs.mode }}
           ROUTE_REASON: ${{ needs.route.outputs.reason }}
@@ -78,19 +78,19 @@ jobs:
           echo "Skipping wheel build & C23 verification (mode=${ROUTE_MODE}: ${ROUTE_REASON})."
 
       - name: Checkout
-        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true || fromJSON(needs.route.outputs.lanes_json).wheels_baremetal == true || fromJSON(needs.route.outputs.lanes_json).userspace_freestanding == true }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Install multilib headers for ILP32 (-m32) ABI gate
-        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true || fromJSON(needs.route.outputs.lanes_json).wheels_baremetal == true || fromJSON(needs.route.outputs.lanes_json).userspace_freestanding == true }}
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
 
       - name: Verify C23 compiler
-        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true || fromJSON(needs.route.outputs.lanes_json).wheels_baremetal == true || fromJSON(needs.route.outputs.lanes_json).userspace_freestanding == true }}
         run: gcc --version
 
       - name: Bootstrap pinned fermix1 & verify all wheels
-        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true }}
+        if: ${{ fromJSON(needs.route.outputs.lanes_json).wheels_verify == true || fromJSON(needs.route.outputs.lanes_json).wheels_baremetal == true || fromJSON(needs.route.outputs.lanes_json).userspace_freestanding == true }}
         run: python3 scripts/verify_wheels.py
