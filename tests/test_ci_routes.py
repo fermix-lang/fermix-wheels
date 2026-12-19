@@ -71,7 +71,7 @@ class TestCiRoutes(unittest.TestCase):
         text = refresh.read_text(encoding="utf-8")
         self.assertIn("types: [ready_for_review, unlabeled]", text)
         self.assertIn("schedule:", text)
-        self.assertIn("829455237fb0aa9bc98a5e59a87181de4edff00b", text)
+        self.assertIn("34ed350ff1b37269f6fb4524af20295def52d22d", text)
         self.assertNotIn("50cd3e2b979d23c0744b03ec3fae9bf66a337b6a", text)
 
     def test_manifest_referenced_paths_exist(self) -> None:
