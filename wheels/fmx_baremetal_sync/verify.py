@@ -120,7 +120,8 @@ static void run_ticket_contention_test(TicketLock *lock, int mode) {
     }
     assert(atomic_load(&g_ticket_violation) == 0);
     assert(atomic_load(&g_ticket_ops) == (uint64_t)CONTENTION_THREADS * CONTENTION_ITERS);
-    assert(sync_ticket_lock_serving(lock) == (Ticket)((uint64_t)CONTENTION_THREADS * CONTENTION_ITERS));
+    assert(sync_ticket_lock_serving(lock) ==
+           (Ticket)((uint64_t)CONTENTION_THREADS * CONTENTION_ITERS));
 }
 
 int main(void) {

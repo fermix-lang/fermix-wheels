@@ -486,7 +486,9 @@ def main() -> int:
             raise RuntimeError("dag_handle_valid still passes DagArena by value")
         emissive = emit_prefix.with_suffix(".c").read_text(encoding="utf-8")
         if "dag_handle_valid(const DagArena *" not in emissive:
-            raise RuntimeError("emitted C must pass DagArena by const pointer (no 416 KiB by-value copy)")
+            raise RuntimeError(
+                "emitted C must pass DagArena by const pointer (no 416 KiB by-value copy)"
+            )
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
