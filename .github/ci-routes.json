@@ -41,12 +41,22 @@
         "TOOLCHAIN.toml",
         "pyproject.toml",
         "uv.lock",
-        "wheels/**",
-        "userspace/**",
         "scripts/bootstrap_compiler.py",
         "scripts/pack_registry.py",
         "scripts/validate_fmxpkg.py",
         "scripts/verify_wheels.py"
+      ]
+    },
+    "wheels_baremetal": {
+      "tier": "leaf",
+      "patterns": [
+        "wheels/**"
+      ]
+    },
+    "userspace_freestanding": {
+      "tier": "leaf",
+      "patterns": [
+        "userspace/**"
       ]
     }
   },
