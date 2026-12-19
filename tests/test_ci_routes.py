@@ -63,6 +63,16 @@ class TestCiRoutes(unittest.TestCase):
         self.assertIn("governance", data["lanes"])
         self.assertTrue(data["lanes"]["governance"].get("always_run"))
         self.assertIn("wheels_verify", data["lanes"])
+        for lane_name, lane_cfg in data["lanes"].items():
+            self.assertIn(lane_cfg.get("tier"), {"root", "leaf"}, lane_name)
+
+    def test_refresh_workflow_has_failover_triggers_and_new_pin(self) -> None:
+        refresh = ROOT / ".github" / "workflows" / "ci-refresh-open-prs.yml"
+        text = refresh.read_text(encoding="utf-8")
+        self.assertIn("types: [ready_for_review, unlabeled]", text)
+        self.assertIn("schedule:", text)
+        self.assertIn("5c3374a8bf241fd2e4b11537d9d6989e205abbcb", text)
+        self.assertNotIn("50cd3e2b979d23c0744b03ec3fae9bf66a337b6a", text)
 
     def test_manifest_referenced_paths_exist(self) -> None:
         data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))

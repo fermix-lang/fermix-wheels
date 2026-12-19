@@ -91,6 +91,63 @@ def discover_wheels(root: Path = ROOT) -> list[WheelManifest]:
     return manifests
 
 
+def discover_userspace_packages(root: Path = ROOT) -> list[WheelManifest]:
+    """Discover fermix-os userspace packages under `userspace/*/fmxpkg.toml`."""
+    userspace_dir = root / "userspace"
+    if not userspace_dir.is_dir():
+        return []
+    packages: list[WheelManifest] = []
+    for manifest_path in sorted(userspace_dir.glob("*/fmxpkg.toml")):
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        pkg = data.get("package")
+        entrypoints = data.get("entrypoints")
+        capabilities = data.get("capabilities", {})
+        if not isinstance(pkg, dict) or not isinstance(entrypoints, dict):
+            raise ValueError(f"{manifest_path}: missing [package] or [entrypoints] table")
+        if not isinstance(capabilities, dict):
+            raise ValueError(f"{manifest_path}: [capabilities] must be a table")
+        directory = manifest_path.parent
+        name = str(pkg.get("name", directory.name)).strip()
+        if str(pkg.get("kind", "")).strip() != "userspace":
+            raise ValueError(f"{manifest_path}: package.kind must be 'userspace'")
+        os_meta = data.get("os")
+        if (
+            isinstance(os_meta, dict)
+            and str(os_meta.get("component", "")).strip() != "userspace"
+        ):
+            raise ValueError(f"{manifest_path}: os.component must be 'userspace'")
+        if not bool(capabilities.get("freestanding", True)):
+            raise ValueError(f"{manifest_path}: userspace package must set freestanding = true")
+        raw_stds = capabilities.get("c_stds", list(DEFAULT_C_STDS))
+        if not isinstance(raw_stds, list) or not raw_stds:
+            raise ValueError(f"{manifest_path}: capabilities.c_stds must be a non-empty list")
+        c_stds = tuple(str(s).strip() for s in raw_stds)
+        entry_rel = str(entrypoints.get("source", "")).strip()
+        verifier_rel = str(entrypoints.get("verifier", "verify.py")).strip()
+        if not entry_rel:
+            raise ValueError(f"{manifest_path}: missing entrypoints.source")
+        abi_header = str(entrypoints.get("abi_header", "export-h")).strip()
+        if abi_header not in ("export-h", "lib"):
+            raise ValueError(
+                f"{manifest_path}: entrypoints.abi_header must be 'export-h' or 'lib', "
+                f"got {abi_header!r}"
+            )
+        packages.append(
+            WheelManifest(
+                name=name,
+                category=str(pkg.get("category", "userspace")).strip(),
+                entry=directory / entry_rel,
+                verifier=directory / verifier_rel,
+                forbid_raw_ffi=bool(capabilities.get("forbid_raw_ffi", True)),
+                directory=directory,
+                c_stds=c_stds,
+                abi_header=abi_header,
+                bindgen_rust=False,
+            )
+        )
+    return packages
+
+
 def check_pure_fermix_hygiene(fmx_path: Path) -> list[str]:
     errors: list[str] = []
     lines = fmx_path.read_text(encoding="utf-8").splitlines()
@@ -354,14 +411,23 @@ def main() -> int:
     args = parser.parse_args()
 
     wheels = discover_wheels(ROOT)
+    userspace_packages = discover_userspace_packages(ROOT)
     if args.wheel:
         wheels = [w for w in wheels if w.name == args.wheel or w.directory.name == args.wheel]
-    if not wheels:
+        userspace_packages = [
+            p
+            for p in userspace_packages
+            if p.name == args.wheel or p.directory.name == args.wheel
+        ]
+    if not wheels and not userspace_packages:
         print("No wheels matched.", file=sys.stderr)
         return 1
 
     tc = bootstrap_fermix1(root=ROOT, fermix_dir=args.fermix_dir, requested_cc=args.cc)
-    print(f"[wheels] verifying {len(wheels)} wheel(s) with {tc.source_label}")
+    print(
+        f"[wheels] verifying {len(wheels)} wheel(s) and "
+        f"{len(userspace_packages)} userspace package(s) with {tc.source_label}"
+    )
 
     for wheel in wheels:
         if not wheel.entry.is_file():
@@ -400,7 +466,41 @@ def main() -> int:
             print(f"[wheels] FAIL {wheel.name} (exit {res.returncode})", file=sys.stderr)
             return res.returncode
 
-    print(f"[wheels] ALL {len(wheels)} wheel(s) PASSED.")
+    for pkg in userspace_packages:
+        if not pkg.entry.is_file():
+            print(f"[userspace] FAIL {pkg.name}: missing entry {pkg.entry}", file=sys.stderr)
+            return 1
+        if not pkg.verifier.is_file():
+            print(
+                f"[userspace] FAIL {pkg.name}: missing verifier {pkg.verifier}",
+                file=sys.stderr,
+            )
+            return 1
+        if pkg.forbid_raw_ffi:
+            for fmx_file in sorted(pkg.directory.glob("*.fmx")):
+                hygiene_errors = check_pure_fermix_hygiene(fmx_file)
+                if hygiene_errors:
+                    for err in hygiene_errors:
+                        print(f"[userspace] FAIL {pkg.name}: {err}", file=sys.stderr)
+                    return 1
+
+        print(f"[userspace] running {pkg.name} ({pkg.category})...")
+        ilp32 = verify_freestanding_c_stds_and_abi(pkg, tc)
+        stds_str = "/".join(pkg.c_stds)
+        print(f"[userspace]   freestanding {stds_str} LP64 + ILP32={ilp32} OK")
+        res = subprocess.run(
+            [sys.executable, str(pkg.verifier)],
+            cwd=str(pkg.directory),
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"[userspace] FAIL {pkg.name} (exit {res.returncode})", file=sys.stderr)
+            return res.returncode
+
+    print(
+        f"[wheels] ALL {len(wheels)} wheel(s) and "
+        f"{len(userspace_packages)} userspace package(s) PASSED."
+    )
     return 0
 
 
