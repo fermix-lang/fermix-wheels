@@ -314,7 +314,8 @@ class TestVerifyGovernanceWheels(unittest.TestCase):
             "## Summary\n\nDone.\n\n"
             "## Verification\n\n- [x] OK\n"
         )
-        self.assertEqual(gov.check_pr_metadata("fix: handle edge case", legacy_zh_body), [])
+        legacy_errors = gov.check_pr_metadata("fix: handle edge case", legacy_zh_body)
+        self.assertTrue(any("<details>" in err for err in legacy_errors))
 
         # Dependabot bypasses checks
         self.assertEqual(
@@ -354,11 +355,19 @@ class TestVerifyGovernanceWheels(unittest.TestCase):
 
         wrong_order_body = (
             "## Summary\n\nEnglish first.\n\n"
-            "## 简体中文\n\n中文在后。\n\n"
+            "<details><summary>简体中文</summary>\n\n中文在后。\n\n</details>\n\n"
             "## Verification\n\n- [x] Done\n"
         )
         wrong_order_errs = gov.check_pr_metadata("docs: update", wrong_order_body)
         self.assertTrue(any("before `## Summary`" in e for e in wrong_order_errs))
+
+        unclosed_details_body = (
+            "<details><summary>简体中文</summary>\n\n未闭合。\n\n"
+            "## Summary\n\nDone.\n\n"
+            "## Verification\n\n- [x] OK\n"
+        )
+        unclosed_errs = gov.check_pr_metadata("docs: update", unclosed_details_body)
+        self.assertTrue(any("<details>" in e for e in unclosed_errs))
 
     def test_main_pr_only_and_workspace_gates(self) -> None:
         out = io.StringIO()

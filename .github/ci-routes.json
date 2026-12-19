@@ -32,9 +32,11 @@
   "lanes": {
     "governance": {
       "always_run": true,
+      "tier": "root",
       "patterns": []
     },
     "wheels_verify": {
+      "tier": "root",
       "patterns": [
         "TOOLCHAIN.toml",
         "pyproject.toml",

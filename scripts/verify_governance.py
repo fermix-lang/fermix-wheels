@@ -268,25 +268,20 @@ def check_pr_metadata(
             "(e.g. `feat(wheel): add fmx_crc32`)."
         )
     if pr_body and "human:fast-track" not in labels:
-        zh_heading = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
         zh_details = re.search(
-            r"(?m)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>", pr_body
+            r"(?ms)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>.*?</details>",
+            pr_body,
         )
-        zh_pos: int | None = None
-        if zh_heading is not None:
-            zh_pos = zh_heading.start()
-        if zh_details is not None and (zh_pos is None or zh_details.start() < zh_pos):
-            zh_pos = zh_details.start()
-        if zh_pos is None:
+        if zh_details is None:
             errors.append(
-                "PR body must include a top-level `## 简体中文` section or "
-                "`<details><summary>简体中文</summary>` block."
+                "PR body must include a `<details><summary>简体中文</summary>...</details>` "
+                "section before `## Summary`."
             )
         if "## Summary" not in pr_body:
             errors.append("PR body must include an English `## Summary` section.")
-        elif zh_pos is not None and zh_pos > pr_body.index("## Summary"):
+        elif zh_details is not None and zh_details.start() > pr_body.index("## Summary"):
             errors.append(
-                "PR body must place the Simplified Chinese section before `## Summary`."
+                "PR body must place `<details><summary>简体中文</summary>` before `## Summary`."
             )
         if "## Verification" not in pr_body or "- [" not in pr_body:
             errors.append("PR body must include a `## Verification` checklist with checkboxes.")

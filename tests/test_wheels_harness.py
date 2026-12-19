@@ -44,6 +44,37 @@ class WheelsHarnessTests(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(names), f"Missing wheels: {expected - names}")
 
+    def test_discover_userspace_packages_finds_all_seven(self) -> None:
+        packages = vw.discover_userspace_packages(ROOT)
+        self.assertEqual(
+            {p.name for p in packages},
+            {
+                "fmx_os_base64",
+                "fmx_os_crc32",
+                "fmx_os_grep",
+                "fmx_os_hexdump",
+                "fmx_os_sha256sum",
+                "fmx_os_tar",
+                "fmx_os_wc",
+            },
+        )
+        for pkg in packages:
+            self.assertEqual(pkg.c_stds, ("c89", "c99", "c23"))
+            self.assertTrue(pkg.forbid_raw_ffi)
+            self.assertTrue(pkg.entry.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_dir = root / "userspace" / "fmx_os_bad"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "fmxpkg.toml").write_text(
+                '[package]\nname = "fmx_os_bad"\nkind = "library"\n'
+                '[entrypoints]\nsource = "bad.fmx"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                vw.discover_userspace_packages(root)
+
     def test_pure_fermix_hygiene_rejects_raw_ffi(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.fmx"
@@ -63,12 +94,13 @@ class WheelsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
         self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
-    def test_pr_metadata_accepts_plain_and_collapsed_zh_heading(self) -> None:
-        ok_body = (
+    def test_pr_metadata_requires_collapsed_zh_details_block(self) -> None:
+        plain_body = (
             "## 简体中文\n\n新增轮子\n\n## Summary\n\nAdd wheel.\n\n"
             "## Verification\n\n- [x] ok\n"
         )
-        self.assertEqual(gov.check_pr_metadata("feat(wheel): add fmx_crc32", ok_body), [])
+        plain_errors = gov.check_pr_metadata("feat(wheel): add fmx_crc32", plain_body)
+        self.assertTrue(any("<details>" in err for err in plain_errors))
 
         collapsed_body = (
             "<details>\n<summary>简体中文</summary>\n\n摘要\n</details>\n\n"
