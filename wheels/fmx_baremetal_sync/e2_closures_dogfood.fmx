@@ -46,11 +46,16 @@ fn call_thunk(f: fn() -> u64) -> u64 {
 
 fn with_epoch_guard(seed: u64, body: fn(u64) -> u64) -> u64 using (SyncCaps) {
     var epoch: Epoch = 0;
-    @atomic_store(@ptr_mut(epoch), 1, Release);
+    raw(Mem) {
+        @atomic_store(@ptr_mut(epoch), 1, Release);
+    }
     relax_cpu();
     let res: u64 = apply_u64(seed, body);
-    @atomic_store(@ptr_mut(epoch), 2, Release);
-    let done: Epoch = @atomic_load(@ptr_of(epoch), Acquire);
+    var done: Epoch = 0;
+    raw(Mem) {
+        @atomic_store(@ptr_mut(epoch), 2, Release);
+        done = @atomic_load(@ptr_of(epoch), Acquire);
+    }
     if done != 2 {
         return 0;
     }

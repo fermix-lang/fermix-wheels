@@ -172,17 +172,32 @@ export "C" fn sync_hw_ring_read_flags(slot: u64) -> u16 using (Mem) {
     return out_flags;
 }
 
-export "C" fn sync_ticket_lock_init(inout lock: TicketLock) {
-    @atomic_store(@ptr_mut(lock.next_ticket), 0, Relaxed);
-    @atomic_store(@ptr_mut(lock.serving_ticket), 0, Relaxed);
-    @atomic_store(@ptr_mut(lock.contention_spins), 0, Relaxed);
-    @atomic_fence(SeqCst);
+export "C" fn sync_ticket_lock_init(inout lock: TicketLock) using (Mem) {
+    raw(Mem) {
+        @atomic_store(@ptr_mut(lock.next_ticket), 0, Relaxed);
+        @atomic_store(@ptr_mut(lock.serving_ticket), 0, Relaxed);
+        @atomic_store(@ptr_mut(lock.contention_spins), 0, Relaxed);
+        @atomic_fence(SeqCst);
+    }
 }
 
 export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> Ticket using (SyncCaps) {
-    let my_ticket: Ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
-    while @atomic_load(@ptr_of(lock.serving_ticket), Acquire) != my_ticket {
-        let prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+    var my_ticket: Ticket = 0;
+    raw(Mem) {
+        my_ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    }
+    loop {
+        var serving: Ticket = 0;
+        raw(Mem) {
+            serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+        }
+        if serving == my_ticket {
+            break;
+        }
+        var prev_spins: u64 = 0;
+        raw(Mem) {
+            prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+        }
         if prev_spins == 1000000000 as u64 {
             break;
         }
@@ -193,26 +208,44 @@ export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> Ticket using (
 }
 
 export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u64) -> i64 using (SyncCaps) {
-    let cur_serving: Ticket = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
-    let cur_next: Ticket = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
+    var cur_serving: Ticket = 0;
+    var cur_next: Ticket = 0;
+    raw(Mem) {
+        cur_serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+        cur_next = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
+    }
     if cur_serving != cur_next {
         var s: u64 = 0;
         while s < max_spins {
-            let prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+            var prev_spins: u64 = 0;
+            raw(Mem) {
+                prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+            }
             if prev_spins == 1000000000 as u64 {
                 break;
             }
             cpu_relax();
-            if @atomic_load(@ptr_of(lock.serving_ticket), Acquire) == cur_next {
+            var serving: Ticket = 0;
+            raw(Mem) {
+                serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+            }
+            if serving == cur_next {
                 break;
             }
             s += 1;
         }
-        if @atomic_load(@ptr_of(lock.serving_ticket), Acquire) != cur_next {
+        var final_serving: Ticket = 0;
+        raw(Mem) {
+            final_serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+        }
+        if final_serving != cur_next {
             return ERR_BUSY;
         }
     }
-    let ticket: Ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    var ticket: Ticket = 0;
+    raw(Mem) {
+        ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
+    }
     if ticket == 1000000000 as u64 {
         return ERR_BUSY;
     }
@@ -222,16 +255,26 @@ export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u6
 
 export "C" fn sync_ticket_lock_release(inout lock: TicketLock) using (SyncCaps) {
     compiler_barrier();
-    let cur: Ticket = @atomic_load(@ptr_of(lock.serving_ticket), Relaxed);
-    @atomic_store(@ptr_mut(lock.serving_ticket), cur + 1, Release);
+    raw(Mem) {
+        let cur: Ticket = @atomic_load(@ptr_of(lock.serving_ticket), Relaxed);
+        @atomic_store(@ptr_mut(lock.serving_ticket), cur + 1, Release);
+    }
 }
 
-export "C" fn sync_ticket_lock_spins(inout lock: TicketLock) -> u64 {
-    return @atomic_load(@ptr_of(lock.contention_spins), Acquire);
+export "C" fn sync_ticket_lock_spins(inout lock: TicketLock) -> u64 using (Mem) {
+    var out: u64 = 0;
+    raw(Mem) {
+        out = @atomic_load(@ptr_of(lock.contention_spins), Acquire);
+    }
+    return out;
 }
 
-export "C" fn sync_ticket_lock_serving(inout lock: TicketLock) -> Ticket {
-    return @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+export "C" fn sync_ticket_lock_serving(inout lock: TicketLock) -> Ticket using (Mem) {
+    var out: Ticket = 0;
+    raw(Mem) {
+        out = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+    }
+    return out;
 }
 
 export "C" fn sync_with_ticket_lock(inout lock: TicketLock, seed: u64, body: fn(u64) -> u64) -> u64 using (SyncCaps) {
@@ -248,29 +291,40 @@ export "C" fn sync_run_scaled_critical(inout lock: TicketLock, seed: u64, scale:
     return sync_with_ticket_lock(inout lock, seed, fn(v: u64) -> u64 => v * scale + bias);
 }
 
-export "C" fn sync_seq_init(inout sc: SeqCounter, initial: u64) {
-    @atomic_store(@ptr_mut(sc.seq), 0, Relaxed);
-    @atomic_store(@ptr_mut(sc.value), initial, Relaxed);
-    @atomic_fence(Release);
+export "C" fn sync_seq_init(inout sc: SeqCounter, initial: u64) using (Mem) {
+    raw(Mem) {
+        @atomic_store(@ptr_mut(sc.seq), 0, Relaxed);
+        @atomic_store(@ptr_mut(sc.value), initial, Relaxed);
+        @atomic_fence(Release);
+    }
 }
 
 export "C" fn sync_seq_publish(inout sc: SeqCounter, next_val: u64) using (SyncCaps) {
-    let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
-    @atomic_store(@ptr_mut(sc.seq), s0 + 1, Release);
-    @atomic_fence(AcqRel);
-    @atomic_store(@ptr_mut(sc.value), next_val, Relaxed);
-    compiler_barrier();
-    @atomic_store(@ptr_mut(sc.seq), s0 + 2, Release);
+    raw(Mem) {
+        let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
+        @atomic_store(@ptr_mut(sc.seq), s0 + 1, Release);
+        @atomic_fence(AcqRel);
+        @atomic_store(@ptr_mut(sc.value), next_val, Relaxed);
+        compiler_barrier();
+        @atomic_store(@ptr_mut(sc.seq), s0 + 2, Release);
+    }
 }
 
-export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64 {
-    let s1: Epoch = @atomic_load(@ptr_of(sc.seq), Acquire);
+export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64 using (Mem) {
+    var s1: Epoch = 0;
+    raw(Mem) {
+        s1 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    }
     if (s1 & 1) != 0 {
         return ERR_UNSTABLE;
     }
-    let v: u64 = @atomic_load(@ptr_of(sc.value), Relaxed);
-    @atomic_fence(Acquire);
-    let s2: Epoch = @atomic_load(@ptr_of(sc.seq), Acquire);
+    var v: u64 = 0;
+    var s2: Epoch = 0;
+    raw(Mem) {
+        v = @atomic_load(@ptr_of(sc.value), Relaxed);
+        @atomic_fence(Acquire);
+        s2 = @atomic_load(@ptr_of(sc.seq), Acquire);
+    }
     if s1 != s2 {
         return ERR_UNSTABLE;
     }
@@ -278,9 +332,11 @@ export "C" fn sync_seq_try_read(inout sc: SeqCounter, inout out_val: u64) -> i64
     return OK;
 }
 
-export "C" fn sync_seq_force_odd_for_test(inout sc: SeqCounter) {
-    let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
-    @atomic_store(@ptr_mut(sc.seq), s0 | 1, Release);
+export "C" fn sync_seq_force_odd_for_test(inout sc: SeqCounter) using (Mem) {
+    raw(Mem) {
+        let s0: Epoch = @atomic_load(@ptr_of(sc.seq), Relaxed);
+        @atomic_store(@ptr_mut(sc.seq), s0 | 1, Release);
+    }
 }
 
 export "C" fn sync_asm_bswap32(v: u32) -> u32 using (Asm) {
