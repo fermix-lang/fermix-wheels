@@ -22,6 +22,8 @@ HOST_C_SOURCE = r"""
 
 #include "fmx_dag_arena_lib.h"
 
+_Static_assert(sizeof(DagArena) == 425992, "DagArena layout must stay 425,992 bytes");
+
 void fermix_trap_code(uint32_t code) {
     fprintf(stderr, "unexpected fermix_trap_code(%u)\n", code);
     abort();
@@ -476,6 +478,15 @@ def main() -> int:
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
+
+        source_text = FMX_SRC.read_text(encoding="utf-8")
+        if "fn dag_handle_valid(in a: DagArena, id: NodeId) -> bool" not in source_text:
+            raise RuntimeError("dag_handle_valid must take DagArena by `in` borrow")
+        if "fn dag_handle_valid(a: DagArena" in source_text:
+            raise RuntimeError("dag_handle_valid still passes DagArena by value")
+        emissive = emit_prefix.with_suffix(".c").read_text(encoding="utf-8")
+        if "dag_handle_valid(const DagArena *" not in emissive:
+            raise RuntimeError("emitted C must pass DagArena by const pointer (no 416 KiB by-value copy)")
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")

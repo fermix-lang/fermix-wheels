@@ -172,6 +172,15 @@ export "C" fn sync_hw_ring_read_flags(slot: u64) -> u16 using (Mem) {
     return out_flags;
 }
 
+@no_recursion
+fn sync_atomic_cas_u64(addr: *u64, expected: u64, desired: u64) -> bool using (Asm) {
+    var old: u64 = expected;
+    raw(Asm) {
+        @asm("lock cmpxchgq %1, (%2)", inout("+a", old), in("r", desired), in("r", addr), clobber("cc"), clobber("memory"));
+    }
+    return old == expected;
+}
+
 export "C" fn sync_ticket_lock_init(inout lock: TicketLock) using (Mem) {
     raw(Mem) {
         @atomic_store(@ptr_mut(lock.next_ticket), 0, Relaxed);
@@ -194,12 +203,8 @@ export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> Ticket using (
         if serving == my_ticket {
             break;
         }
-        var prev_spins: u64 = 0;
         raw(Mem) {
-            prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
-        }
-        if prev_spins == 1000000000 as u64 {
-            break;
+            let _prev_spins: u64 = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
         }
         cpu_relax();
     }
@@ -208,49 +213,37 @@ export "C" fn sync_ticket_lock_acquire(inout lock: TicketLock) -> Ticket using (
 }
 
 export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u64) -> i64 using (SyncCaps) {
-    var cur_serving: Ticket = 0;
-    var cur_next: Ticket = 0;
-    raw(Mem) {
-        cur_serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
-        cur_next = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
-    }
-    if cur_serving != cur_next {
-        var s: u64 = 0;
-        while s < max_spins {
-            var prev_spins: u64 = 0;
-            raw(Mem) {
-                prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
-            }
-            if prev_spins == 1000000000 as u64 {
-                break;
-            }
-            cpu_relax();
-            var serving: Ticket = 0;
-            raw(Mem) {
-                serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
-            }
-            if serving == cur_next {
-                break;
-            }
-            s += 1;
-        }
-        var final_serving: Ticket = 0;
+    var spins: u64 = 0;
+    loop {
+        var cur_serving: Ticket = 0;
+        var cur_next: Ticket = 0;
         raw(Mem) {
-            final_serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+            cur_serving = @atomic_load(@ptr_of(lock.serving_ticket), Acquire);
+            cur_next = @atomic_load(@ptr_of(lock.next_ticket), Acquire);
         }
-        if final_serving != cur_next {
+        if cur_serving == cur_next {
+            var cas_ok: bool = false;
+            raw(Mem) {
+                cas_ok = sync_atomic_cas_u64(@ptr_mut(lock.next_ticket), cur_next, cur_next + 1);
+            }
+            if cas_ok {
+                compiler_barrier();
+                return OK;
+            }
+        }
+        if spins >= max_spins {
             return ERR_BUSY;
         }
+        var prev_spins: u64 = 0;
+        raw(Mem) {
+            prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
+        }
+        if prev_spins == 1000000000 as u64 {
+            return ERR_BUSY;
+        }
+        cpu_relax();
+        spins += 1;
     }
-    var ticket: Ticket = 0;
-    raw(Mem) {
-        ticket = @atomic_fetch_add(@ptr_mut(lock.next_ticket), 1, AcqRel);
-    }
-    if ticket == 1000000000 as u64 {
-        return ERR_BUSY;
-    }
-    compiler_barrier();
-    return OK;
 }
 
 export "C" fn sync_ticket_lock_release(inout lock: TicketLock) using (SyncCaps) {
