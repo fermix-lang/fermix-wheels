@@ -39,7 +39,7 @@ jobs:
     permissions:
       contents: read
       issues: read
-    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@34ed350ff1b37269f6fb4524af20295def52d22d
+    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@92b4c58f525be9cd5b410cf62d8d5210278f1311
     with:
-      control_plane_ref: 34ed350ff1b37269f6fb4524af20295def52d22d
+      control_plane_ref: 92b4c58f525be9cd5b410cf62d8d5210278f1311
       run_actionlint: true
