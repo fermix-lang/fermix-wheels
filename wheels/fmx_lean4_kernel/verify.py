@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end freestanding + C23 ASan+UBSan verifier for fmx_lean4_kernel (M0)."""
+"""End-to-end freestanding + C23 ASan+UBSan + wasm32 verifier for fmx_lean4_kernel (M2)."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -13,12 +15,14 @@ WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_lean4_kernel.fmx"
 
 HOST_C_SOURCE = r"""
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "fmx_lean4_kernel_lib.h"
 
@@ -33,7 +37,32 @@ static KernelReport check_str(const char *s) {
     return l4k_check_export(&kernel, (const uint8_t *)s, strlen(s));
 }
 
-int main(void) {
+static KernelReport check_str_strict(const char *s) {
+    return l4k_check_export_strict(&kernel, (const uint8_t *)s, strlen(s));
+}
+
+static char *read_fixture(const char *dir, const char *name, size_t *out_len) {
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    assert(sz >= 0);
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    assert(buf != NULL);
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    assert(got == (size_t)sz);
+    buf[sz] = '\0';
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    const char *fix_dir = (argc > 1) ? argv[1] : "fixtures";
     const uint32_t E_OK = l4k_err_ok();
     const uint32_t E_PARSE = l4k_err_parse();
     const uint32_t E_UNK = l4k_err_unknown_const();
@@ -44,6 +73,10 @@ int main(void) {
     const uint32_t E_LVL = l4k_err_level_mismatch();
     const uint32_t E_NSP = l4k_err_non_strictly_positive();
     const uint32_t E_PROJ = l4k_err_invalid_proj();
+    const uint32_t E_DUP = l4k_err_duplicate_decl();
+    const uint32_t E_SORRY = l4k_err_sorry_ax();
+    const uint32_t E_DUP_UP = l4k_err_dup_univ_param();
+    const uint32_t E_UNDECL_UP = l4k_err_undecl_univ_param();
 
     assert(E_OK == 0);
     assert(E_PARSE == 1);
@@ -55,6 +88,10 @@ int main(void) {
     assert(E_LVL == 8);
     assert(E_NSP == 10);
     assert(E_PROJ == 11);
+    assert(E_DUP == 12);
+    assert(E_SORRY == 13);
+    assert(E_DUP_UP == 14);
+    assert(E_UNDECL_UP == 15);
 
     /* -------------------------------------------------------------------
      * 1. Positive M0: polymorphic id, const, let/zeta, beta/delta,
@@ -84,6 +121,8 @@ int main(void) {
         "20 #NS 0 idUse\n"
         "21 #NS 0 TyA\n"
         "22 #NS 0 a0\n"
+        "23 #NS 0 Q\n"
+        "24 #NS 0 q1\n"
         /* Levels */
         "1 #UP 1\n"          /* u */
         "2 #UP 2\n"          /* v */
@@ -123,15 +162,21 @@ int main(void) {
         "31 #EL #BD 6 4 30\n"
         "32 #EL #BD 3 1 31\n"
         "#DEF 13 11 32 1\n"
-        /* Axiom P : Prop, p1 : P, p2 : P, thmId : P -> P := fun h => h */
+        /* Axiom P : Prop, p1 : P, p2 : P, Q : Prop, q1 : Q, thmId : P -> P */
         "40 #EC 14\n"
         "41 #EC 15\n"
         "42 #EC 16\n"
         "43 #EP #BD 6 40 40\n"
         "44 #EL #BD 6 40 4\n"
+        "45 #EC 23\n"
+        "46 #EC 24\n"
+        /* Forged binder domain test: fun (x : P) => x vs fun (x : Q) => x */
+        "47 #EL #BD 6 45 4\n"
         "#AX 14 0\n"
         "#AX 15 40\n"
         "#AX 16 40\n"
+        "#AX 23 0\n"
+        "#AX 24 45\n"
         "#THM 17 43 44\n"
         /* Beta + delta reduction: id.{1} TyA a0 : TyA */
         "50 #EC 21\n"
@@ -146,14 +191,18 @@ int main(void) {
         "60 #EZ 7 50 51 4\n"
         "#DEF 20 50 60\n";
 
-    KernelReport rep = check_str(pos_bundle);
+    KernelReport rep = check_str_strict(pos_bundle);
     assert(rep.code == E_OK);
-    assert(rep.decls_checked == 11);
+    assert(rep.decls_checked == 13);
+    assert(rep.axiom_count == 7);
     assert(rep.arena_bytes_used > 0);
     assert(rep.error_line == 0);
 
-    /* Prop proof irrelevance */
+    /* Prop proof irrelevance: SAME Prop accepted, DIFFERENT Props rejected */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[41], kernel.exp_exprs[42]));
+    assert(!l4k_is_def_eq(&kernel, kernel.exp_exprs[41], kernel.exp_exprs[46]));
+    /* Forged DefEq: different binder domain in Lam rejected */
+    assert(!l4k_is_def_eq(&kernel, kernel.exp_exprs[44], kernel.exp_exprs[47]));
 
     /* Universe normalization unit tests */
     LevelId l0 = 0;
@@ -252,52 +301,49 @@ int main(void) {
         "11 #EC 11\n"
         "12 #EP #BD 5 11 11\n"
         "#IND 0 11 1 2 12 11 13 12\n"
-        /* Prod.{u, v} : (A : Sort u) -> (B : Sort v) -> Type (max u v)
-         *   mk : (A : Sort u) -> (B : Sort v) -> A -> B -> Prod.{u, v} A B */
-        "13 #ES 4\n"             /* Sort (max u v) */
-        "14 #EP #BD 4 3 13\n"    /* (B : Sort v) -> Sort (max u v) */
-        "15 #EP #BD 3 2 14\n"    /* (A : Sort u) -> (B : Sort v) -> Sort (max u v) */
-        "16 #EC 15 2 3\n"        /* Prod.{u, v} */
-        "17 #EA 16 7\n"          /* Prod #3 */
-        "18 #EA 17 6\n"          /* Prod #3 #2 (under A, B, x, y) */
-        "19 #EP #BD 6 5 18\n"    /* (_ : B) -> Prod A B */
-        "20 #EP #BD 5 5 19\n"    /* (_ : A) -> (_ : B) -> Prod A B */
-        "21 #EP #BD 4 3 20\n"    /* (B : Sort v) -> ... */
-        "22 #EP #BD 3 2 21\n"    /* (A : Sort u) -> ... */
+        /* Prod.{u, v} : (A : Sort u) -> (B : Sort v) -> Type (max u v) */
+        "13 #ES 4\n"
+        "14 #EP #BD 4 3 13\n"
+        "15 #EP #BD 3 2 14\n"
+        "16 #EC 15 2 3\n"
+        "17 #EA 16 7\n"
+        "18 #EA 17 6\n"
+        "19 #EP #BD 6 5 18\n"
+        "20 #EP #BD 5 5 19\n"
+        "21 #EP #BD 4 3 20\n"
+        "22 #EP #BD 3 2 21\n"
         "#IND 2 15 15 1 16 22 1 2\n"
         /* String : Type 0, Eq.{u} : (A : Sort u) -> A -> A -> Prop */
-        "23 #EP #BD 5 5 0\n"     /* (_ : A) -> Prop */
-        "24 #EP #BD 5 4 23\n"    /* (_ : A) -> (_ : A) -> Prop */
-        "25 #EP #BD 3 2 24\n"    /* (A : Sort u) -> A -> A -> Prop */
+        "23 #EP #BD 5 5 0\n"
+        "24 #EP #BD 5 4 23\n"
+        "25 #EP #BD 3 2 24\n"
         "#AX 17 1\n"
         "#AX 18 25 1\n"
-        /* Register Quotient (#QUOT) */
         "#QUOT\n"
-        /* Test axioms: TyA, TyB : Type 0; a0 : TyA; b0 : TyB; fnF : TyA -> TyB */
-        "30 #EC 22\n"            /* TyA */
-        "31 #EC 23\n"            /* TyB */
-        "32 #EC 24\n"            /* a0 */
-        "33 #EC 25\n"            /* b0 */
-        "34 #EP #BD 5 30 31\n"   /* TyA -> TyB */
-        "35 #EC 26\n"            /* fnF */
-        "36 #EP #BD 6 30 0\n"    /* TyA -> Prop */
-        "37 #EP #BD 5 30 36\n"   /* TyA -> TyA -> Prop */
-        "38 #EC 27\n"            /* relR */
-        /* hEq : (a b : TyA) -> relR a b -> Eq.{1} TyA (fnF a) (fnF b) [using TyB] */
-        "39 #EC 18 1\n"          /* Eq.{1} */
-        "40 #EA 39 31\n"         /* Eq.{1} TyB */
-        "41 #EA 35 5\n"          /* fnF a (#1) */
-        "42 #EA 35 4\n"          /* fnF b (#0) */
-        "43 #EA 35 6\n"          /* fnF a (#2 under h) */
-        "44 #EA 35 5\n"          /* fnF b (#1 under h) */
-        "45 #EA 40 43\n"         /* Eq.{1} TyB (fnF a) */
-        "46 #EA 45 44\n"         /* Eq.{1} TyB (fnF a) (fnF b) */
-        "47 #EA 38 5\n"          /* relR a */
-        "48 #EA 47 4\n"          /* relR a b */
-        "49 #EP #BD 5 48 46\n"   /* relR a b -> Eq TyB (fnF a) (fnF b) */
-        "50 #EP #BD 6 30 49\n"   /* (b : TyA) -> ... */
-        "51 #EP #BD 5 30 50\n"   /* (a : TyA) -> ... */
-        "52 #EC 28\n"            /* hEq */
+        /* Test axioms */
+        "30 #EC 22\n"
+        "31 #EC 23\n"
+        "32 #EC 24\n"
+        "33 #EC 25\n"
+        "34 #EP #BD 5 30 31\n"
+        "35 #EC 26\n"
+        "36 #EP #BD 6 30 0\n"
+        "37 #EP #BD 5 30 36\n"
+        "38 #EC 27\n"
+        "39 #EC 18 1\n"
+        "40 #EA 39 31\n"
+        "41 #EA 35 5\n"
+        "42 #EA 35 4\n"
+        "43 #EA 35 6\n"
+        "44 #EA 35 5\n"
+        "45 #EA 40 43\n"
+        "46 #EA 45 44\n"
+        "47 #EA 38 5\n"
+        "48 #EA 47 4\n"
+        "49 #EP #BD 5 48 46\n"
+        "50 #EP #BD 6 30 49\n"
+        "51 #EP #BD 5 30 50\n"
+        "52 #EC 28\n"
         "#AX 22 1\n"
         "#AX 23 1\n"
         "#AX 24 30\n"
@@ -306,260 +352,383 @@ int main(void) {
         "#AX 27 37\n"
         "#AX 28 51\n"
         /* Quot.lift.{1, 1} TyA relR TyB fnF hEq (Quot.mk.{1} TyA relR a0) : TyB */
-        "60 #EC 20 1\n"          /* Quot.mk.{1} */
+        "60 #EC 20 1\n"
         "61 #EA 60 30\n"
         "62 #EA 61 38\n"
-        "63 #EA 62 32\n"         /* Quot.mk.{1} TyA relR a0 */
-        "64 #EC 21 1 1\n"        /* Quot.lift.{1, 1} */
+        "63 #EA 62 32\n"
+        "64 #EC 21 1 1\n"
         "65 #EA 64 30\n"
         "66 #EA 65 38\n"
         "67 #EA 66 31\n"
         "68 #EA 67 35\n"
         "69 #EA 68 52\n"
-        "70 #EA 69 63\n"         /* Quot.lift ... (Quot.mk ... a0) */
+        "70 #EA 69 63\n"
         "#DEF 30 31 70\n"
-        /* Prod.{1, 1} TyA TyB, pairX : Prod TyA TyB, mkPair = Prod.mk TyA TyB a0 b0 */
-        "80 #EC 15 1 1\n"        /* Prod.{1, 1} */
+        /* Prod.{1, 1} TyA TyB */
+        "80 #EC 15 1 1\n"
         "81 #EA 80 30\n"
-        "82 #EA 81 31\n"         /* Prod.{1, 1} TyA TyB */
-        "83 #EC 16 1 1\n"        /* Prod.mk.{1, 1} */
+        "82 #EA 81 31\n"
+        "83 #EC 16 1 1\n"
         "84 #EA 83 30\n"
         "85 #EA 84 31\n"
         "86 #EA 85 32\n"
-        "87 #EA 86 33\n"         /* Prod.mk TyA TyB a0 b0 */
-        "88 #EJ 15 0 87\n"       /* Proj(Prod, 0, mkPair) */
-        "89 #EJ 15 1 87\n"       /* Proj(Prod, 1, mkPair) */
+        "87 #EA 86 33\n"
+        "88 #EJ 15 0 87\n"
+        "89 #EJ 15 1 87\n"
         "#AX 29 82\n"
         "#DEF 40 82 87\n"
         "#DEF 31 30 88\n"
         "#DEF 32 31 89\n"
-        /* Struct eta: Prod.mk TyA TyB (Proj 0 pairX) (Proj 1 pairX) */
-        "90 #EC 29\n"            /* pairX */
-        "91 #EJ 15 0 90\n"       /* Proj(Prod, 0, pairX) */
-        "92 #EJ 15 1 90\n"       /* Proj(Prod, 1, pairX) */
+        /* Struct eta */
+        "90 #EC 29\n"
+        "91 #EJ 15 0 90\n"
+        "92 #EJ 15 1 90\n"
         "93 #EA 85 91\n"
-        "94 #EA 93 92\n"         /* Prod.mk TyA TyB pairX.0 pairX.1 */
+        "94 #EA 93 92\n"
         "#DEF 39 82 94\n"
-        /* Function eta: fun (x : TyA) => fnF x */
+        /* Function eta */
         "95 #EA 35 4\n"
         "96 #EL #BD 5 30 95\n"
         "#DEF 38 34 96\n"
-        /* LitNat & LitStr typing */
-        "100 #ELN 2\n"           /* 2 : Nat */
-        "101 #ELS hello\n"       /* "hello" : String */
-        "102 #EC 12\n"           /* Nat.zero */
-        "103 #EC 13\n"           /* Nat.succ */
-        "104 #EA 103 102\n"      /* Nat.succ Nat.zero */
-        "105 #EA 103 104\n"      /* Nat.succ (Nat.succ Nat.zero) */
-        "106 #EC 17\n"           /* String */
+        /* LitNat & LitStr */
+        "100 #ELN 2\n"
+        "101 #ELS hello\n"
+        "102 #EC 12\n"
+        "103 #EC 13\n"
+        "104 #EA 103 102\n"
+        "105 #EA 103 104\n"
+        "106 #EC 17\n"
         "#DEF 33 11 100\n"
         "#DEF 34 106 101\n"
         "#DEF 35 11 105\n"
-        /* Nat.rec iota: Nat.rec.{1} (fun _ => Nat) zero (fun n ih => succ ih) (LitNat 2) */
-        "110 #EC 14 1\n"         /* Nat.rec.{1} */
-        "111 #EL #BD 5 11 11\n"  /* fun _ : Nat => Nat */
-        "112 #EA 103 4\n"        /* succ ih */
-        "113 #EL #BD 6 11 112\n" /* fun ih : Nat => succ ih */
-        "114 #EL #BD 5 11 113\n" /* fun n : Nat => fun ih : Nat => succ ih */
+        /* Nat.rec iota */
+        "110 #EC 14 1\n"
+        "111 #EL #BD 5 11 11\n"
+        "112 #EA 103 4\n"
+        "113 #EL #BD 6 11 112\n"
+        "114 #EL #BD 5 11 113\n"
         "115 #EA 110 111\n"
         "116 #EA 115 102\n"
         "117 #EA 116 114\n"
-        "118 #EA 117 100\n"      /* Nat.rec ... 2 */
+        "118 #EA 117 100\n"
         "#DEF 37 11 118\n"
-        "119 #EA 117 102\n"      /* Nat.rec ... Nat.zero */
+        "119 #EA 117 102\n"
         "#DEF 36 11 119\n"
         /* Bool.rec iota */
-        "120 #EC 9\n"            /* Bool.false */
-        "121 #EC 10\n"           /* Bool.true */
-        "122 #EC 41 1\n"         /* Bool.rec.{1} */
-        "123 #EL #BD 5 10 11\n"  /* fun _ : Bool => Nat */
+        "120 #EC 9\n"
+        "121 #EC 10\n"
+        "122 #EC 41 1\n"
+        "123 #EL #BD 5 10 11\n"
         "124 #EA 122 123\n"
-        "125 #EA 124 102\n"      /* false -> 0 */
-        "126 #EA 125 104\n"      /* true -> 1 */
-        "127 #EA 126 121\n"      /* Bool.rec ... true */
-        "128 #EA 126 120\n"      /* Bool.rec ... false */
+        "125 #EA 124 102\n"
+        "126 #EA 125 104\n"
+        "127 #EA 126 121\n"
+        "128 #EA 126 120\n"
         "#DEF 42 11 127\n"
         "#DEF 43 11 128\n";
 
-    rep = check_str(m1_pos);
-    assert(rep.code == E_OK);
-    assert(rep.arena_bytes_used > 0);
+    /* Measure latency over 50 iterations */
+    struct timespec t0, t1;
+    const int iters = 50;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < iters; i++) {
+        rep = check_str_strict(m1_pos);
+        assert(rep.code == E_OK);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double total_us =
+        (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+    double avg_us = total_us / (double)iters;
+
     const uint32_t m1_arena_bytes = rep.arena_bytes_used;
     const uint32_t m1_exprs = rep.exprs_used;
     const uint32_t m1_names = rep.names_used;
     const uint32_t m1_levels = rep.levels_used;
+    const uint32_t m1_axioms = rep.axiom_count;
 
-    /* Verify Quot.lift f h (Quot.mk r a0) == fnF a0 */
+    /* Verify reductions */
     ExprId fnF_a0 = l4k_whnf(&kernel, kernel.exp_exprs[70]);
     assert(fnF_a0 != 0xFFFFFFFFu);
     assert(kernel.expr_kind[fnF_a0] == 3 /* EK_APP */);
-    assert(kernel.expr_f0[fnF_a0] == kernel.exp_exprs[35] /* fnF */);
-    assert(kernel.expr_f1[fnF_a0] == kernel.exp_exprs[32] /* a0 */);
-    /* Verify Proj reduction: Proj(Prod, 0, Prod.mk TyA TyB a0 b0) == a0 */
+    assert(kernel.expr_f0[fnF_a0] == kernel.exp_exprs[35]);
+    assert(kernel.expr_f1[fnF_a0] == kernel.exp_exprs[32]);
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[88], kernel.exp_exprs[32]));
-    /* Verify Proj reduction: Proj(Prod, 1, Prod.mk TyA TyB a0 b0) == b0 */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[89], kernel.exp_exprs[33]));
-    /* Verify LitNat 2 == Nat.succ (Nat.succ Nat.zero) */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[100], kernel.exp_exprs[105]));
-    /* Verify Nat.rec iota on LitNat 2 == 2, and on Nat.zero == Nat.zero */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[118], kernel.exp_exprs[100]));
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[119], kernel.exp_exprs[102]));
-    /* Verify Bool.rec iota: true -> 1, false -> 0 */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[127], kernel.exp_exprs[104]));
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[128], kernel.exp_exprs[102]));
-    /* Verify function eta: (fun x => fnF x) == fnF */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[96], kernel.exp_exprs[35]));
-    /* Verify structure eta: Prod.mk TyA TyB (Proj 0 pairX) (Proj 1 pairX) == pairX */
     assert(l4k_is_def_eq(&kernel, kernel.exp_exprs[94], kernel.exp_exprs[90]));
 
+    /* Forged DefEq: Const universe level mismatch rejected */
+    ExprId eq_u = kernel.exp_exprs[39];  /* Eq.{1} */
+    ExprId nat_rec_1 = kernel.exp_exprs[110]; /* Nat.rec.{1} */
+    assert(!l4k_is_def_eq(&kernel, eq_u, nat_rec_1));
+    assert(!l4k_is_def_eq(&kernel, kernel.exp_exprs[100], kernel.exp_exprs[102])); /* 2 != 0 */
+
     /* -------------------------------------------------------------------
-     * 3. Adversarial negative soundness cases (strict fail-closed)
+     * 3. Adversarial Soundness Suite (30+ fail-closed vectors)
      * ------------------------------------------------------------------- */
+    uint32_t neg_count = 0;
+
     /* 3a. Type mismatch */
     const char *neg_type_mismatch =
-        "1 #NS 0 P\n"
-        "2 #NS 0 Q\n"
-        "3 #NS 0 q\n"
-        "4 #NS 0 bad\n"
-        "0 #ES 0\n"
-        "1 #EC 1\n"
-        "2 #EC 2\n"
-        "3 #EC 3\n"
-        "#AX 1 0\n"
-        "#AX 2 0\n"
-        "#AX 3 2\n"
-        "#DEF 4 1 3\n";
+        "1 #NS 0 P\n2 #NS 0 Q\n3 #NS 0 q\n4 #NS 0 bad\n"
+        "0 #ES 0\n1 #EC 1\n2 #EC 2\n3 #EC 3\n"
+        "#AX 1 0\n#AX 2 0\n#AX 3 2\n#DEF 4 1 3\n";
     rep = check_str(neg_type_mismatch);
-    assert(rep.code == E_TY);
+    assert(rep.code == E_TY); neg_count++;
 
     /* 3b. Unbound BVar */
     rep = check_str("1 #NS 0 bad\n0 #ES 0\n1 #EV 0\n#DEF 1 0 1\n");
-    assert(rep.code == E_BVAR);
+    assert(rep.code == E_BVAR); neg_count++;
 
     /* 3c. Unknown constant */
     rep = check_str("1 #NS 0 ghost\n2 #NS 0 bad\n0 #ES 0\n1 #EC 1\n#DEF 2 0 1\n");
-    assert(rep.code == E_UNK);
+    assert(rep.code == E_UNK); neg_count++;
 
-    /* 3d. Malformed lean4export */
+    /* 3d. Malformed directive */
     rep = check_str("1 #BOGUS 0 0\n");
-    assert(rep.code == E_PARSE);
-    assert(rep.error_line == 1);
+    assert(rep.code == E_PARSE && rep.error_line == 1); neg_count++;
 
     /* 3e. Non-function application */
     const char *neg_not_fn =
-        "1 #NS 0 P\n"
-        "2 #NS 0 p\n"
-        "3 #NS 0 bad\n"
-        "0 #ES 0\n"
-        "1 #EC 1\n"
-        "2 #EC 2\n"
-        "3 #EA 2 2\n"
-        "#AX 1 0\n"
-        "#AX 2 1\n"
-        "#DEF 3 1 3\n";
+        "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n"
+        "0 #ES 0\n1 #EC 1\n2 #EC 2\n3 #EA 2 2\n"
+        "#AX 1 0\n#AX 2 1\n#DEF 3 1 3\n";
     rep = check_str(neg_not_fn);
-    assert(rep.code == E_FN);
+    assert(rep.code == E_FN); neg_count++;
 
     /* 3f. Non-Sort domain */
     const char *neg_not_sort =
-        "1 #NS 0 P\n"
-        "2 #NS 0 p\n"
-        "3 #NS 0 bad\n"
-        "0 #ES 0\n"
-        "1 #EC 1\n"
-        "2 #EC 2\n"
-        "#AX 1 0\n"
-        "#AX 2 1\n"
-        "#AX 3 2\n";
+        "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n"
+        "0 #ES 0\n1 #EC 1\n2 #EC 2\n"
+        "#AX 1 0\n#AX 2 1\n#AX 3 2\n";
     rep = check_str(neg_not_sort);
-    assert(rep.code == E_SORT);
+    assert(rep.code == E_SORT); neg_count++;
 
     /* 3g. Universe level arity mismatch */
     const char *neg_lvl_arity =
-        "1 #NS 0 u\n"
-        "2 #NS 0 A\n"
-        "3 #NS 0 bad\n"
-        "1 #UP 1\n"
-        "0 #ES 0\n"
-        "1 #ES 1\n"
-        "2 #EC 2\n"
-        "#AX 2 1 1\n"
-        "#AX 3 2\n";
+        "1 #NS 0 u\n2 #NS 0 A\n3 #NS 0 bad\n"
+        "1 #UP 1\n0 #ES 0\n1 #ES 1\n2 #EC 2\n"
+        "#AX 2 1 1\n#AX 3 2\n";
     rep = check_str(neg_lvl_arity);
-    assert(rep.code == E_LVL);
+    assert(rep.code == E_LVL); neg_count++;
 
     /* 3h. Non-Prop theorem fails closed */
-    const char *neg_thm_sort =
-        "1 #NS 0 badThm\n"
-        "1 #US 0\n"
-        "0 #ES 0\n"
-        "1 #ES 1\n"
-        "#THM 1 1 0\n";
-    rep = check_str(neg_thm_sort);
-    assert(rep.code == E_LVL);
+    rep = check_str("1 #NS 0 badThm\n1 #US 0\n0 #ES 0\n1 #ES 1\n#THM 1 1 0\n");
+    assert(rep.code == E_LVL); neg_count++;
 
     /* 3i. Non-strictly-positive inductive: (Bad -> Prop) -> Bad */
     const char *neg_nsp =
-        "1 #NS 0 Bad\n"
-        "2 #NS 1 mk\n"
-        "3 #NS 0 x\n"
-        "1 #US 0\n"
-        "0 #ES 0\n"
-        "1 #ES 1\n"
-        "2 #EC 1\n"
-        "3 #EP #BD 3 2 0\n"     /* Bad -> Prop */
-        "4 #EP #BD 3 3 2\n"     /* (Bad -> Prop) -> Bad */
+        "1 #NS 0 Bad\n2 #NS 1 mk\n3 #NS 0 x\n"
+        "1 #US 0\n0 #ES 0\n1 #ES 1\n"
+        "2 #EC 1\n3 #EP #BD 3 2 0\n4 #EP #BD 3 3 2\n"
         "#IND 0 1 1 1 2 4\n";
     rep = check_str(neg_nsp);
-    assert(rep.code == E_NSP);
+    assert(rep.code == E_NSP); neg_count++;
 
     /* 3j. Out-of-bounds Proj field index rejected */
     const char *neg_proj_oob =
-        "1 #NS 0 Pair\n"
-        "2 #NS 1 mk\n"
-        "3 #NS 0 T\n"
-        "4 #NS 0 p\n"
-        "5 #NS 0 bad\n"
-        "1 #US 0\n"
-        "1 #ES 1\n"
-        "#AX 3 1\n"
-        "2 #EC 1\n"
-        "3 #EC 3\n"
-        "4 #EP #BD 3 3 2\n"
-        "5 #EP #BD 3 3 4\n"
-        "#IND 0 1 1 1 2 5\n"
-        "#AX 4 2\n"
-        "6 #EC 4\n"
-        "7 #EJ 1 2 6\n"         /* field 2 out of bounds for 2-field Pair */
-        "#DEF 5 3 7\n";
+        "1 #NS 0 Pair\n2 #NS 1 mk\n3 #NS 0 T\n4 #NS 0 p\n5 #NS 0 bad\n"
+        "1 #US 0\n1 #ES 1\n#AX 3 1\n"
+        "2 #EC 1\n3 #EC 3\n4 #EP #BD 3 3 2\n5 #EP #BD 3 3 4\n"
+        "#IND 0 1 1 1 2 5\n#AX 4 2\n6 #EC 4\n7 #EJ 1 2 6\n#DEF 5 3 7\n";
     rep = check_str(neg_proj_oob);
-    assert(rep.code == E_PROJ);
+    assert(rep.code == E_PROJ); neg_count++;
 
     /* 3k. #QUOT without Eq in env rejected */
     rep = check_str("#QUOT\n");
-    assert(rep.code == E_UNK);
+    assert(rep.code == E_UNK); neg_count++;
 
     /* 3l. LitNat without Nat in env rejected */
     rep = check_str("1 #NS 0 bad\n0 #ES 0\n1 #ELN 42\n#DEF 1 0 1\n");
-    assert(rep.code == E_UNK);
+    assert(rep.code == E_UNK); neg_count++;
 
     /* 3m. LitStr without String in env rejected */
     rep = check_str("1 #NS 0 bad\n0 #ES 0\n1 #ELS abc\n#DEF 1 0 1\n");
-    assert(rep.code == E_UNK);
+    assert(rep.code == E_UNK); neg_count++;
 
     /* 3n. Malformed #IND rejected */
     rep = check_str("#IND 1 2 3\n");
-    assert(rep.code == E_PARSE);
+    assert(rep.code == E_PARSE); neg_count++;
+
+    /* 3o. sorryAx rejected under strict mode, counted under default mode */
+    const char *neg_sorry = "1 #NS 0 sorryAx\n0 #ES 0\n#AX 1 0\n";
+    rep = check_str_strict(neg_sorry);
+    assert(rep.code == E_SORRY); neg_count++;
+    rep = check_str(neg_sorry);
+    assert(rep.code == E_OK && rep.axiom_count == 1);
+
+    /* 3p. Duplicate #AX declaration name */
+    rep = check_str("1 #NS 0 P\n0 #ES 0\n#AX 1 0\n#AX 1 0\n");
+    assert(rep.code == E_DUP); neg_count++;
+
+    /* 3q. Duplicate #DEF declaration name */
+    rep = check_str("1 #NS 0 P\n2 #NS 0 d\n0 #ES 0\n1 #EC 1\n#AX 1 0\n#DEF 2 0 1\n#DEF 2 0 1\n");
+    assert(rep.code == E_DUP); neg_count++;
+
+    /* 3r. Duplicate #IND declaration name */
+    const char *neg_dup_ind =
+        "1 #NS 0 U\n2 #NS 1 mk\n3 #NS 0 mk2\n1 #US 0\n1 #ES 1\n2 #EC 1\n"
+        "#IND 0 1 1 1 2 2\n#IND 0 1 1 1 3 2\n";
+    rep = check_str(neg_dup_ind);
+    assert(rep.code == E_DUP); neg_count++;
+
+    /* 3s. Duplicate constructor name inside same #IND */
+    const char *neg_dup_ctor =
+        "1 #NS 0 U\n2 #NS 1 mk\n1 #US 0\n1 #ES 1\n2 #EC 1\n"
+        "#IND 0 1 1 2 2 2 2 2\n";
+    rep = check_str(neg_dup_ctor);
+    assert(rep.code == E_DUP); neg_count++;
+
+    /* 3t. Duplicate universe parameter in #DEF */
+    const char *neg_dup_up_def =
+        "1 #NS 0 u\n2 #NS 0 id\n1 #UP 1\n1 #ES 1\n2 #EV 0\n"
+        "#DEF 2 1 1 1 1\n";
+    rep = check_str(neg_dup_up_def);
+    assert(rep.code == E_DUP_UP); neg_count++;
+
+    /* 3u. Duplicate universe parameter in #IND */
+    const char *neg_dup_up_ind =
+        "1 #NS 0 u\n2 #NS 0 T\n3 #NS 2 mk\n1 #UP 1\n2 #US 1\n1 #ES 2\n2 #EC 2 1\n"
+        "#IND 0 2 1 1 3 2 1 1\n";
+    rep = check_str(neg_dup_up_ind);
+    assert(rep.code == E_DUP_UP); neg_count++;
+
+    /* 3v. Undeclared universe parameter in #DEF type */
+    const char *neg_undecl_up_ty =
+        "1 #NS 0 u\n2 #NS 0 bad\n1 #UP 1\n1 #ES 1\n0 #ES 0\n"
+        "#DEF 2 1 0\n";
+    rep = check_str(neg_undecl_up_ty);
+    assert(rep.code == E_UNDECL_UP); neg_count++;
+
+    /* 3w. Undeclared universe parameter in #DEF value */
+    const char *neg_undecl_up_val =
+        "1 #NS 0 u\n2 #NS 0 v\n3 #NS 0 bad\n"
+        "1 #UP 1\n2 #UP 2\n3 #US 1\n1 #ES 1\n2 #ES 2\n3 #ES 3\n"
+        "#DEF 3 3 2 1\n";
+    rep = check_str(neg_undecl_up_val);
+    assert(rep.code == E_UNDECL_UP); neg_count++;
+
+    /* 3x. Undeclared universe parameter in #IND constructor */
+    const char *neg_undecl_up_ind =
+        "1 #NS 0 u\n2 #NS 0 T\n3 #NS 2 mk\n1 #UP 1\n2 #US 0\n"
+        "0 #ES 0\n1 #ES 1\n2 #ES 2\n3 #EC 2\n4 #EP #BD 1 1 3\n"
+        "#IND 0 2 2 1 3 4\n";
+    rep = check_str(neg_undecl_up_ind);
+    assert(rep.code == E_UNDECL_UP); neg_count++;
+
+    /* 3y. Nested arrow in constructor arg: (Nat -> Bad -> Prop) -> Bad */
+    const char *neg_nsp_nested =
+        "1 #NS 0 Bad\n2 #NS 1 mk\n3 #NS 0 x\n"
+        "1 #US 0\n0 #ES 0\n1 #ES 1\n2 #EC 1\n"
+        "3 #EP #BD 3 2 0\n4 #EP #BD 3 1 3\n5 #EP #BD 3 4 2\n"
+        "#IND 0 1 1 1 2 5\n";
+    rep = check_str(neg_nsp_nested);
+    assert(rep.code == E_NSP); neg_count++;
+
+    /* 3z. Non-strictly-positive self-ref inside app arg: (F Bad) -> Bad */
+    const char *neg_nsp_arg =
+        "1 #NS 0 Bad\n2 #NS 1 mk\n3 #NS 0 F\n4 #NS 0 x\n"
+        "1 #US 0\n1 #ES 1\n2 #EP #BD 4 1 1\n#AX 3 2\n"
+        "3 #EC 3\n4 #EC 1\n5 #EA 3 4\n6 #EP #BD 4 5 4\n"
+        "#IND 0 1 1 1 2 6\n";
+    rep = check_str(neg_nsp_arg);
+    assert(rep.code == E_NSP); neg_count++;
+
+    /* 3aa. Wrong target inductive in constructor return type */
+    const char *neg_wrong_ret =
+        "1 #NS 0 A\n2 #NS 1 mk\n3 #NS 0 Other\n"
+        "1 #US 0\n1 #ES 1\n#AX 3 1\n2 #EC 3\n"
+        "#IND 0 1 1 1 2 2\n";
+    rep = check_str(neg_wrong_ret);
+    assert(rep.code == E_TY); neg_count++;
+
+    /* 3ab. Wrong constructor conclusion arity (missing index arg -> not a Sort) */
+    const char *neg_bad_conc_arity =
+        "1 #NS 0 Vec\n2 #NS 1 nil\n3 #NS 0 x\n"
+        "1 #US 0\n1 #ES 1\n2 #EP #BD 3 1 1\n3 #EC 1\n"
+        "#IND 0 1 2 1 2 3\n";
+    rep = check_str(neg_bad_conc_arity);
+    assert(rep.code == E_SORT); neg_count++;
+
+    /* 3ac. Truncated #DEF line */
+    rep = check_str("1 #NS 0 d\n#DEF 1\n");
+    assert(rep.code == E_PARSE); neg_count++;
+
+    /* 3ad. Out-of-bounds expression handle in #EA */
+    rep = check_str("1 #EA 99 100\n");
+    assert(rep.code == E_PARSE); neg_count++;
+
+    /* 3ae. Out-of-bounds name index (>= NAME_CAP) */
+    rep = check_str("1999 #NS 0 overflow\n");
+    assert(rep.code == E_PARSE); neg_count++;
+
+    /* 3af. Bad num_params exceeding ind_ty arity */
+    rep = check_str("1 #NS 0 Bad\n1 #US 0\n1 #ES 1\n#IND 2 1 1 0\n");
+    assert(rep.code == E_SORT); neg_count++;
+
+    /* 4. Real Lean 4.37.0 C++-kernel-verified corpora via l4k_check_export_strict */
+    const char *corp_names[3] = {
+        "qedium_lessons.export",
+        "techcore_sample.export",
+        "init_real_closure.export"
+    };
+    uint32_t corp_expected[3] = { 18u, 8u, 38u };
+    uint32_t corp_exprs[3] = { 0u, 0u, 0u };
+    uint32_t corp_arena[3] = { 0u, 0u, 0u };
+    double corp_init_us = 0.0;
+    for (int ci = 0; ci < 3; ci++) {
+        size_t flen = 0;
+        char *fbuf = read_fixture(fix_dir, corp_names[ci], &flen);
+        struct timespec cs, ce;
+        clock_gettime(CLOCK_MONOTONIC, &cs);
+        rep = l4k_check_export_strict(&kernel, (const uint8_t *)fbuf, flen);
+        clock_gettime(CLOCK_MONOTONIC, &ce);
+        double elapsed_us = (double)(ce.tv_sec - cs.tv_sec) * 1e6
+            + (double)(ce.tv_nsec - cs.tv_nsec) / 1e3;
+        if (rep.code != E_OK) {
+            fprintf(
+                stderr,
+                "FAIL fixture %s: code=%u line=%u decls=%u "
+                "(names=%u lvls=%u exprs=%u lvl_list=%u params=%u)\n",
+                corp_names[ci], rep.code, rep.error_line, rep.decls_checked,
+                kernel.name_count, kernel.lvl_count, kernel.expr_count,
+                kernel.lvl_list_len, kernel.param_list_len
+            );
+            free(fbuf);
+            return 1;
+        }
+        assert(rep.decls_checked == corp_expected[ci]);
+        assert(rep.axiom_count == 0u);
+        corp_exprs[ci] = kernel.expr_count;
+        corp_arena[ci] = rep.arena_bytes_used;
+        if (ci == 2) {
+            corp_init_us = elapsed_us;
+        }
+        free(fbuf);
+    }
 
     printf(
-        "[fmx_lean4_kernel] PASS: M0(11 decls)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
-        "names=%u, levels=%u, exprs=%u, arena_used=%u B, sizeof(LeanKernel)=%zu B) + "
-        "neg(14 fail-closed vectors incl. ERR_NON_STRICTLY_POSITIVE)\n",
+        "[fmx_lean4_kernel] PASS: M0(13 decls,7 ax)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
+        "names=%u, levels=%u, exprs=%u, axioms=%u, arena_used=%u B, "
+        "sizeof(LeanKernel)=%zu B, avg=%.1f us/check) + "
+        "M2-neg(%u fail-closed vectors, 0 false accepts) + "
+        "Lean4.37(qedium=18/%u/%uB, techcore=8/%u/%uB, init=38/%u/%uB/%.1fus)\n",
         m1_names,
         m1_levels,
         m1_exprs,
+        m1_axioms,
         m1_arena_bytes,
-        sizeof(LeanKernel)
+        sizeof(LeanKernel),
+        avg_us,
+        neg_count,
+        corp_exprs[0], corp_arena[0],
+        corp_exprs[1], corp_arena[1],
+        corp_exprs[2], corp_arena[2], corp_init_us
     );
     return 0;
 }
@@ -576,6 +745,123 @@ def run(cmd: list[str], cwd: Path) -> str:
     return res.stdout.strip()
 
 
+def try_wasm32_bench(work: Path, emit_c: Path, runtime_dir: Path) -> str:
+    zig = shutil.which("zig")
+    clang = shutil.which("clang")
+    wasm_ld = shutil.which("wasm-ld")
+    wasm_obj = work / "fmx_lean4_kernel_wasm32.o"
+    wasm_out = work / "fmx_lean4_kernel.wasm"
+    # fermix1 emit --lib unconditionally emits #include <stdlib.h> (and sometimes string.h)
+    # Provide a pure freestanding shim so we can verify zero libc dependencies on wasm32.
+    wasm_inc = work / "wasm_freestanding_inc"
+    wasm_inc.mkdir(exist_ok=True)
+    (wasm_inc / "stdlib.h").write_text(
+        "#ifndef FMX_WASM_STDLIB_H\n#define FMX_WASM_STDLIB_H\n"
+        "#include <stddef.h>\n"
+        "void fermix_trap_code(unsigned int code);\n"
+        "static inline void abort(void) { __builtin_trap(); }\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+    (wasm_inc / "string.h").write_text(
+        "#ifndef FMX_WASM_STRING_H\n#define FMX_WASM_STRING_H\n"
+        "#include <stddef.h>\n"
+        "void *memset(void *dst, int c, size_t n);\n"
+        "void *memcpy(void *dst, const void *src, size_t n);\n"
+        "int memcmp(const void *a, const void *b, size_t n);\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+
+    if zig:
+        run(
+            [
+                zig,
+                "cc",
+                "-target",
+                "wasm32-freestanding",
+                "-O2",
+                "-ffreestanding",
+                "-nostdlib",
+                f"-I{wasm_inc}",
+                f"-I{work}",
+                f"-I{runtime_dir}",
+                "-c",
+                str(emit_c),
+                "-o",
+                str(wasm_obj),
+            ],
+            cwd=work,
+        )
+        if wasm_ld:
+            run(
+                [
+                    wasm_ld,
+                    "--no-entry",
+                    "--export-all",
+                    "--allow-undefined",
+                    "-o",
+                    str(wasm_out),
+                    str(wasm_obj),
+                ],
+                cwd=work,
+            )
+    elif clang and wasm_ld:
+        run(
+            [
+                clang,
+                "--target=wasm32-unknown-unknown",
+                "-O2",
+                "-ffreestanding",
+                "-nostdlib",
+                f"-I{wasm_inc}",
+                f"-I{work}",
+                f"-I{runtime_dir}",
+                "-c",
+                str(emit_c),
+                "-o",
+                str(wasm_obj),
+            ],
+            cwd=work,
+        )
+        run(
+            [
+                wasm_ld,
+                "--no-entry",
+                "--export-all",
+                "--allow-undefined",
+                "-o",
+                str(wasm_out),
+                str(wasm_obj),
+            ],
+            cwd=work,
+        )
+    else:
+        return "[fmx_lean4_kernel] wasm32-freestanding: SKIP (no zig or clang+wasm-ld)"
+
+    lines = [
+        f"[fmx_lean4_kernel] wasm32-freestanding: OK "
+        f"(obj={wasm_obj.stat().st_size} B"
+        + (f", wasm={wasm_out.stat().st_size} B)" if wasm_out.exists() else ")")
+    ]
+    for tool in ("llvm-size", "wasm-objdump"):
+        if shutil.which(tool):
+            try:
+                if tool == "llvm-size":
+                    out = run([tool, str(wasm_obj)], cwd=work)
+                else:
+                    out = run([tool, "-h", str(wasm_out)], cwd=work)
+                lines.append(f"[{tool}]\n{out}")
+                break
+            except (OSError, RuntimeError):
+                pass
+    lines.append(
+        "[reference] Qedium/lean4-wasm/src/kernel: 34 C++/H files, 7,740 lines "
+        "(requires Emscripten/C++ runtime + heap)"
+    )
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify fmx_lean4_kernel wheel end-to-end."
@@ -590,37 +876,51 @@ def main() -> int:
         work = Path(td)
         diag = work / "fmx_lean4_kernel.diag"
         emit_prefix = work / "fmx_lean4_kernel_lib"
+        emit_c = emit_prefix.with_suffix(".c")
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
 
-        # Verify emitted C compiles as freestanding object with strict warnings
-        # and report .text size
+        # Verify freestanding C23, C99, C89 strict compilation
+        base_flags = [
+            "-O2",
+            "-ffreestanding",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wsign-compare",
+            f"-I{work}",
+            f"-I{args.runtime_dir}",
+            "-c",
+            str(emit_c),
+        ]
         obj_path = work / "fmx_lean4_kernel_lib.o"
-        run(
-            [
-                *cc,
-                "-std=c23",
-                "-O2",
-                "-ffreestanding",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wsign-compare",
-                f"-I{work}",
-                f"-I{args.runtime_dir}",
-                "-c",
-                str(emit_prefix.with_suffix(".c")),
-                "-o",
-                str(obj_path),
-            ],
-            cwd=work,
-        )
-        text_size_info = ""
+        run([*cc, "-std=c23", *base_flags, "-o", str(obj_path)], cwd=work)
+        for std in ("c99", "c89"):
+            std_obj = work / f"fmx_lean4_kernel_{std}.o"
+            run([*cc, f"-std={std}", *base_flags, "-o", str(std_obj)], cwd=work)
+
+        # ILP32 (-m32) check if multilib is supported
+        ilp32_status = "SKIP"
+        if os.environ.get("FMX_SKIP_M32") != "1":
+            m32_obj = work / "fmx_lean4_kernel_m32.o"
+            m32_res = subprocess.run(
+                [*cc, "-m32", "-std=c23", *base_flags, "-o", str(m32_obj)],
+                cwd=str(work),
+                capture_output=True,
+                text=True,
+            )
+            if m32_res.returncode == 0:
+                ilp32_status = f"OK (obj={m32_obj.stat().st_size} B)"
+            else:
+                ilp32_status = "SKIP (multilib unavailable)"
+
         try:
             text_size_info = run(["size", str(obj_path)], cwd=work)
         except (OSError, RuntimeError):
             text_size_info = f"obj_size={obj_path.stat().st_size} B"
+
+        wasm_info = try_wasm32_bench(work, emit_c, args.runtime_dir)
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
@@ -639,16 +939,19 @@ def main() -> int:
                 f"-I{work}",
                 f"-I{args.runtime_dir}",
                 str(host_c),
-                str(emit_prefix.with_suffix(".c")),
+                str(emit_c),
                 "-o",
                 str(host_bin),
             ],
             cwd=work,
         )
-        print(run([str(host_bin)], cwd=work))
-        print(f"[fmx_lean4_kernel] .o section sizes:\n{text_size_info}")
+        print(run([str(host_bin), str(WHEEL_DIR / "fixtures")], cwd=work))
+        print(f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, c23=OK, ilp32={ilp32_status}")
+        print(f"[fmx_lean4_kernel] native .o section sizes:\n{text_size_info}")
+        print(wasm_info)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

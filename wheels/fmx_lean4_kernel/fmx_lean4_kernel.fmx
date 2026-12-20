@@ -9,26 +9,26 @@ module fmx_lean4_kernel;
 // Capacity constants (sized for low-memory LP64 and ILP32 / wasm32 hosts)
 // ---------------------------------------------------------------------------
 
-const STR_BUF_CAP: usize = 16384;
+const STR_BUF_CAP: usize = 32768;
 
-const NAME_CAP: usize = 512;
-const NAME_BUCKET_CAP: usize = 1024;
-const NAME_BUCKET_MASK: usize = 1023;
+const NAME_CAP: usize = 1024;
+const NAME_BUCKET_CAP: usize = 2048;
+const NAME_BUCKET_MASK: usize = 2047;
 
-const LEVEL_CAP: usize = 512;
-const LEVEL_BUCKET_CAP: usize = 1024;
-const LEVEL_BUCKET_MASK: usize = 1023;
+const LEVEL_CAP: usize = 1024;
+const LEVEL_BUCKET_CAP: usize = 2048;
+const LEVEL_BUCKET_MASK: usize = 2047;
 
-const LEVEL_LIST_CAP: usize = 1024;
-const PARAM_LIST_CAP: usize = 512;
+const LEVEL_LIST_CAP: usize = 2048;
+const PARAM_LIST_CAP: usize = 1024;
 
-const EXPR_CAP: usize = 2048;
-const EXPR_BUCKET_CAP: usize = 4096;
-const EXPR_BUCKET_MASK: usize = 4095;
+const EXPR_CAP: usize = 8192;
+const EXPR_BUCKET_CAP: usize = 16384;
+const EXPR_BUCKET_MASK: usize = 16383;
 
-const DECL_CAP: usize = 256;
-const DECL_BUCKET_CAP: usize = 512;
-const DECL_BUCKET_MASK: usize = 511;
+const DECL_CAP: usize = 512;
+const DECL_BUCKET_CAP: usize = 1024;
+const DECL_BUCKET_MASK: usize = 1023;
 
 const CTX_CAP: usize = 128;
 const MAX_CHECK_DEPTH: u32 = 64;
@@ -66,6 +66,10 @@ const ERR_LEVEL_MISMATCH: u32 = 8;
 const ERR_UNSUPPORTED_CONSTRUCT: u32 = 9;
 const ERR_NON_STRICTLY_POSITIVE: u32 = 10;
 const ERR_INVALID_PROJ: u32 = 11;
+const ERR_DUPLICATE_DECL: u32 = 12;
+const ERR_SORRY_AX: u32 = 13;
+const ERR_DUP_UNIV_PARAM: u32 = 14;
+const ERR_UNDECL_UNIV_PARAM: u32 = 15;
 
 // ---------------------------------------------------------------------------
 // IR node kinds
@@ -114,51 +118,51 @@ const DK_QUOT_IND: u8 = 9;
 
 pub frozen struct LeanKernel {
     // Byte pool for Name.str segments and LitStr literals
-    str_buf: [u8; 16384],
+    str_buf: [u8; 32768],
     str_len: u32,
 
     // Names (slot 0 is reserved for Name.anonymous)
-    name_kind: [u8; 512],
-    name_parent: [u32; 512],
-    name_data: [u32; 512],
-    name_len: [u32; 512],
-    name_hash: [u64; 512],
-    name_buckets: [u32; 1024],
+    name_kind: [u8; 1024],
+    name_parent: [u32; 1024],
+    name_data: [u32; 1024],
+    name_len: [u32; 1024],
+    name_hash: [u64; 1024],
+    name_buckets: [u32; 2048],
     name_count: u32,
 
     // Universe Levels (slot 0 is reserved for Level.zero)
-    lvl_kind: [u8; 512],
-    lvl_a: [u32; 512],
-    lvl_b: [u32; 512],
-    lvl_hash: [u64; 512],
-    lvl_buckets: [u32; 1024],
+    lvl_kind: [u8; 1024],
+    lvl_a: [u32; 1024],
+    lvl_b: [u32; 1024],
+    lvl_hash: [u64; 1024],
+    lvl_buckets: [u32; 2048],
     lvl_count: u32,
 
     // Flat pools for Const level arguments and Declaration universe params
-    lvl_list: [u32; 1024],
+    lvl_list: [u32; 2048],
     lvl_list_len: u32,
-    param_list: [u32; 512],
+    param_list: [u32; 1024],
     param_list_len: u32,
 
     // Expressions (hash-consed)
-    expr_kind: [u8; 2048],
-    expr_bi: [u8; 2048],
-    expr_f0: [u32; 2048],
-    expr_f1: [u32; 2048],
-    expr_f2: [u32; 2048],
-    expr_f3: [u32; 2048],
-    expr_hash: [u64; 2048],
-    expr_buckets: [u32; 4096],
+    expr_kind: [u8; 8192],
+    expr_bi: [u8; 8192],
+    expr_f0: [u32; 8192],
+    expr_f1: [u32; 8192],
+    expr_f2: [u32; 8192],
+    expr_f3: [u32; 8192],
+    expr_hash: [u64; 8192],
+    expr_buckets: [u32; 16384],
     expr_count: u32,
 
     // Environment declarations
-    decl_kind: [u8; 256],
-    decl_name: [u32; 256],
-    decl_type: [u32; 256],
-    decl_val: [u32; 256],
-    decl_param_off: [u32; 256],
-    decl_param_len: [u32; 256],
-    decl_buckets: [u32; 512],
+    decl_kind: [u8; 512],
+    decl_name: [u32; 512],
+    decl_type: [u32; 512],
+    decl_val: [u32; 512],
+    decl_param_off: [u32; 512],
+    decl_param_len: [u32; 512],
+    decl_buckets: [u32; 1024],
     decl_count: u32,
 
     // Inductive type metadata (M1)
@@ -192,22 +196,25 @@ pub frozen struct LeanKernel {
     ctx_len: u32,
 
     // lean4export index translation maps
-    exp_names: [u32; 512],
-    exp_name_set: [u8; 512],
-    exp_lvls: [u32; 512],
-    exp_lvl_set: [u8; 512],
-    exp_exprs: [u32; 2048],
-    exp_expr_set: [u8; 2048],
+    exp_names: [u32; 1024],
+    exp_name_set: [u8; 1024],
+    exp_lvls: [u32; 1024],
+    exp_lvl_set: [u8; 1024],
+    exp_exprs: [u32; 8192],
+    exp_expr_set: [u8; 8192],
 
     // Status tracking
     last_err: u32,
     error_line: u32,
     decls_checked: u32,
+    axiom_count: u32,
+    reject_sorry: u8,
 }
 
 pub frozen struct KernelReport {
     code: u32,
     decls_checked: u32,
+    axiom_count: u32,
     names_used: u32,
     levels_used: u32,
     exprs_used: u32,
@@ -313,6 +320,18 @@ export "C" fn l4k_err_unsupported() -> u32 { return ERR_UNSUPPORTED_CONSTRUCT; }
 export "C" fn l4k_err_non_strictly_positive() -> u32 { return ERR_NON_STRICTLY_POSITIVE; }
 @no_recursion
 export "C" fn l4k_err_invalid_proj() -> u32 { return ERR_INVALID_PROJ; }
+@no_recursion
+export "C" fn l4k_err_duplicate_decl() -> u32 { return ERR_DUPLICATE_DECL; }
+@no_recursion
+export "C" fn l4k_err_sorry_ax() -> u32 { return ERR_SORRY_AX; }
+@no_recursion
+export "C" fn l4k_err_dup_univ_param() -> u32 { return ERR_DUP_UNIV_PARAM; }
+@no_recursion
+export "C" fn l4k_err_undecl_univ_param() -> u32 { return ERR_UNDECL_UNIV_PARAM; }
+@no_recursion
+export "C" fn l4k_set_reject_sorry(inout k: LeanKernel, enable: u8) {
+    k.reject_sorry = enable;
+}
 
 // ---------------------------------------------------------------------------
 // Initialization & accounting
@@ -382,6 +401,8 @@ export "C" fn l4k_init(inout k: LeanKernel) {
     k.last_err = ERR_OK;
     k.error_line = 0;
     k.decls_checked = 0;
+    k.axiom_count = 0;
+    k.reject_sorry = 0;
 }
 
 @no_recursion
@@ -409,6 +430,7 @@ fn make_report(in k: LeanKernel, code: u32) -> KernelReport {
     var r: KernelReport = @zeroed();
     r.code = code;
     r.decls_checked = k.decls_checked;
+    r.axiom_count = k.axiom_count;
     r.names_used = k.name_count;
     r.levels_used = k.lvl_count;
     r.exprs_used = k.expr_count;
@@ -1106,7 +1128,7 @@ fn env_add_decl(
     param_len: u32
 ) -> DeclId {
     if env_find_decl(in k, name) != INVALID_ID {
-        return fail_with(inout k, ERR_PARSE_ERROR);
+        return fail_with(inout k, ERR_DUPLICATE_DECL);
     }
     if (k.decl_count as usize) >= DECL_CAP {
         return fail_with(inout k, ERR_ARENA_FULL);
@@ -1462,6 +1484,58 @@ fn subst_expr_levels_rec(
         let llen: u32 = k.expr_f2[ei];
         if llen == 0 {
             return e;
+        }
+        if llen <= 16 {
+            var tmp_lvls: [u32; 16] = @zeroed();
+            var changed: bool = false;
+            var i: u32 = 0;
+            while i < llen {
+                let old_l: LevelId = k.lvl_list[(loff + i) as usize];
+                let new_l: LevelId = subst_level_rec(inout k, old_l, param_off, param_len, arg_off, depth + 1);
+                if new_l == INVALID_ID {
+                    return INVALID_ID;
+                }
+                let nnl: LevelId = level_norm_rec(inout k, new_l, depth + 1);
+                if nnl == INVALID_ID {
+                    return INVALID_ID;
+                }
+                tmp_lvls[i as usize] = nnl;
+                if nnl != old_l {
+                    changed = true;
+                }
+                i = i + 1;
+            }
+            if !changed {
+                return e;
+            }
+            // Reuse an existing matching lvl_list slice if present to preserve hash-consing
+            var scan: u32 = 0;
+            while scan + llen <= k.lvl_list_len {
+                var matched: bool = true;
+                var j: u32 = 0;
+                while j < llen {
+                    if k.lvl_list[(scan + j) as usize] != tmp_lvls[j as usize] {
+                        matched = false;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if matched {
+                    return mk_const(inout k, f0, scan, llen);
+                }
+                scan = scan + 1;
+            }
+            if ((k.lvl_list_len as usize) + (llen as usize)) > LEVEL_LIST_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            let new_off: u32 = k.lvl_list_len;
+            k.lvl_list_len = k.lvl_list_len + llen;
+            i = 0;
+            while i < llen {
+                k.lvl_list[(new_off + i) as usize] = tmp_lvls[i as usize];
+                i = i + 1;
+            }
+            return mk_const(inout k, f0, new_off, llen);
         }
         if ((k.lvl_list_len as usize) + (llen as usize)) > LEVEL_LIST_CAP {
             return fail_with(inout k, ERR_ARENA_FULL);
@@ -2540,6 +2614,13 @@ fn try_struct_eta(inout k: LeanKernel, ctor_e: ExprId, other: ExprId, depth: u32
     {
         return false;
     }
+    var pi: usize = 0;
+    while pi < num_p {
+        if !is_def_eq_rec(inout k, args[pi], o_args[pi], depth + 1) {
+            return false;
+        }
+        pi = pi + 1;
+    }
     var fi: usize = 0;
     while fi < nf {
         let proj_e: ExprId = mk_proj(inout k, s_name, fi as u32, other);
@@ -2682,6 +2763,142 @@ export "C" fn l4k_is_def_eq(inout k: LeanKernel, t: ExprId, s: ExprId) -> bool {
 // Declaration checking
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// M2 Soundness Audit Helpers (sorryAx, universe parameter hygiene)
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn is_sorry_ax_name(in k: LeanKernel, name: NameId) -> bool {
+    if name >= k.name_count {
+        return false;
+    }
+    let ni: usize = name as usize;
+    if k.name_kind[ni] != NK_STR || k.name_parent[ni] != 0 || k.name_len[ni] != 7 {
+        return false;
+    }
+    let off: usize = k.name_data[ni] as usize;
+    if off + 7 > (k.str_len as usize) {
+        return false;
+    }
+    return k.str_buf[off] == 115     // 's'
+        && k.str_buf[off + 1] == 111 // 'o'
+        && k.str_buf[off + 2] == 114 // 'r'
+        && k.str_buf[off + 3] == 114 // 'r'
+        && k.str_buf[off + 4] == 121 // 'y'
+        && k.str_buf[off + 5] == 65  // 'A'
+        && k.str_buf[off + 6] == 120; // 'x'
+}
+
+@no_recursion
+fn has_dup_univ_params(in k: LeanKernel, param_off: u32, param_len: u32) -> bool {
+    var i: u32 = 0;
+    while i < param_len {
+        let p_i: NameId = k.param_list[(param_off + i) as usize];
+        var j: u32 = i + 1;
+        while j < param_len {
+            if p_i == k.param_list[(param_off + j) as usize] {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+@no_recursion
+fn univ_param_in_list(in k: LeanKernel, pname: NameId, param_off: u32, param_len: u32) -> bool {
+    var i: u32 = 0;
+    while i < param_len {
+        if k.param_list[(param_off + i) as usize] == pname {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lvl_params_declared_rec(
+    in k: LeanKernel,
+    l: LevelId,
+    param_off: u32,
+    param_len: u32,
+    depth: u32
+) -> bool {
+    if depth > MAX_CHECK_DEPTH || l >= k.lvl_count {
+        return false;
+    }
+    let li: usize = l as usize;
+    let kind: u8 = k.lvl_kind[li];
+    if kind == LK_ZERO {
+        return true;
+    }
+    if kind == LK_PARAM {
+        return univ_param_in_list(in k, k.lvl_a[li], param_off, param_len);
+    }
+    if kind == LK_SUCC {
+        return lvl_params_declared_rec(in k, k.lvl_a[li], param_off, param_len, depth + 1);
+    }
+    if kind == LK_MAX || kind == LK_IMAX {
+        return lvl_params_declared_rec(in k, k.lvl_a[li], param_off, param_len, depth + 1)
+            && lvl_params_declared_rec(in k, k.lvl_b[li], param_off, param_len, depth + 1);
+    }
+    return false;
+}
+
+fn expr_univ_params_declared_rec(
+    in k: LeanKernel,
+    e: ExprId,
+    param_off: u32,
+    param_len: u32,
+    depth: u32
+) -> bool {
+    if depth > MAX_CHECK_DEPTH || e >= k.expr_count {
+        return false;
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR || kind == EK_LIT_NAT || kind == EK_LIT_STR {
+        return true;
+    }
+    if kind == EK_SORT {
+        return lvl_params_declared_rec(in k, k.expr_f0[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_CONST {
+        let loff: u32 = k.expr_f1[ei];
+        let llen: u32 = k.expr_f2[ei];
+        var i: u32 = 0;
+        while i < llen {
+            let idx: usize = (loff + i) as usize;
+            if idx >= LEVEL_LIST_CAP {
+                return false;
+            }
+            if !lvl_params_declared_rec(in k, k.lvl_list[idx], param_off, param_len, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if kind == EK_APP {
+        return expr_univ_params_declared_rec(in k, k.expr_f0[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        return expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_LET {
+        return expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f3[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_PROJ {
+        return expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1);
+    }
+    return false;
+}
+
 @no_recursion
 fn check_decl(
     inout k: LeanKernel,
@@ -2692,6 +2909,24 @@ fn check_decl(
     param_off: u32,
     param_len: u32
 ) -> u32 {
+    if env_find_decl(in k, name) != INVALID_ID {
+        return ERR_DUPLICATE_DECL;
+    }
+    if has_dup_univ_params(in k, param_off, param_len) {
+        return ERR_DUP_UNIV_PARAM;
+    }
+    if !expr_univ_params_declared_rec(in k, ty, param_off, param_len, 0) {
+        return ERR_UNDECL_UNIV_PARAM;
+    }
+    if kind == DK_DEF || kind == DK_THM {
+        if !expr_univ_params_declared_rec(in k, val, param_off, param_len, 0) {
+            return ERR_UNDECL_UNIV_PARAM;
+        }
+    }
+    if k.reject_sorry != 0 && kind == DK_AXIOM && is_sorry_ax_name(in k, name) {
+        return ERR_SORRY_AX;
+    }
+
     k.ctx_len = 0;
     // Declaration type must be a valid Sort
     let ty_of_ty: ExprId = infer_type_rec(inout k, ty, 0);
@@ -2723,6 +2958,9 @@ fn check_decl(
     let did: DeclId = env_add_decl(inout k, kind, name, ty, val, param_off, param_len);
     if did == INVALID_ID {
         return k.last_err;
+    }
+    if kind == DK_AXIOM {
+        k.axiom_count = k.axiom_count + 1;
     }
     k.decls_checked = k.decls_checked + 1;
     return ERR_OK;
@@ -2881,7 +3119,32 @@ fn check_ind_decl(
         return ERR_ARENA_FULL;
     }
     if env_find_decl(in k, ind_name) != INVALID_ID {
-        return ERR_PARSE_ERROR;
+        return ERR_DUPLICATE_DECL;
+    }
+    if has_dup_univ_params(in k, param_off, param_len) {
+        return ERR_DUP_UNIV_PARAM;
+    }
+    if !expr_univ_params_declared_rec(in k, ind_ty, param_off, param_len, 0) {
+        return ERR_UNDECL_UNIV_PARAM;
+    }
+    var pre_ci: u32 = 0;
+    while pre_ci < num_ctors {
+        let pcn: NameId = c_names[pre_ci as usize];
+        let pct: ExprId = c_types[pre_ci as usize];
+        if pcn == ind_name || env_find_decl(in k, pcn) != INVALID_ID {
+            return ERR_DUPLICATE_DECL;
+        }
+        var pre_cj: u32 = 0;
+        while pre_cj < pre_ci {
+            if pcn == c_names[pre_cj as usize] {
+                return ERR_DUPLICATE_DECL;
+            }
+            pre_cj = pre_cj + 1;
+        }
+        if !expr_univ_params_declared_rec(in k, pct, param_off, param_len, 0) {
+            return ERR_UNDECL_UNIV_PARAM;
+        }
+        pre_ci = pre_ci + 1;
     }
 
     // 1. Check inductive type former itself is a valid Sort
@@ -2992,6 +3255,7 @@ fn check_ind_decl(
         if conc_head == INVALID_ID || conc_head >= k.expr_count
             || k.expr_kind[conc_head as usize] != EK_CONST
             || k.expr_f0[conc_head as usize] != ind_name
+            || conc_nargs != ((num_params + num_indices) as usize)
         {
             return ERR_TYPE_MISMATCH;
         }
@@ -3028,8 +3292,13 @@ fn check_ind_decl(
     }
     k.ind_rec_name[ii] = rec_name;
 
-    // Large elimination: Type inductives get a motive universe param prepended
-    let has_motive_param: bool = res_lvl != 0;
+    // Large elimination: Type inductives and subsingleton Prop inductives
+    // (0 ctors like False/Empty, or 1 ctor with 0 non-param fields like Eq/True/PUnit)
+    // get a motive universe param prepended.
+    let is_subsingleton_prop: bool = (res_lvl == 0) && (
+        (num_ctors == 0) || (num_ctors == 1 && k.ctor_num_fields[ctor_off as usize] == 0)
+    );
+    let has_motive_param: bool = (res_lvl != 0) || is_subsingleton_prop;
     var rec_poff: u32 = param_off;
     var rec_plen: u32 = param_len;
     var motive_sort_lvl: LevelId = 0;
@@ -3154,8 +3423,218 @@ fn check_ind_decl(
             acc = mk_forall(inout k, p_bis[rpi as usize], p_names[rpi as usize], p_tys[rpi as usize], acc);
         }
         rec_body = acc;
+    } else if num_indices <= 16 {
+        // Indexed inductive recursor type synthesis:
+        // (P_0..P_{p-1}) (motive : forall I_0..I_{idx-1}, T P... I... -> Sort u_m)
+        // (minor_0..minor_{c-1}) (I_0..I_{idx-1}) (t : T P... I...) -> motive I... t
+        var idx_names: [u32; 16] = @zeroed();
+        var idx_bis: [u8; 16] = @zeroed();
+        var idx_tys: [u32; 16] = @zeroed();
+        var icur: ExprId = pcur;
+        var ii_k: u32 = 0;
+        while ii_k < num_indices {
+            if k.expr_kind[icur as usize] != EK_FORALL {
+                return ERR_NOT_A_SORT;
+            }
+            idx_names[ii_k as usize] = k.expr_f0[icur as usize];
+            idx_bis[ii_k as usize] = k.expr_bi[icur as usize];
+            idx_tys[ii_k as usize] = k.expr_f1[icur as usize];
+            icur = k.expr_f2[icur as usize];
+            ii_k = ii_k + 1;
+        }
+
+        // Motive type: forall (i_0 : I_0) ... (i_{idx-1} : I_{idx-1}), (t : T P... i...) -> Sort u_m
+        var t_app_motive: ExprId = mk_const(inout k, ind_name, ind_lvls_off, param_len);
+        p_i = 0;
+        while p_i < num_params {
+            let pb: ExprId = mk_bvar(inout k, num_indices + num_params - 1 - p_i);
+            t_app_motive = mk_app(inout k, t_app_motive, pb);
+            p_i = p_i + 1;
+        }
+        ii_k = 0;
+        while ii_k < num_indices {
+            let ib: ExprId = mk_bvar(inout k, num_indices - 1 - ii_k);
+            t_app_motive = mk_app(inout k, t_app_motive, ib);
+            ii_k = ii_k + 1;
+        }
+        let motive_sort: ExprId = mk_sort(inout k, motive_sort_lvl);
+        let t_name: NameId = mk_name_str2(inout k, 0, 116, 48); // "t0"
+        let m_name: NameId = mk_name_str2(inout k, 0, 109, 48); // "m0"
+        var motive_ty: ExprId = mk_forall(inout k, BI_DEFAULT, t_name, t_app_motive, motive_sort);
+        var rii: u32 = num_indices;
+        while rii > 0 {
+            rii = rii - 1;
+            motive_ty = mk_forall(
+                inout k,
+                idx_bis[rii as usize],
+                idx_names[rii as usize],
+                idx_tys[rii as usize],
+                motive_ty
+            );
+        }
+
+        // Return type under params, motive, num_ctors minors, num_indices indices, major t:
+        // motive i_0 ... i_{idx-1} t
+        var ret_ty: ExprId = mk_bvar(inout k, 1 + num_indices + num_ctors);
+        ii_k = 0;
+        while ii_k < num_indices {
+            let ib_r: ExprId = mk_bvar(inout k, 1 + num_indices - 1 - ii_k);
+            ret_ty = mk_app(inout k, ret_ty, ib_r);
+            ii_k = ii_k + 1;
+        }
+        let maj_b: ExprId = mk_bvar(inout k, 0);
+        ret_ty = mk_app(inout k, ret_ty, maj_b);
+
+        // Major type under params, motive, num_ctors minors, num_indices indices:
+        var t_app_major: ExprId = mk_const(inout k, ind_name, ind_lvls_off, param_len);
+        p_i = 0;
+        while p_i < num_params {
+            let b_idx: u32 = num_indices + num_ctors + 1 + num_params - 1 - p_i;
+            let pb_m: ExprId = mk_bvar(inout k, b_idx);
+            t_app_major = mk_app(inout k, t_app_major, pb_m);
+            p_i = p_i + 1;
+        }
+        ii_k = 0;
+        while ii_k < num_indices {
+            let ib_m: ExprId = mk_bvar(inout k, num_indices - 1 - ii_k);
+            t_app_major = mk_app(inout k, t_app_major, ib_m);
+            ii_k = ii_k + 1;
+        }
+        var acc: ExprId = mk_forall(inout k, BI_DEFAULT, t_name, t_app_major, ret_ty);
+
+        // Wrap index binders right to left, shifting index types past motive + num_ctors minors
+        let idx_shift: u32 = 1 + num_ctors;
+        rii = num_indices;
+        while rii > 0 {
+            rii = rii - 1;
+            let shifted_ity: ExprId = shift_bvars_rec(
+                inout k,
+                idx_tys[rii as usize],
+                rii,
+                idx_shift,
+                0
+            );
+            if shifted_ity == INVALID_ID {
+                return k.last_err;
+            }
+            acc = mk_forall(
+                inout k,
+                idx_bis[rii as usize],
+                idx_names[rii as usize],
+                shifted_ity,
+                acc
+            );
+        }
+
+        // Wrap minor premises right to left for indexed inductive
+        var rci: u32 = num_ctors;
+        while rci > 0 {
+            rci = rci - 1;
+            let c_slot_i: usize = (ctor_off + rci) as usize;
+            let c_ty_s: ExprId = k.ctor_type[c_slot_i];
+            let c_name_s: NameId = k.ctor_name[c_slot_i];
+            let c_nf_s: u32 = k.ctor_num_fields[c_slot_i];
+
+            // Strip param binders, instantiating with P_0..P_{p-1}
+            var cur_ct: ExprId = c_ty_s;
+            var pi_c: u32 = 0;
+            while pi_c < num_params {
+                if k.expr_kind[cur_ct as usize] != EK_FORALL {
+                    return ERR_NOT_A_SORT;
+                }
+                let p_bvar_idx: u32 = rci + num_params - pi_c;
+                let p_bvar: ExprId = mk_bvar(inout k, p_bvar_idx);
+                let ct_body_c: ExprId = k.expr_f2[cur_ct as usize];
+                cur_ct = instantiate_rec(inout k, ct_body_c, 0, p_bvar, 0);
+                if cur_ct == INVALID_ID {
+                    return k.last_err;
+                }
+                pi_c = pi_c + 1;
+            }
+
+            // Collect non-recursive field binders (e.g. 0 fields for Eq.refl)
+            var f_names_c: [u32; 16] = @zeroed();
+            var f_bis_c: [u8; 16] = @zeroed();
+            var f_tys_c: [u32; 16] = @zeroed();
+            var fj_c: u32 = 0;
+            while fj_c < c_nf_s && fj_c < 16 {
+                if k.expr_kind[cur_ct as usize] != EK_FORALL {
+                    return ERR_NOT_A_SORT;
+                }
+                f_names_c[fj_c as usize] = k.expr_f0[cur_ct as usize];
+                f_bis_c[fj_c as usize] = k.expr_bi[cur_ct as usize];
+                f_tys_c[fj_c as usize] = k.expr_f1[cur_ct as usize];
+                cur_ct = k.expr_f2[cur_ct as usize];
+                fj_c = fj_c + 1;
+            }
+
+            // Extract index arguments from constructor return spine: T P... idx_0..idx_{idx-1}
+            var sp_args: [u32; 32] = @zeroed();
+            var sp_len: usize = 0;
+            var sp_cur: ExprId = cur_ct;
+            while k.expr_kind[sp_cur as usize] == EK_APP && sp_len < 32 {
+                sp_args[sp_len] = k.expr_f1[sp_cur as usize];
+                sp_cur = k.expr_f0[sp_cur as usize];
+                sp_len = sp_len + 1;
+            }
+            let expected_sp: usize = (num_params + num_indices) as usize;
+            if sp_len != expected_sp {
+                return ERR_NOT_A_SORT;
+            }
+
+            // Build ctor application: Ctor.{lvls} P... f...
+            var ctor_app_c: ExprId = mk_const(inout k, c_name_s, ind_lvls_off, param_len);
+            pi_c = 0;
+            while pi_c < num_params {
+                let pb_c: ExprId = mk_bvar(inout k, rci + c_nf_s + num_params - pi_c);
+                ctor_app_c = mk_app(inout k, ctor_app_c, pb_c);
+                pi_c = pi_c + 1;
+            }
+            fj_c = 0;
+            while fj_c < c_nf_s && fj_c < 16 {
+                let fb_c: ExprId = mk_bvar(inout k, c_nf_s - 1 - fj_c);
+                ctor_app_c = mk_app(inout k, ctor_app_c, fb_c);
+                fj_c = fj_c + 1;
+            }
+
+            // Minor return type: motive idx_0..idx_{idx-1} (Ctor P... f...)
+            var minor_ret: ExprId = mk_bvar(inout k, rci + c_nf_s);
+            ii_k = 0;
+            while ii_k < num_indices {
+                let arg_pos: usize = sp_len - (num_params as usize) - 1 - (ii_k as usize);
+                minor_ret = mk_app(inout k, minor_ret, sp_args[arg_pos]);
+                ii_k = ii_k + 1;
+            }
+            minor_ret = mk_app(inout k, minor_ret, ctor_app_c);
+
+            // Wrap field binders right to left
+            var minor_ty: ExprId = minor_ret;
+            var rfj: u32 = c_nf_s;
+            while rfj > 0 {
+                rfj = rfj - 1;
+                minor_ty = mk_forall(
+                    inout k,
+                    f_bis_c[rfj as usize],
+                    f_names_c[rfj as usize],
+                    f_tys_c[rfj as usize],
+                    minor_ty
+                );
+            }
+            acc = mk_forall(inout k, BI_DEFAULT, c_name_s, minor_ty, acc);
+        }
+
+        // Wrap motive binder
+        acc = mk_forall(inout k, BI_DEFAULT, m_name, motive_ty, acc);
+
+        // Wrap param binders right to left
+        var rpi: u32 = num_params;
+        while rpi > 0 {
+            rpi = rpi - 1;
+            acc = mk_forall(inout k, p_bis[rpi as usize], p_names[rpi as usize], p_tys[rpi as usize], acc);
+        }
+        rec_body = acc;
     } else {
-        // Indexed inductive fallback: still register DK_REC with ind_ty so iota reduction works
+        // Indexed inductive fallback when num_indices > 16
         rec_body = ind_ty;
     }
 
@@ -3421,8 +3900,8 @@ fn lookup_exp_expr(in k: LeanKernel, idx: u32) -> ExprId {
 
 @no_recursion
 fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: usize) -> u32 {
-    var tok_off: [usize; 16] = @zeroed();
-    var tok_len: [usize; 16] = @zeroed();
+    var tok_off: [usize; 32] = @zeroed();
+    var tok_len: [usize; 32] = @zeroed();
     var ntok: usize = 0;
 
     var pos: usize = line_off;
@@ -4113,6 +4592,33 @@ fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: us
 @no_recursion
 export "C" fn l4k_check_export(inout k: LeanKernel, in buf: [u8]) -> KernelReport {
     l4k_init(inout k);
+    let total: usize = buf.len;
+    var pos: usize = 0;
+    var lineno: u32 = 1;
+
+    while pos < total {
+        let start: usize = pos;
+        while pos < total && buf[pos] != 10 {
+            pos = pos + 1;
+        }
+        let rc: u32 = process_line(inout k, in buf, start, pos - start);
+        if rc != ERR_OK {
+            k.last_err = rc;
+            k.error_line = lineno;
+            return make_report(in k, rc);
+        }
+        if pos < total && buf[pos] == 10 {
+            pos = pos + 1;
+        }
+        lineno = lineno + 1;
+    }
+    return make_report(in k, ERR_OK);
+}
+
+@no_recursion
+export "C" fn l4k_check_export_strict(inout k: LeanKernel, in buf: [u8]) -> KernelReport {
+    l4k_init(inout k);
+    k.reject_sorry = 1;
     let total: usize = buf.len;
     var pos: usize = 0;
     var lineno: u32 = 1;
