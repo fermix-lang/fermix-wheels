@@ -41,7 +41,28 @@ static KernelReport check_str_strict(const char *s) {
     return l4k_check_export_strict(&kernel, (const uint8_t *)s, strlen(s));
 }
 
-int main(void) {
+static char *read_fixture(const char *dir, const char *name, size_t *out_len) {
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    assert(sz >= 0);
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    assert(buf != NULL);
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    assert(got == (size_t)sz);
+    buf[sz] = '\0';
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    const char *fix_dir = (argc > 1) ? argv[1] : "fixtures";
     const uint32_t E_OK = l4k_err_ok();
     const uint32_t E_PARSE = l4k_err_parse();
     const uint32_t E_UNK = l4k_err_unknown_const();
@@ -643,18 +664,60 @@ int main(void) {
     assert(rep.code == E_PARSE); neg_count++;
 
     /* 3ae. Out-of-bounds name index (>= NAME_CAP) */
-    rep = check_str("999 #NS 0 overflow\n");
+    rep = check_str("1999 #NS 0 overflow\n");
     assert(rep.code == E_PARSE); neg_count++;
 
     /* 3af. Bad num_params exceeding ind_ty arity */
     rep = check_str("1 #NS 0 Bad\n1 #US 0\n1 #ES 1\n#IND 2 1 1 0\n");
     assert(rep.code == E_SORT); neg_count++;
 
+    /* 4. Real Lean 4.37.0 C++-kernel-verified corpora via l4k_check_export_strict */
+    const char *corp_names[3] = {
+        "qedium_lessons.export",
+        "techcore_sample.export",
+        "init_real_closure.export"
+    };
+    uint32_t corp_expected[3] = { 18u, 8u, 38u };
+    uint32_t corp_exprs[3] = { 0u, 0u, 0u };
+    uint32_t corp_arena[3] = { 0u, 0u, 0u };
+    double corp_init_us = 0.0;
+    for (int ci = 0; ci < 3; ci++) {
+        size_t flen = 0;
+        char *fbuf = read_fixture(fix_dir, corp_names[ci], &flen);
+        struct timespec cs, ce;
+        clock_gettime(CLOCK_MONOTONIC, &cs);
+        rep = l4k_check_export_strict(&kernel, (const uint8_t *)fbuf, flen);
+        clock_gettime(CLOCK_MONOTONIC, &ce);
+        double elapsed_us = (double)(ce.tv_sec - cs.tv_sec) * 1e6
+            + (double)(ce.tv_nsec - cs.tv_nsec) / 1e3;
+        if (rep.code != E_OK) {
+            fprintf(
+                stderr,
+                "FAIL fixture %s: code=%u line=%u decls=%u "
+                "(names=%u lvls=%u exprs=%u lvl_list=%u params=%u)\n",
+                corp_names[ci], rep.code, rep.error_line, rep.decls_checked,
+                kernel.name_count, kernel.lvl_count, kernel.expr_count,
+                kernel.lvl_list_len, kernel.param_list_len
+            );
+            free(fbuf);
+            return 1;
+        }
+        assert(rep.decls_checked == corp_expected[ci]);
+        assert(rep.axiom_count == 0u);
+        corp_exprs[ci] = kernel.expr_count;
+        corp_arena[ci] = rep.arena_bytes_used;
+        if (ci == 2) {
+            corp_init_us = elapsed_us;
+        }
+        free(fbuf);
+    }
+
     printf(
         "[fmx_lean4_kernel] PASS: M0(13 decls,7 ax)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
         "names=%u, levels=%u, exprs=%u, axioms=%u, arena_used=%u B, "
         "sizeof(LeanKernel)=%zu B, avg=%.1f us/check) + "
-        "M2-neg(%u fail-closed vectors, 0 false accepts)\n",
+        "M2-neg(%u fail-closed vectors, 0 false accepts) + "
+        "Lean4.37(qedium=18/%u/%uB, techcore=8/%u/%uB, init=38/%u/%uB/%.1fus)\n",
         m1_names,
         m1_levels,
         m1_exprs,
@@ -662,7 +725,10 @@ int main(void) {
         m1_arena_bytes,
         sizeof(LeanKernel),
         avg_us,
-        neg_count
+        neg_count,
+        corp_exprs[0], corp_arena[0],
+        corp_exprs[1], corp_arena[1],
+        corp_exprs[2], corp_arena[2], corp_init_us
     );
     return 0;
 }
@@ -879,7 +945,7 @@ def main() -> int:
             ],
             cwd=work,
         )
-        print(run([str(host_bin)], cwd=work))
+        print(run([str(host_bin), str(WHEEL_DIR / "fixtures")], cwd=work))
         print(f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, c23=OK, ilp32={ilp32_status}")
         print(f"[fmx_lean4_kernel] native .o section sizes:\n{text_size_info}")
         print(wasm_info)
