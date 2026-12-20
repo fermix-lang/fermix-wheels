@@ -240,7 +240,7 @@ int main(void) {
          * Inside A(#0), B(#1->A), C(#2->A,#1->B,#0->C):
          *   g_ty = (_ : B(#1)) -> C(#1)   [under g's arg: B is #1, C is #1]
          *   f_ty = (_ : A(#3)) -> B(#3)   [after g bound: A is #3, B is #2, C is #1]
-         *   x_ty = A(#4) -> C(#3)         [after g,f bound: A is #4, B is #3, C is #2; under x: C is #3]
+         *   x_ty = A(#4) -> C(#3)         [after g,f: A=#4, B=#3, C=#2; under x: C=#3]
          */
         "10 #EP #BD 7 3 3\n"      /* (_ : #1) -> #1  = B -> C */
         "11 #EP #BD 7 5 5\n"      /* (_ : #3) -> #3  = A -> B */
