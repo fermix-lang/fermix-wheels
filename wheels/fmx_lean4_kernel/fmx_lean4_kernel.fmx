@@ -71,6 +71,18 @@ const ERR_SORRY_AX: u32 = 13;
 const ERR_DUP_UNIV_PARAM: u32 = 14;
 const ERR_UNDECL_UNIV_PARAM: u32 = 15;
 
+// M3: Read-only .olean binary loader/validator error codes
+const ERR_OLEAN_TRUNCATED: u32 = 16;
+const ERR_OLEAN_BAD_MAGIC: u32 = 17;
+const ERR_OLEAN_VERSION: u32 = 18;
+const ERR_OLEAN_BAD_HEADER: u32 = 19;
+const ERR_OLEAN_MISALIGNED: u32 = 20;
+const ERR_OLEAN_OOB_PTR: u32 = 21;
+const ERR_OLEAN_CORRUPT_OBJ: u32 = 22;
+
+// Stable versioned freestanding C / wasm32 export ABI (1.0.0)
+const L4K_ABI_VERSION: u32 = 0x00010000;
+
 // ---------------------------------------------------------------------------
 // IR node kinds
 // ---------------------------------------------------------------------------
@@ -328,6 +340,36 @@ export "C" fn l4k_err_sorry_ax() -> u32 { return ERR_SORRY_AX; }
 export "C" fn l4k_err_dup_univ_param() -> u32 { return ERR_DUP_UNIV_PARAM; }
 @no_recursion
 export "C" fn l4k_err_undecl_univ_param() -> u32 { return ERR_UNDECL_UNIV_PARAM; }
+@no_recursion
+export "C" fn l4k_err_olean_truncated() -> u32 { return ERR_OLEAN_TRUNCATED; }
+@no_recursion
+export "C" fn l4k_err_olean_bad_magic() -> u32 { return ERR_OLEAN_BAD_MAGIC; }
+@no_recursion
+export "C" fn l4k_err_olean_version() -> u32 { return ERR_OLEAN_VERSION; }
+@no_recursion
+export "C" fn l4k_err_olean_bad_header() -> u32 { return ERR_OLEAN_BAD_HEADER; }
+@no_recursion
+export "C" fn l4k_err_olean_misaligned() -> u32 { return ERR_OLEAN_MISALIGNED; }
+@no_recursion
+export "C" fn l4k_err_olean_oob_ptr() -> u32 { return ERR_OLEAN_OOB_PTR; }
+@no_recursion
+export "C" fn l4k_err_olean_corrupt_obj() -> u32 { return ERR_OLEAN_CORRUPT_OBJ; }
+@no_recursion
+export "C" fn l4k_abi_version() -> u32 { return L4K_ABI_VERSION; }
+@no_recursion
+export "C" fn l4k_stats_names(in k: LeanKernel) -> u32 { return k.name_count; }
+@no_recursion
+export "C" fn l4k_stats_levels(in k: LeanKernel) -> u32 { return k.lvl_count; }
+@no_recursion
+export "C" fn l4k_stats_exprs(in k: LeanKernel) -> u32 { return k.expr_count; }
+@no_recursion
+export "C" fn l4k_stats_decls(in k: LeanKernel) -> u32 { return k.decl_count; }
+@no_recursion
+export "C" fn l4k_stats_decls_checked(in k: LeanKernel) -> u32 { return k.decls_checked; }
+@no_recursion
+export "C" fn l4k_stats_axioms(in k: LeanKernel) -> u32 { return k.axiom_count; }
+@no_recursion
+export "C" fn l4k_stats_arena_bytes(in k: LeanKernel) -> u32 { return l4k_arena_bytes_used(in k); }
 @no_recursion
 export "C" fn l4k_set_reject_sorry(inout k: LeanKernel, enable: u8) {
     k.reject_sorry = enable;
@@ -4681,4 +4723,256 @@ export "C" fn l4k_mk_proj(inout k: LeanKernel, type_name: NameId, field_idx: u32
 @no_recursion
 export "C" fn l4k_last_err(in k: LeanKernel) -> u32 {
     return k.last_err;
+}
+
+// ---------------------------------------------------------------------------
+// M3: Pure-Fermix, zero-heap read-only .olean binary parser & validator
+// Supports Lean 4 .olean format v2 (Lean 4.36.x) and v4 (Lean 4.37.x).
+// ---------------------------------------------------------------------------
+
+pub frozen struct OleanHeader {
+    pub err_code: u32,
+    pub version: u8,
+    pub flags: u8,
+    pub lean_ver_len: u8,
+    pub githash_valid: u8,
+    pub lean_ver: [u8; 33],
+    pub githash: [u8; 40],
+    pub base_addr: u64,
+    pub module_offset: u64,
+    pub root_ptr: u64,
+    pub root_offset: u64,
+    pub file_size: u64,
+    pub root_rc: u32,
+    pub root_cs_sz: u16,
+    pub root_other: u8,
+    pub root_tag: u8,
+}
+
+@no_recursion
+fn olean_read_u16_le(in buf: [u8], off: usize) -> u16 {
+    let b0: u16 = buf[off] as u16;
+    let b1: u16 = buf[off + 1] as u16;
+    return b0 | (b1 << 8);
+}
+
+@no_recursion
+fn olean_read_u32_le(in buf: [u8], off: usize) -> u32 {
+    let b0: u32 = buf[off] as u32;
+    let b1: u32 = buf[off + 1] as u32;
+    let b2: u32 = buf[off + 2] as u32;
+    let b3: u32 = buf[off + 3] as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+@no_recursion
+fn olean_read_u64_le(in buf: [u8], off: usize) -> u64 {
+    let lo: u64 = olean_read_u32_le(in buf, off) as u64;
+    let hi: u64 = olean_read_u32_le(in buf, off + 4) as u64;
+    return lo | (hi << 32);
+}
+
+@no_recursion
+fn olean_is_hex_ascii(b: u8) -> bool {
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    if b >= 97 && b <= 102 {
+        return true;
+    }
+    if b >= 65 && b <= 70 {
+        return true;
+    }
+    return false;
+}
+
+@no_recursion
+fn olean_is_printable_ascii(b: u8) -> bool {
+    return b >= 32 && b <= 126;
+}
+
+@no_recursion
+export "C" fn l4k_parse_olean_header(in buf: [u8]) -> OleanHeader {
+    var h: OleanHeader = @zeroed();
+    let total: usize = buf.len;
+    h.file_size = total as u64;
+
+    if total < 96 {
+        h.err_code = ERR_OLEAN_TRUNCATED;
+        return h;
+    }
+
+    // Magic: "olean"
+    if buf[0] != 111 || buf[1] != 108 || buf[2] != 101 || buf[3] != 97 || buf[4] != 110 {
+        h.err_code = ERR_OLEAN_BAD_MAGIC;
+        return h;
+    }
+
+    let ver: u8 = buf[5];
+    let flags: u8 = buf[6];
+    h.version = ver;
+    h.flags = flags;
+
+    var header_size: usize = 0;
+    if ver == 2 {
+        header_size = 96;
+    } else if ver == 4 {
+        if total < 104 {
+            h.err_code = ERR_OLEAN_TRUNCATED;
+            return h;
+        }
+        header_size = 104;
+    } else {
+        h.err_code = ERR_OLEAN_VERSION;
+        return h;
+    }
+
+    // Validate lean_version[7..40) — null-padded printable ASCII, non-empty
+    var seen_nul: u8 = 0;
+    var vlen: u8 = 0;
+    var i: usize = 0;
+    while i < 33 {
+        let ch: u8 = buf[7 + i];
+        h.lean_ver[i] = ch;
+        if ch == 0 {
+            seen_nul = 1;
+        } else if seen_nul == 1 {
+            h.err_code = ERR_OLEAN_BAD_HEADER;
+            return h;
+        } else {
+            if !olean_is_printable_ascii(ch) {
+                h.err_code = ERR_OLEAN_BAD_HEADER;
+                return h;
+            }
+            vlen = vlen + 1;
+        }
+        i = i + 1;
+    }
+    if vlen == 0 {
+        h.err_code = ERR_OLEAN_BAD_HEADER;
+        return h;
+    }
+    h.lean_ver_len = vlen;
+
+    // Validate githash[40..80) — 40 ASCII hex characters
+    i = 0;
+    while i < 40 {
+        let gh: u8 = buf[40 + i];
+        h.githash[i] = gh;
+        if !olean_is_hex_ascii(gh) {
+            h.err_code = ERR_OLEAN_BAD_HEADER;
+            return h;
+        }
+        i = i + 1;
+    }
+    h.githash_valid = 1;
+
+    let base_addr: u64 = olean_read_u64_le(in buf, 80);
+    h.base_addr = base_addr;
+    if base_addr == 0 || (base_addr & 7) != 0 {
+        h.err_code = ERR_OLEAN_MISALIGNED;
+        return h;
+    }
+
+    var module_offset: u64 = 0;
+    var root_ptr: u64 = 0;
+    if ver == 2 {
+        root_ptr = olean_read_u64_le(in buf, 88);
+    } else {
+        module_offset = olean_read_u64_le(in buf, 88);
+        root_ptr = olean_read_u64_le(in buf, 96);
+        if (module_offset & 7) != 0 {
+            h.err_code = ERR_OLEAN_MISALIGNED;
+            return h;
+        }
+        if module_offset < (header_size as u64) || module_offset >= (total as u64) {
+            h.err_code = ERR_OLEAN_OOB_PTR;
+            return h;
+        }
+    }
+
+    h.module_offset = module_offset;
+    h.root_ptr = root_ptr;
+
+    if (root_ptr & 7) != 0 {
+        h.err_code = ERR_OLEAN_MISALIGNED;
+        return h;
+    }
+    if root_ptr < base_addr {
+        h.err_code = ERR_OLEAN_OOB_PTR;
+        return h;
+    }
+
+    let root_off: u64 = root_ptr - base_addr;
+    h.root_offset = root_off;
+    if root_off < (header_size as u64) || root_off + 8 > (total as u64) {
+        h.err_code = ERR_OLEAN_OOB_PTR;
+        return h;
+    }
+
+    let ro: usize = root_off as usize;
+    h.root_rc = olean_read_u32_le(in buf, ro);
+    h.root_cs_sz = olean_read_u16_le(in buf, ro + 4);
+    h.root_other = buf[ro + 6];
+    h.root_tag = buf[ro + 7];
+    h.err_code = ERR_OK;
+    return h;
+}
+
+@no_recursion
+export "C" fn l4k_validate_olean_readonly(in buf: [u8]) -> u32 {
+    let h: OleanHeader = l4k_parse_olean_header(in buf);
+    if h.err_code != ERR_OK {
+        return h.err_code;
+    }
+
+    let total: u64 = buf.len as u64;
+    var header_size: u64 = 96;
+    if h.version == 4 {
+        header_size = 104;
+    }
+
+    // Compact-region root object invariants (Lean.ModuleData, ctor 0, rc == 0)
+    if h.root_rc != 0 || h.root_tag != 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let cs_sz: u64 = h.root_cs_sz as u64;
+    if cs_sz < 8 || (cs_sz & 7) != 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    if h.root_offset + cs_sz > total {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let num_objs: u64 = h.root_other as u64;
+    if 8 + num_objs * 8 > cs_sz {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+
+    // Validate all object pointer fields inside the root compact object
+    let ro: usize = h.root_offset as usize;
+    var i: u64 = 0;
+    while i < num_objs {
+        let fptr: u64 = olean_read_u64_le(in buf, ro + 8 + ((i * 8) as usize));
+        if (fptr & 1) == 0 && fptr != 0 {
+            if (fptr & 7) != 0 {
+                return ERR_OLEAN_MISALIGNED;
+            }
+            if fptr < h.base_addr {
+                return ERR_OLEAN_OOB_PTR;
+            }
+            let foff: u64 = fptr - h.base_addr;
+            if foff < header_size || foff + 8 > total {
+                return ERR_OLEAN_OOB_PTR;
+            }
+            let fo: usize = foff as usize;
+            let crc: u32 = olean_read_u32_le(in buf, fo);
+            let ctag: u8 = buf[fo + 7];
+            if crc != 0 || ctag > 249 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+        }
+        i = i + 1;
+    }
+
+    return ERR_OK;
 }

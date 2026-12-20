@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end freestanding + C23 ASan+UBSan + wasm32 verifier for fmx_lean4_kernel (M2)."""
+"""End-to-end freestanding + C23 ASan+UBSan + wasm32 verifier for fmx_lean4_kernel (M3)."""
 
 from __future__ import annotations
 
@@ -712,12 +712,184 @@ int main(int argc, char **argv) {
         free(fbuf);
     }
 
+    /* -------------------------------------------------------------------
+     * 5. M3: Stable versioned ABI + stats + real .olean + 20 adversarial .olean
+     * ------------------------------------------------------------------- */
+    assert(l4k_abi_version() == 0x00010000u);
+    assert(l4k_stats_decls_checked(&kernel) == corp_expected[2]);
+    assert(l4k_stats_axioms(&kernel) == 0u);
+    assert(l4k_stats_exprs(&kernel) == corp_exprs[2]);
+    assert(l4k_stats_arena_bytes(&kernel) == corp_arena[2]);
+    assert(l4k_stats_names(&kernel) == kernel.name_count);
+    assert(l4k_stats_levels(&kernel) == kernel.lvl_count);
+    assert(l4k_stats_decls(&kernel) == kernel.decl_count);
+
+    const uint32_t E_OL_TRUNC = l4k_err_olean_truncated();
+    const uint32_t E_OL_MAGIC = l4k_err_olean_bad_magic();
+    const uint32_t E_OL_VER = l4k_err_olean_version();
+    const uint32_t E_OL_HDR = l4k_err_olean_bad_header();
+    const uint32_t E_OL_ALIGN = l4k_err_olean_misaligned();
+    const uint32_t E_OL_OOB = l4k_err_olean_oob_ptr();
+    const uint32_t E_OL_CORRUPT = l4k_err_olean_corrupt_obj();
+    assert(E_OL_TRUNC == 16u);
+    assert(E_OL_MAGIC == 17u);
+    assert(E_OL_VER == 18u);
+    assert(E_OL_HDR == 19u);
+    assert(E_OL_ALIGN == 20u);
+    assert(E_OL_OOB == 21u);
+    assert(E_OL_CORRUPT == 22u);
+
+    uint32_t olean_pos = 0u;
+    uint32_t olean_v2 = 0u;
+    uint32_t olean_v4 = 0u;
+    for (int ai = 2; ai < argc; ai++) {
+        const char *opath = argv[ai];
+        FILE *of = fopen(opath, "rb");
+        assert(of != NULL);
+        fseek(of, 0, SEEK_END);
+        long osz = ftell(of);
+        assert(osz > 0);
+        fseek(of, 0, SEEK_SET);
+        uint8_t *obuf = (uint8_t *)malloc((size_t)osz);
+        assert(obuf != NULL);
+        size_t ogot = fread(obuf, 1, (size_t)osz, of);
+        assert(ogot == (size_t)osz);
+        fclose(of);
+
+        OleanHeader oh = l4k_parse_olean_header(obuf, (size_t)osz);
+        if (oh.err_code != E_OK) {
+            fprintf(stderr, "FAIL .olean header %s: err=%u\n", opath, oh.err_code);
+            free(obuf);
+            return 1;
+        }
+        assert(oh.version == 2u || oh.version == 4u);
+        assert(oh.lean_ver_len > 0u);
+        assert(oh.githash_valid == 1u);
+        assert(oh.root_rc == 0u);
+        assert(oh.root_tag == 0u);
+        assert(oh.root_cs_sz >= 8u);
+        assert(oh.file_size == (uint64_t)osz);
+
+        uint32_t vrc = l4k_validate_olean_readonly(obuf, (size_t)osz);
+        if (vrc != E_OK) {
+            fprintf(stderr, "FAIL .olean validate %s: err=%u\n", opath, vrc);
+            free(obuf);
+            return 1;
+        }
+        if (oh.version == 2u) { olean_v2++; }
+        if (oh.version == 4u) { olean_v4++; }
+        olean_pos++;
+        free(obuf);
+    }
+
+    /* Synthetic valid v4 .olean buffer (128 bytes) for adversarial mutation */
+    uint8_t base_v4[128];
+    memset(base_v4, 0, sizeof(base_v4));
+    memcpy(base_v4, "olean", 5);
+    base_v4[5] = 4u; /* version 4 */
+    base_v4[6] = 1u; /* flags */
+    memcpy(base_v4 + 7, "4.37.0", 6);
+    memset(base_v4 + 40, 'a', 40); /* valid 40-char hex githash */
+    uint64_t baddr = 0x10000000ULL;
+    uint64_t mod_off = 104ULL;
+    uint64_t rptr = baddr + 104ULL;
+    uint64_t cptr = baddr + 120ULL;
+    memcpy(base_v4 + 80, &baddr, 8);
+    memcpy(base_v4 + 88, &mod_off, 8);
+    memcpy(base_v4 + 96, &rptr, 8);
+    /* Root object at offset 104: rc=0, cs_sz=16, other=1, tag=0, field[0]=cptr */
+    uint16_t r_cs = 16u;
+    memcpy(base_v4 + 104 + 4, &r_cs, 2);
+    base_v4[104 + 6] = 1u;
+    base_v4[104 + 7] = 0u;
+    memcpy(base_v4 + 112, &cptr, 8);
+    /* Child object at offset 120: rc=0, cs_sz=8, other=0, tag=0 */
+    uint16_t c_cs = 8u;
+    memcpy(base_v4 + 120 + 4, &c_cs, 2);
+    assert(l4k_validate_olean_readonly(base_v4, sizeof(base_v4)) == E_OK);
+
+    uint32_t olean_neg = 0u;
+    uint8_t mut[128];
+
+    /* 1. Truncated < 96 */
+    assert(l4k_validate_olean_readonly(base_v4, 64u) == E_OL_TRUNC); olean_neg++;
+    /* 2. Truncated v4 header (96 bytes) */
+    assert(l4k_validate_olean_readonly(base_v4, 96u) == E_OL_TRUNC); olean_neg++;
+    /* 3. Bad magic */
+    memcpy(mut, base_v4, sizeof(mut)); mut[4] = 'x';
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_MAGIC); olean_neg++;
+    /* 4. Unsupported version */
+    memcpy(mut, base_v4, sizeof(mut)); mut[5] = 3u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_VER); olean_neg++;
+    /* 5. Empty lean_version */
+    memcpy(mut, base_v4, sizeof(mut)); mut[7] = 0u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_HDR); olean_neg++;
+    /* 6. Non-NUL after NUL in lean_version */
+    memcpy(mut, base_v4, sizeof(mut)); mut[20] = 'x';
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_HDR); olean_neg++;
+    /* 7. Non-hex githash */
+    memcpy(mut, base_v4, sizeof(mut)); mut[45] = 'z';
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_HDR); olean_neg++;
+    /* 8. Misaligned base_addr */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = 0x10000003ULL; memcpy(mut + 80, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_ALIGN); olean_neg++;
+    /* 9. Zero base_addr */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = 0ULL; memcpy(mut + 80, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_ALIGN); olean_neg++;
+    /* 10. Misaligned module_offset */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = 105ULL; memcpy(mut + 88, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_ALIGN); olean_neg++;
+    /* 11. OOB module_offset */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = 256ULL; memcpy(mut + 88, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 12. Misaligned root_ptr */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 105ULL; memcpy(mut + 96, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_ALIGN); olean_neg++;
+    /* 13. root_ptr < base_addr */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr - 8ULL; memcpy(mut + 96, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 14. OOB root_ptr */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 128ULL; memcpy(mut + 96, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 15. Corrupt root rc != 0 */
+    memcpy(mut, base_v4, sizeof(mut));
+    mut[104] = 1u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 16. Corrupt root tag != 0 */
+    memcpy(mut, base_v4, sizeof(mut));
+    mut[104 + 7] = 5u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 17. Corrupt root cs_sz overflow */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint16_t bad = 64u; memcpy(mut + 104 + 4, &bad, 2); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 18. Child ptr OOB */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 512ULL; memcpy(mut + 112, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 19. Child ptr misaligned */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 122ULL; memcpy(mut + 112, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_ALIGN); olean_neg++;
+    /* 20. Corrupt child rc != 0 */
+    memcpy(mut, base_v4, sizeof(mut));
+    mut[120] = 2u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+
     printf(
         "[fmx_lean4_kernel] PASS: M0(13 decls,7 ax)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
         "names=%u, levels=%u, exprs=%u, axioms=%u, arena_used=%u B, "
         "sizeof(LeanKernel)=%zu B, avg=%.1f us/check) + "
         "M2-neg(%u fail-closed vectors, 0 false accepts) + "
-        "Lean4.37(qedium=18/%u/%uB, techcore=8/%u/%uB, init=38/%u/%uB/%.1fus)\n",
+        "Lean4.37(qedium=18/%u/%uB, techcore=8/%u/%uB, init=38/%u/%uB/%.1fus) + "
+        "M3(abi=0x%08x, olean_pos=%u[v2=%u,v4=%u], olean_neg=%u, 0 false accepts)\n",
         m1_names,
         m1_levels,
         m1_exprs,
@@ -728,7 +900,9 @@ int main(int argc, char **argv) {
         neg_count,
         corp_exprs[0], corp_arena[0],
         corp_exprs[1], corp_arena[1],
-        corp_exprs[2], corp_arena[2], corp_init_us
+        corp_exprs[2], corp_arena[2], corp_init_us,
+        l4k_abi_version(),
+        olean_pos, olean_v2, olean_v4, olean_neg
     );
     return 0;
 }
@@ -862,6 +1036,72 @@ def try_wasm32_bench(work: Path, emit_c: Path, runtime_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def detect_c23_flag(cc: list[str], work: Path) -> str:
+    probe = work / "_c23_probe.c"
+    probe.write_text("int fmx_probe(void) { return 0; }\n", encoding="utf-8")
+    for flag in ("-std=c23", "-std=c2x"):
+        res = subprocess.run(
+            [*cc, flag, "-fsyntax-only", str(probe)],
+            cwd=str(work),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return flag
+    return "-std=c23"
+
+
+def discover_real_oleans() -> list[str]:
+    elan_dir = Path.home() / ".elan" / "toolchains"
+    if not elan_dir.is_dir():
+        return []
+    found: list[str] = []
+    rel_candidates = (
+        "Init.olean",
+        "Init/Prelude.olean",
+        "Init/Core.olean",
+        "Init/Data/Nat/Basic.olean",
+        "Init/Data/List/Basic.olean",
+        "Init/Data/Bool.olean",
+        "Init/Control/Basic.olean",
+        "Lake.olean",
+    )
+    for tc in sorted(elan_dir.iterdir()):
+        lib = tc / "lib" / "lean"
+        if not lib.is_dir():
+            continue
+        for rel in rel_candidates:
+            p = lib / rel
+            if p.is_file():
+                found.append(str(p))
+    return found
+
+
+def wasm_code_section_size(wasm_path: Path) -> int | None:
+    if not wasm_path.is_file():
+        return None
+    data = wasm_path.read_bytes()
+    if len(data) < 8 or data[:4] != b"\x00asm":
+        return None
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len = 0
+        shift = 0
+        while pos < len(data):
+            b = data[pos]
+            pos += 1
+            sec_len |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+        if sec_id == 10:  # Code section (equivalent to .text)
+            return sec_len
+        pos += sec_len
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify fmx_lean4_kernel wheel end-to-end."
@@ -872,6 +1112,7 @@ def main() -> int:
     args = parser.parse_args()
 
     cc = shlex.split(args.cc)
+    real_oleans = discover_real_oleans()
     with tempfile.TemporaryDirectory(prefix="fmx_lean4_kernel_") as td:
         work = Path(td)
         diag = work / "fmx_lean4_kernel.diag"
@@ -881,7 +1122,8 @@ def main() -> int:
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
 
-        # Verify freestanding C23, C99, C89 strict compilation
+        c23_flag = detect_c23_flag(cc, work)
+        # Verify freestanding C23 (or C2x on older compilers), C99, C89 strict compilation
         base_flags = [
             "-O2",
             "-ffreestanding",
@@ -895,7 +1137,7 @@ def main() -> int:
             str(emit_c),
         ]
         obj_path = work / "fmx_lean4_kernel_lib.o"
-        run([*cc, "-std=c23", *base_flags, "-o", str(obj_path)], cwd=work)
+        run([*cc, c23_flag, *base_flags, "-o", str(obj_path)], cwd=work)
         for std in ("c99", "c89"):
             std_obj = work / f"fmx_lean4_kernel_{std}.o"
             run([*cc, f"-std={std}", *base_flags, "-o", str(std_obj)], cwd=work)
@@ -905,7 +1147,7 @@ def main() -> int:
         if os.environ.get("FMX_SKIP_M32") != "1":
             m32_obj = work / "fmx_lean4_kernel_m32.o"
             m32_res = subprocess.run(
-                [*cc, "-m32", "-std=c23", *base_flags, "-o", str(m32_obj)],
+                [*cc, "-m32", c23_flag, *base_flags, "-o", str(m32_obj)],
                 cwd=str(work),
                 capture_output=True,
                 text=True,
@@ -921,6 +1163,9 @@ def main() -> int:
             text_size_info = f"obj_size={obj_path.stat().st_size} B"
 
         wasm_info = try_wasm32_bench(work, emit_c, args.runtime_dir)
+        wasm_code_sz = wasm_code_section_size(work / "fmx_lean4_kernel.wasm")
+        if wasm_code_sz is not None:
+            wasm_info = f"{wasm_info}\n[wasm32 code section] {wasm_code_sz} B"
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
@@ -928,7 +1173,7 @@ def main() -> int:
         run(
             [
                 *cc,
-                "-std=c23",
+                c23_flag,
                 "-O2",
                 "-Wall",
                 "-Wextra",
@@ -945,8 +1190,9 @@ def main() -> int:
             ],
             cwd=work,
         )
-        print(run([str(host_bin), str(WHEEL_DIR / "fixtures")], cwd=work))
-        print(f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, c23=OK, ilp32={ilp32_status}")
+        print(run([str(host_bin), str(WHEEL_DIR / "fixtures"), *real_oleans], cwd=work))
+        c23_label = c23_flag.replace("-std=", "")
+        print(f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, {c23_label}=OK, ilp32={ilp32_status}")
         print(f"[fmx_lean4_kernel] native .o section sizes:\n{text_size_info}")
         print(wasm_info)
     return 0
