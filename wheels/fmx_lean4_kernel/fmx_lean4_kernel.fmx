@@ -1,0 +1,2550 @@
+module fmx_lean4_kernel;
+
+// Pure-Fermix, 100% freestanding, low-memory Lean 4 type-checking kernel (M0).
+// Strict fail-closed semantics with zero C++ fallback, zero heap allocation,
+// zero extern "C", zero raw(FFI), zero raw(Mem), and built-in lean4export
+// flat line-protocol parser.
+
+// ---------------------------------------------------------------------------
+// Capacity constants (sized for low-memory LP64 and ILP32 / wasm32 hosts)
+// ---------------------------------------------------------------------------
+
+const STR_BUF_CAP: usize = 16384;
+
+const NAME_CAP: usize = 512;
+const NAME_BUCKET_CAP: usize = 1024;
+const NAME_BUCKET_MASK: usize = 1023;
+
+const LEVEL_CAP: usize = 512;
+const LEVEL_BUCKET_CAP: usize = 1024;
+const LEVEL_BUCKET_MASK: usize = 1023;
+
+const LEVEL_LIST_CAP: usize = 1024;
+const PARAM_LIST_CAP: usize = 512;
+
+const EXPR_CAP: usize = 2048;
+const EXPR_BUCKET_CAP: usize = 4096;
+const EXPR_BUCKET_MASK: usize = 4095;
+
+const DECL_CAP: usize = 256;
+const DECL_BUCKET_CAP: usize = 512;
+const DECL_BUCKET_MASK: usize = 511;
+
+const CTX_CAP: usize = 128;
+const MAX_CHECK_DEPTH: u32 = 64;
+const MAX_WHNF_STEPS: u32 = 256;
+const MAX_EXP_TOKENS: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Strongly-typed 32-bit Arena handles (stable across x86-64 and wasm32)
+// ---------------------------------------------------------------------------
+
+pub type NameId = u32;
+pub type LevelId = u32;
+pub type ExprId = u32;
+pub type DeclId = u32;
+
+const INVALID_ID: u32 = 0xFFFFFFFF;
+
+// ---------------------------------------------------------------------------
+// Strict fail-closed error codes (exported via helpers)
+// ---------------------------------------------------------------------------
+
+const ERR_OK: u32 = 0;
+const ERR_PARSE_ERROR: u32 = 1;
+const ERR_ARENA_FULL: u32 = 2;
+const ERR_UNKNOWN_CONST: u32 = 3;
+const ERR_UNBOUND_BVAR: u32 = 4;
+const ERR_TYPE_MISMATCH: u32 = 5;
+const ERR_NOT_A_SORT: u32 = 6;
+const ERR_NOT_A_FUNCTION: u32 = 7;
+const ERR_LEVEL_MISMATCH: u32 = 8;
+const ERR_UNSUPPORTED_CONSTRUCT: u32 = 9;
+
+// ---------------------------------------------------------------------------
+// IR node kinds
+// ---------------------------------------------------------------------------
+
+const NK_ANON: u8 = 0;
+const NK_STR: u8 = 1;
+const NK_NUM: u8 = 2;
+
+const LK_ZERO: u8 = 0;
+const LK_SUCC: u8 = 1;
+const LK_MAX: u8 = 2;
+const LK_IMAX: u8 = 3;
+const LK_PARAM: u8 = 4;
+
+const EK_BVAR: u8 = 0;
+const EK_SORT: u8 = 1;
+const EK_CONST: u8 = 2;
+const EK_APP: u8 = 3;
+const EK_LAM: u8 = 4;
+const EK_FORALL: u8 = 5;
+const EK_LET: u8 = 6;
+const EK_LIT_NAT: u8 = 7;
+const EK_PROJ: u8 = 8;
+
+const BI_DEFAULT: u8 = 0;
+const BI_IMPLICIT: u8 = 1;
+const BI_STRICT_IMPLICIT: u8 = 2;
+const BI_INST_IMPLICIT: u8 = 3;
+
+const DK_AXIOM: u8 = 0;
+const DK_DEF: u8 = 1;
+const DK_THM: u8 = 2;
+
+// ---------------------------------------------------------------------------
+// Flat Arena + Environment + Parser State
+// ---------------------------------------------------------------------------
+
+pub frozen struct LeanKernel {
+    // Byte pool for Name.str segments
+    str_buf: [u8; 16384],
+    str_len: u32,
+
+    // Names (slot 0 is reserved for Name.anonymous)
+    name_kind: [u8; 512],
+    name_parent: [u32; 512],
+    name_data: [u32; 512],
+    name_len: [u32; 512],
+    name_hash: [u64; 512],
+    name_buckets: [u32; 1024],
+    name_count: u32,
+
+    // Universe Levels (slot 0 is reserved for Level.zero)
+    lvl_kind: [u8; 512],
+    lvl_a: [u32; 512],
+    lvl_b: [u32; 512],
+    lvl_hash: [u64; 512],
+    lvl_buckets: [u32; 1024],
+    lvl_count: u32,
+
+    // Flat pools for Const level arguments and Declaration universe params
+    lvl_list: [u32; 1024],
+    lvl_list_len: u32,
+    param_list: [u32; 512],
+    param_list_len: u32,
+
+    // Expressions (hash-consed)
+    expr_kind: [u8; 2048],
+    expr_bi: [u8; 2048],
+    expr_f0: [u32; 2048],
+    expr_f1: [u32; 2048],
+    expr_f2: [u32; 2048],
+    expr_f3: [u32; 2048],
+    expr_hash: [u64; 2048],
+    expr_buckets: [u32; 4096],
+    expr_count: u32,
+
+    // Environment declarations
+    decl_kind: [u8; 256],
+    decl_name: [u32; 256],
+    decl_type: [u32; 256],
+    decl_val: [u32; 256],
+    decl_param_off: [u32; 256],
+    decl_param_len: [u32; 256],
+    decl_buckets: [u32; 512],
+    decl_count: u32,
+
+    // Local typing context (for de Bruijn indices during inference/whnf)
+    ctx_type: [u32; 128],
+    ctx_val: [u32; 128],
+    ctx_has_val: [u8; 128],
+    ctx_len: u32,
+
+    // lean4export index translation maps
+    exp_names: [u32; 512],
+    exp_name_set: [u8; 512],
+    exp_lvls: [u32; 512],
+    exp_lvl_set: [u8; 512],
+    exp_exprs: [u32; 2048],
+    exp_expr_set: [u8; 2048],
+
+    // Status tracking
+    last_err: u32,
+    error_line: u32,
+    decls_checked: u32,
+}
+
+pub frozen struct KernelReport {
+    code: u32,
+    decls_checked: u32,
+    names_used: u32,
+    levels_used: u32,
+    exprs_used: u32,
+    str_bytes_used: u32,
+    arena_bytes_used: u32,
+    error_line: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Hashing helpers
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn mix64(x: u64) -> u64 {
+    var z: u64 = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+@no_recursion
+fn hash_bytes(in buf: [u8], off: usize, len: usize) -> u64 {
+    var h: u64 = 0xCBF29CE484222325;
+    var i: usize = 0;
+    while i < len {
+        h = (h ^ (buf[off + i] as u64)) * 0x100000001B3;
+        i = i + 1;
+    }
+    return mix64(h);
+}
+
+@no_recursion
+fn hash_name_non_str(kind: u8, parent: u32, data: u32) -> u64 {
+    var h: u64 = mix64((kind as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ mix64((data as u64) + 0x517CC1B727220A95);
+    return mix64(h);
+}
+
+@no_recursion
+fn hash_level(kind: u8, a: u32, b: u32) -> u64 {
+    var h: u64 = mix64((kind as u64) + 17);
+    h = h ^ mix64((a as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ mix64((b as u64) + 0x517CC1B727220A95);
+    return mix64(h);
+}
+
+@no_recursion
+fn hash_expr(kind: u8, bi: u8, f0: u32, f1: u32, f2: u32, f3: u32) -> u64 {
+    var h: u64 = mix64(((kind as u64) << 8) | (bi as u64) | 1);
+    h = h ^ mix64((f0 as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ mix64((f1 as u64) + 0x517CC1B727220A95);
+    h = h ^ mix64((f2 as u64) + 0xBF58476D1CE4E5B9);
+    h = h ^ mix64((f3 as u64) + 0x94D049BB133111EB);
+    return mix64(h);
+}
+
+@no_recursion
+fn str_buf_eq_src(in k: LeanKernel, a_off: usize, in b: [u8], b_off: usize, len: usize) -> bool {
+    var i: usize = 0;
+    while i < len {
+        if k.str_buf[a_off + i] != b[b_off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+@no_recursion
+fn fail_with(inout k: LeanKernel, code: u32) -> u32 {
+    if k.last_err == ERR_OK {
+        k.last_err = code;
+    }
+    return INVALID_ID;
+}
+
+// ---------------------------------------------------------------------------
+// Exported constants
+// ---------------------------------------------------------------------------
+
+@no_recursion
+export "C" fn l4k_err_ok() -> u32 { return ERR_OK; }
+@no_recursion
+export "C" fn l4k_err_parse() -> u32 { return ERR_PARSE_ERROR; }
+@no_recursion
+export "C" fn l4k_err_arena_full() -> u32 { return ERR_ARENA_FULL; }
+@no_recursion
+export "C" fn l4k_err_unknown_const() -> u32 { return ERR_UNKNOWN_CONST; }
+@no_recursion
+export "C" fn l4k_err_unbound_bvar() -> u32 { return ERR_UNBOUND_BVAR; }
+@no_recursion
+export "C" fn l4k_err_type_mismatch() -> u32 { return ERR_TYPE_MISMATCH; }
+@no_recursion
+export "C" fn l4k_err_not_a_sort() -> u32 { return ERR_NOT_A_SORT; }
+@no_recursion
+export "C" fn l4k_err_not_a_function() -> u32 { return ERR_NOT_A_FUNCTION; }
+@no_recursion
+export "C" fn l4k_err_level_mismatch() -> u32 { return ERR_LEVEL_MISMATCH; }
+@no_recursion
+export "C" fn l4k_err_unsupported() -> u32 { return ERR_UNSUPPORTED_CONSTRUCT; }
+
+// ---------------------------------------------------------------------------
+// Initialization & accounting
+// ---------------------------------------------------------------------------
+
+@no_recursion
+export "C" fn l4k_init(inout k: LeanKernel) {
+    k.str_len = 0;
+
+    var i: usize = 0;
+    while i < NAME_BUCKET_CAP {
+        k.name_buckets[i] = INVALID_ID;
+        k.lvl_buckets[i] = INVALID_ID;
+        i = i + 1;
+    }
+    i = 0;
+    while i < EXPR_BUCKET_CAP {
+        k.expr_buckets[i] = INVALID_ID;
+        i = i + 1;
+    }
+    i = 0;
+    while i < DECL_BUCKET_CAP {
+        k.decl_buckets[i] = INVALID_ID;
+        i = i + 1;
+    }
+    i = 0;
+    while i < NAME_CAP {
+        k.exp_name_set[i] = 0;
+        k.exp_lvl_set[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < EXPR_CAP {
+        k.exp_expr_set[i] = 0;
+        i = i + 1;
+    }
+
+    // Slot 0: Name.anonymous
+    k.name_kind[0] = NK_ANON;
+    k.name_parent[0] = 0;
+    k.name_data[0] = 0;
+    k.name_len[0] = 0;
+    k.name_hash[0] = hash_name_non_str(NK_ANON, 0, 0);
+    k.name_buckets[(k.name_hash[0] as usize) & NAME_BUCKET_MASK] = 0;
+    k.name_count = 1;
+    k.exp_names[0] = 0;
+    k.exp_name_set[0] = 1;
+
+    // Slot 0: Level.zero
+    k.lvl_kind[0] = LK_ZERO;
+    k.lvl_a[0] = 0;
+    k.lvl_b[0] = 0;
+    k.lvl_hash[0] = hash_level(LK_ZERO, 0, 0);
+    k.lvl_buckets[(k.lvl_hash[0] as usize) & LEVEL_BUCKET_MASK] = 0;
+    k.lvl_count = 1;
+    k.exp_lvls[0] = 0;
+    k.exp_lvl_set[0] = 1;
+
+    k.lvl_list_len = 0;
+    k.param_list_len = 0;
+    k.expr_count = 0;
+    k.decl_count = 0;
+    k.ctx_len = 0;
+    k.last_err = ERR_OK;
+    k.error_line = 0;
+    k.decls_checked = 0;
+}
+
+@no_recursion
+export "C" fn l4k_arena_bytes_used(in k: LeanKernel) -> u32 {
+    let str_b: u32 = k.str_len;
+    // Per Name: 1 (kind) + 4 (parent) + 4 (data) + 4 (len) + 8 (hash) = 21 bytes
+    let name_b: u32 = k.name_count * 21;
+    // Per Level: 1 (kind) + 4 (a) + 4 (b) + 8 (hash) = 17 bytes
+    let lvl_b: u32 = k.lvl_count * 17;
+    // Level list & param list: 4 bytes each
+    let list_b: u32 = (k.lvl_list_len + k.param_list_len) * 4;
+    // Per Expr: 1 (kind) + 1 (bi) + 16 (f0..f3) + 8 (hash) = 26 bytes
+    let expr_b: u32 = k.expr_count * 26;
+    // Per Decl: 1 (kind) + 20 (5 x u32) = 21 bytes
+    let decl_b: u32 = k.decl_count * 21;
+    return str_b + name_b + lvl_b + list_b + expr_b + decl_b;
+}
+
+@no_recursion
+fn make_report(in k: LeanKernel, code: u32) -> KernelReport {
+    var r: KernelReport = @zeroed();
+    r.code = code;
+    r.decls_checked = k.decls_checked;
+    r.names_used = k.name_count;
+    r.levels_used = k.lvl_count;
+    r.exprs_used = k.expr_count;
+    r.str_bytes_used = k.str_len;
+    r.arena_bytes_used = l4k_arena_bytes_used(in k);
+    r.error_line = k.error_line;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Name interning
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn mk_name_str(inout k: LeanKernel, parent: NameId, in src: [u8], off: usize, len: usize) -> NameId {
+    if parent >= k.name_count {
+        return fail_with(inout k, ERR_PARSE_ERROR);
+    }
+    var h: u64 = mix64((NK_STR as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ hash_bytes(in src, off, len);
+    h = mix64(h);
+
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            if (k.name_count as usize) >= NAME_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            if ((k.str_len as usize) + len) > STR_BUF_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            let soff: usize = k.str_len as usize;
+            var j: usize = 0;
+            while j < len {
+                k.str_buf[soff + j] = src[off + j];
+                j = j + 1;
+            }
+            k.str_len = k.str_len + (len as u32);
+            let nid: NameId = k.name_count;
+            let ni: usize = nid as usize;
+            k.name_kind[ni] = NK_STR;
+            k.name_parent[ni] = parent;
+            k.name_data[ni] = soff as u32;
+            k.name_len[ni] = len as u32;
+            k.name_hash[ni] = h;
+            k.name_buckets[idx] = nid;
+            k.name_count = nid + 1;
+            return nid;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_STR
+            && k.name_parent[si] == parent
+            && (k.name_len[si] as usize) == len
+            && str_buf_eq_src(in k, k.name_data[si] as usize, in src, off, len)
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return fail_with(inout k, ERR_ARENA_FULL);
+}
+
+@no_recursion
+fn mk_name_num(inout k: LeanKernel, parent: NameId, num: u32) -> NameId {
+    if parent >= k.name_count {
+        return fail_with(inout k, ERR_PARSE_ERROR);
+    }
+    let h: u64 = hash_name_non_str(NK_NUM, parent, num);
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            if (k.name_count as usize) >= NAME_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            let nid: NameId = k.name_count;
+            let ni: usize = nid as usize;
+            k.name_kind[ni] = NK_NUM;
+            k.name_parent[ni] = parent;
+            k.name_data[ni] = num;
+            k.name_len[ni] = 0;
+            k.name_hash[ni] = h;
+            k.name_buckets[idx] = nid;
+            k.name_count = nid + 1;
+            return nid;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_NUM
+            && k.name_parent[si] == parent
+            && k.name_data[si] == num
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return fail_with(inout k, ERR_ARENA_FULL);
+}
+
+// ---------------------------------------------------------------------------
+// Level interning, normalization, equality & ordering
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn mk_level(inout k: LeanKernel, kind: u8, a: u32, b: u32) -> LevelId {
+    if kind == LK_ZERO {
+        return 0;
+    }
+    let h: u64 = hash_level(kind, a, b);
+    let start: usize = (h as usize) & LEVEL_BUCKET_MASK;
+    var step: usize = 0;
+    while step < LEVEL_BUCKET_CAP {
+        let idx: usize = (start + step) & LEVEL_BUCKET_MASK;
+        let slot: u32 = k.lvl_buckets[idx];
+        if slot == INVALID_ID {
+            if (k.lvl_count as usize) >= LEVEL_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            let lid: LevelId = k.lvl_count;
+            let li: usize = lid as usize;
+            k.lvl_kind[li] = kind;
+            k.lvl_a[li] = a;
+            k.lvl_b[li] = b;
+            k.lvl_hash[li] = h;
+            k.lvl_buckets[idx] = lid;
+            k.lvl_count = lid + 1;
+            return lid;
+        }
+        let si: usize = slot as usize;
+        if k.lvl_kind[si] == kind && k.lvl_a[si] == a && k.lvl_b[si] == b {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return fail_with(inout k, ERR_ARENA_FULL);
+}
+
+@no_recursion
+fn level_is_explicit(in k: LeanKernel, l: LevelId) -> bool {
+    var cur: LevelId = l;
+    var steps: u32 = 0;
+    while steps < MAX_CHECK_DEPTH {
+        if cur >= k.lvl_count {
+            return false;
+        }
+        let kind: u8 = k.lvl_kind[cur as usize];
+        if kind == LK_ZERO {
+            return true;
+        }
+        if kind == LK_SUCC {
+            cur = k.lvl_a[cur as usize];
+        } else {
+            return false;
+        }
+        steps = steps + 1;
+    }
+    return false;
+}
+
+@no_recursion
+fn level_to_offset(in k: LeanKernel, l: LevelId) -> u32 {
+    var cur: LevelId = l;
+    var n: u32 = 0;
+    while n < MAX_CHECK_DEPTH && cur < k.lvl_count {
+        if k.lvl_kind[cur as usize] == LK_SUCC {
+            cur = k.lvl_a[cur as usize];
+            n = n + 1;
+        } else {
+            return n;
+        }
+    }
+    return n;
+}
+
+@no_recursion
+fn level_offset_base(in k: LeanKernel, l: LevelId) -> LevelId {
+    var cur: LevelId = l;
+    var n: u32 = 0;
+    while n < MAX_CHECK_DEPTH && cur < k.lvl_count {
+        if k.lvl_kind[cur as usize] == LK_SUCC {
+            cur = k.lvl_a[cur as usize];
+            n = n + 1;
+        } else {
+            return cur;
+        }
+    }
+    return cur;
+}
+
+fn level_norm_rec(inout k: LeanKernel, l: LevelId, depth: u32) -> LevelId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if l >= k.lvl_count {
+        return fail_with(inout k, ERR_LEVEL_MISMATCH);
+    }
+    let kind: u8 = k.lvl_kind[l as usize];
+    if kind == LK_ZERO || kind == LK_PARAM {
+        return l;
+    }
+    if kind == LK_SUCC {
+        let la: LevelId = k.lvl_a[l as usize];
+        let a: LevelId = level_norm_rec(inout k, la, depth + 1);
+        if a == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_level(inout k, LK_SUCC, a, 0);
+    }
+    if kind == LK_MAX {
+        let la: LevelId = k.lvl_a[l as usize];
+        let lb: LevelId = k.lvl_b[l as usize];
+        var a: LevelId = level_norm_rec(inout k, la, depth + 1);
+        var b: LevelId = level_norm_rec(inout k, lb, depth + 1);
+        if a == INVALID_ID || b == INVALID_ID {
+            return INVALID_ID;
+        }
+        if a == b {
+            return a;
+        }
+        if a == 0 {
+            return b;
+        }
+        if b == 0 {
+            return a;
+        }
+        if level_is_explicit(in k, a) && level_is_explicit(in k, b) {
+            if level_to_offset(in k, a) >= level_to_offset(in k, b) {
+                return a;
+            }
+            return b;
+        }
+        let ka: u8 = k.lvl_kind[a as usize];
+        let kb: u8 = k.lvl_kind[b as usize];
+        if ka == LK_SUCC && kb == LK_SUCC {
+            let pa: LevelId = k.lvl_a[a as usize];
+            let pb: LevelId = k.lvl_a[b as usize];
+            let sub: LevelId = mk_level(inout k, LK_MAX, pa, pb);
+            if sub == INVALID_ID {
+                return INVALID_ID;
+            }
+            let nsub: LevelId = level_norm_rec(inout k, sub, depth + 1);
+            if nsub == INVALID_ID {
+                return INVALID_ID;
+            }
+            return mk_level(inout k, LK_SUCC, nsub, 0);
+        }
+        // Same base with different offsets: max(u+n, u+m) = u+max(n,m)
+        if level_offset_base(in k, a) == level_offset_base(in k, b) {
+            if level_to_offset(in k, a) >= level_to_offset(in k, b) {
+                return a;
+            }
+            return b;
+        }
+        if a > b {
+            let tmp: LevelId = a;
+            a = b;
+            b = tmp;
+        }
+        return mk_level(inout k, LK_MAX, a, b);
+    }
+    if kind == LK_IMAX {
+        let la: LevelId = k.lvl_a[l as usize];
+        let lb: LevelId = k.lvl_b[l as usize];
+        let a: LevelId = level_norm_rec(inout k, la, depth + 1);
+        let b: LevelId = level_norm_rec(inout k, lb, depth + 1);
+        if a == INVALID_ID || b == INVALID_ID {
+            return INVALID_ID;
+        }
+        if b == 0 {
+            return 0;
+        }
+        if k.lvl_kind[b as usize] == LK_SUCC {
+            let m: LevelId = mk_level(inout k, LK_MAX, a, b);
+            if m == INVALID_ID {
+                return INVALID_ID;
+            }
+            return level_norm_rec(inout k, m, depth + 1);
+        }
+        if a == 0 {
+            return b;
+        }
+        if k.lvl_kind[a as usize] == LK_SUCC && k.lvl_a[a as usize] == 0 {
+            return b;
+        }
+        if a == b {
+            return a;
+        }
+        return mk_level(inout k, LK_IMAX, a, b);
+    }
+    return fail_with(inout k, ERR_LEVEL_MISMATCH);
+}
+
+fn level_is_geq_rec(inout k: LeanKernel, l1: LevelId, l2: LevelId, depth: u32) -> bool {
+    if depth > MAX_CHECK_DEPTH {
+        return false;
+    }
+    if l1 >= k.lvl_count || l2 >= k.lvl_count {
+        return false;
+    }
+    if l1 == l2 || l2 == 0 {
+        return true;
+    }
+    let k1: u8 = k.lvl_kind[l1 as usize];
+    let k2: u8 = k.lvl_kind[l2 as usize];
+    let l1a: LevelId = k.lvl_a[l1 as usize];
+    let l1b: LevelId = k.lvl_b[l1 as usize];
+    let l2a: LevelId = k.lvl_a[l2 as usize];
+    let l2b: LevelId = k.lvl_b[l2 as usize];
+    if k1 == LK_MAX {
+        if level_is_geq_rec(inout k, l1a, l2, depth + 1) {
+            return true;
+        }
+        return level_is_geq_rec(inout k, l1b, l2, depth + 1);
+    }
+    if k2 == LK_MAX {
+        return level_is_geq_rec(inout k, l1, l2a, depth + 1)
+            && level_is_geq_rec(inout k, l1, l2b, depth + 1);
+    }
+    if k2 == LK_IMAX {
+        return level_is_geq_rec(inout k, l1, l2a, depth + 1)
+            && level_is_geq_rec(inout k, l1, l2b, depth + 1);
+    }
+    if k1 == LK_IMAX {
+        return level_is_geq_rec(inout k, l1b, l2, depth + 1);
+    }
+    if k1 == LK_SUCC && k2 == LK_SUCC {
+        return level_is_geq_rec(inout k, l1a, l2a, depth + 1);
+    }
+    if k1 == LK_SUCC {
+        return level_is_geq_rec(inout k, l1a, l2, depth + 1);
+    }
+    if level_is_explicit(in k, l1) && level_is_explicit(in k, l2) {
+        return level_to_offset(in k, l1) >= level_to_offset(in k, l2);
+    }
+    return false;
+}
+
+@no_recursion
+export "C" fn l4k_level_normalize(inout k: LeanKernel, l: LevelId) -> LevelId {
+    return level_norm_rec(inout k, l, 0);
+}
+
+@no_recursion
+export "C" fn l4k_level_is_geq(inout k: LeanKernel, l1: LevelId, l2: LevelId) -> bool {
+    let n1: LevelId = level_norm_rec(inout k, l1, 0);
+    let n2: LevelId = level_norm_rec(inout k, l2, 0);
+    if n1 == INVALID_ID || n2 == INVALID_ID {
+        return false;
+    }
+    return level_is_geq_rec(inout k, n1, n2, 0);
+}
+
+@no_recursion
+export "C" fn l4k_level_is_eq(inout k: LeanKernel, l1: LevelId, l2: LevelId) -> bool {
+    let n1: LevelId = level_norm_rec(inout k, l1, 0);
+    let n2: LevelId = level_norm_rec(inout k, l2, 0);
+    if n1 == INVALID_ID || n2 == INVALID_ID {
+        return false;
+    }
+    if n1 == n2 {
+        return true;
+    }
+    return level_is_geq_rec(inout k, n1, n2, 0) && level_is_geq_rec(inout k, n2, n1, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Expr interning (hash-consed)
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn mk_expr(inout k: LeanKernel, kind: u8, bi: u8, f0: u32, f1: u32, f2: u32, f3: u32) -> ExprId {
+    let h: u64 = hash_expr(kind, bi, f0, f1, f2, f3);
+    let start: usize = (h as usize) & EXPR_BUCKET_MASK;
+    var step: usize = 0;
+    while step < EXPR_BUCKET_CAP {
+        let idx: usize = (start + step) & EXPR_BUCKET_MASK;
+        let slot: u32 = k.expr_buckets[idx];
+        if slot == INVALID_ID {
+            if (k.expr_count as usize) >= EXPR_CAP {
+                return fail_with(inout k, ERR_ARENA_FULL);
+            }
+            let eid: ExprId = k.expr_count;
+            let ei: usize = eid as usize;
+            k.expr_kind[ei] = kind;
+            k.expr_bi[ei] = bi;
+            k.expr_f0[ei] = f0;
+            k.expr_f1[ei] = f1;
+            k.expr_f2[ei] = f2;
+            k.expr_f3[ei] = f3;
+            k.expr_hash[ei] = h;
+            k.expr_buckets[idx] = eid;
+            k.expr_count = eid + 1;
+            return eid;
+        }
+        let si: usize = slot as usize;
+        if k.expr_kind[si] == kind
+            && k.expr_bi[si] == bi
+            && k.expr_f0[si] == f0
+            && k.expr_f1[si] == f1
+            && k.expr_f2[si] == f2
+            && k.expr_f3[si] == f3
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return fail_with(inout k, ERR_ARENA_FULL);
+}
+
+@no_recursion
+fn mk_bvar(inout k: LeanKernel, idx: u32) -> ExprId {
+    return mk_expr(inout k, EK_BVAR, 0, idx, 0, 0, 0);
+}
+
+@no_recursion
+fn mk_sort(inout k: LeanKernel, l: LevelId) -> ExprId {
+    let nl: LevelId = level_norm_rec(inout k, l, 0);
+    if nl == INVALID_ID {
+        return INVALID_ID;
+    }
+    return mk_expr(inout k, EK_SORT, 0, nl, 0, 0, 0);
+}
+
+@no_recursion
+fn mk_const(inout k: LeanKernel, name: NameId, lvl_off: u32, lvl_len: u32) -> ExprId {
+    return mk_expr(inout k, EK_CONST, 0, name, lvl_off, lvl_len, 0);
+}
+
+@no_recursion
+fn mk_app(inout k: LeanKernel, f: ExprId, a: ExprId) -> ExprId {
+    return mk_expr(inout k, EK_APP, 0, f, a, 0, 0);
+}
+
+@no_recursion
+fn mk_lam(inout k: LeanKernel, bi: u8, name: NameId, ty: ExprId, body: ExprId) -> ExprId {
+    return mk_expr(inout k, EK_LAM, bi, name, ty, body, 0);
+}
+
+@no_recursion
+fn mk_forall(inout k: LeanKernel, bi: u8, name: NameId, ty: ExprId, body: ExprId) -> ExprId {
+    return mk_expr(inout k, EK_FORALL, bi, name, ty, body, 0);
+}
+
+@no_recursion
+fn mk_let(inout k: LeanKernel, name: NameId, ty: ExprId, val: ExprId, body: ExprId) -> ExprId {
+    return mk_expr(inout k, EK_LET, 0, name, ty, val, body);
+}
+
+@no_recursion
+fn mk_lit_nat(inout k: LeanKernel, n: u32) -> ExprId {
+    return mk_expr(inout k, EK_LIT_NAT, 0, n, 0, 0, 0);
+}
+
+@no_recursion
+fn mk_proj(inout k: LeanKernel, type_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+    return mk_expr(inout k, EK_PROJ, 0, type_name, field_idx, struct_expr, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Environment lookup & registration
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn env_find_decl(in k: LeanKernel, name: NameId) -> DeclId {
+    let start: usize = (mix64((name as u64) + 1) as usize) & DECL_BUCKET_MASK;
+    var step: usize = 0;
+    while step < DECL_BUCKET_CAP {
+        let idx: usize = (start + step) & DECL_BUCKET_MASK;
+        let slot: u32 = k.decl_buckets[idx];
+        if slot == INVALID_ID {
+            return INVALID_ID;
+        }
+        if k.decl_name[slot as usize] == name {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return INVALID_ID;
+}
+
+@no_recursion
+fn env_add_decl(
+    inout k: LeanKernel,
+    kind: u8,
+    name: NameId,
+    ty: ExprId,
+    val: ExprId,
+    param_off: u32,
+    param_len: u32
+) -> DeclId {
+    if env_find_decl(in k, name) != INVALID_ID {
+        return fail_with(inout k, ERR_PARSE_ERROR);
+    }
+    if (k.decl_count as usize) >= DECL_CAP {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    let start: usize = (mix64((name as u64) + 1) as usize) & DECL_BUCKET_MASK;
+    var step: usize = 0;
+    while step < DECL_BUCKET_CAP {
+        let idx: usize = (start + step) & DECL_BUCKET_MASK;
+        if k.decl_buckets[idx] == INVALID_ID {
+            let did: DeclId = k.decl_count;
+            let di: usize = did as usize;
+            k.decl_kind[di] = kind;
+            k.decl_name[di] = name;
+            k.decl_type[di] = ty;
+            k.decl_val[di] = val;
+            k.decl_param_off[di] = param_off;
+            k.decl_param_len[di] = param_len;
+            k.decl_buckets[idx] = did;
+            k.decl_count = did + 1;
+            return did;
+        }
+        step = step + 1;
+    }
+    return fail_with(inout k, ERR_ARENA_FULL);
+}
+
+// ---------------------------------------------------------------------------
+// De Bruijn operations: shift, instantiate, abstract
+// ---------------------------------------------------------------------------
+
+fn shift_bvars_rec(inout k: LeanKernel, e: ExprId, cutoff: u32, delta: u32, depth: u32) -> ExprId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if e >= k.expr_count {
+        return fail_with(inout k, ERR_UNBOUND_BVAR);
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR {
+        let idx: u32 = k.expr_f0[ei];
+        if idx >= cutoff {
+            return mk_bvar(inout k, idx + delta);
+        }
+        return e;
+    }
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+        return e;
+    }
+    let f0: u32 = k.expr_f0[ei];
+    let f1: u32 = k.expr_f1[ei];
+    let f2: u32 = k.expr_f2[ei];
+    let f3: u32 = k.expr_f3[ei];
+    let bi: u8 = k.expr_bi[ei];
+    if kind == EK_APP {
+        let f: ExprId = shift_bvars_rec(inout k, f0, cutoff, delta, depth + 1);
+        let a: ExprId = shift_bvars_rec(inout k, f1, cutoff, delta, depth + 1);
+        if f == INVALID_ID || a == INVALID_ID {
+            return INVALID_ID;
+        }
+        if f == f0 && a == f1 {
+            return e;
+        }
+        return mk_app(inout k, f, a);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        let ty: ExprId = shift_bvars_rec(inout k, f1, cutoff, delta, depth + 1);
+        let body: ExprId = shift_bvars_rec(inout k, f2, cutoff + 1, delta, depth + 1);
+        if ty == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && body == f2 {
+            return e;
+        }
+        return mk_expr(inout k, kind, bi, f0, ty, body, 0);
+    }
+    if kind == EK_LET {
+        let ty: ExprId = shift_bvars_rec(inout k, f1, cutoff, delta, depth + 1);
+        let val: ExprId = shift_bvars_rec(inout k, f2, cutoff, delta, depth + 1);
+        let body: ExprId = shift_bvars_rec(inout k, f3, cutoff + 1, delta, depth + 1);
+        if ty == INVALID_ID || val == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && val == f2 && body == f3 {
+            return e;
+        }
+        return mk_let(inout k, f0, ty, val, body);
+    }
+    if kind == EK_PROJ {
+        let s: ExprId = shift_bvars_rec(inout k, f2, cutoff, delta, depth + 1);
+        if s == INVALID_ID {
+            return INVALID_ID;
+        }
+        if s == f2 {
+            return e;
+        }
+        return mk_proj(inout k, f0, f1, s);
+    }
+    return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
+}
+
+fn instantiate_rec(inout k: LeanKernel, e: ExprId, target: u32, subst: ExprId, depth: u32) -> ExprId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if e >= k.expr_count {
+        return fail_with(inout k, ERR_UNBOUND_BVAR);
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR {
+        let idx: u32 = k.expr_f0[ei];
+        if idx == target {
+            return shift_bvars_rec(inout k, subst, 0, target, depth + 1);
+        }
+        if idx > target {
+            return mk_bvar(inout k, idx - 1);
+        }
+        return e;
+    }
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+        return e;
+    }
+    let f0: u32 = k.expr_f0[ei];
+    let f1: u32 = k.expr_f1[ei];
+    let f2: u32 = k.expr_f2[ei];
+    let f3: u32 = k.expr_f3[ei];
+    let bi: u8 = k.expr_bi[ei];
+    if kind == EK_APP {
+        let f: ExprId = instantiate_rec(inout k, f0, target, subst, depth + 1);
+        let a: ExprId = instantiate_rec(inout k, f1, target, subst, depth + 1);
+        if f == INVALID_ID || a == INVALID_ID {
+            return INVALID_ID;
+        }
+        if f == f0 && a == f1 {
+            return e;
+        }
+        return mk_app(inout k, f, a);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        let ty: ExprId = instantiate_rec(inout k, f1, target, subst, depth + 1);
+        let body: ExprId = instantiate_rec(inout k, f2, target + 1, subst, depth + 1);
+        if ty == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && body == f2 {
+            return e;
+        }
+        return mk_expr(inout k, kind, bi, f0, ty, body, 0);
+    }
+    if kind == EK_LET {
+        let ty: ExprId = instantiate_rec(inout k, f1, target, subst, depth + 1);
+        let val: ExprId = instantiate_rec(inout k, f2, target, subst, depth + 1);
+        let body: ExprId = instantiate_rec(inout k, f3, target + 1, subst, depth + 1);
+        if ty == INVALID_ID || val == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && val == f2 && body == f3 {
+            return e;
+        }
+        return mk_let(inout k, f0, ty, val, body);
+    }
+    if kind == EK_PROJ {
+        let s: ExprId = instantiate_rec(inout k, f2, target, subst, depth + 1);
+        if s == INVALID_ID {
+            return INVALID_ID;
+        }
+        if s == f2 {
+            return e;
+        }
+        return mk_proj(inout k, f0, f1, s);
+    }
+    return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
+}
+
+// Abstract replaces occurrences of `var_idx` (a BVar at outer level `target`)
+// or binds `var_expr` (Const/BVar handle) to BVar(0) while shifting existing BVars >= target.
+fn abstract_rec(inout k: LeanKernel, e: ExprId, var_expr: ExprId, target: u32, depth: u32) -> ExprId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if e >= k.expr_count {
+        return fail_with(inout k, ERR_UNBOUND_BVAR);
+    }
+    if e == var_expr {
+        return mk_bvar(inout k, target);
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR {
+        let idx: u32 = k.expr_f0[ei];
+        if idx >= target {
+            return mk_bvar(inout k, idx + 1);
+        }
+        return e;
+    }
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+        return e;
+    }
+    let f0: u32 = k.expr_f0[ei];
+    let f1: u32 = k.expr_f1[ei];
+    let f2: u32 = k.expr_f2[ei];
+    let f3: u32 = k.expr_f3[ei];
+    let bi: u8 = k.expr_bi[ei];
+    if kind == EK_APP {
+        let f: ExprId = abstract_rec(inout k, f0, var_expr, target, depth + 1);
+        let a: ExprId = abstract_rec(inout k, f1, var_expr, target, depth + 1);
+        if f == INVALID_ID || a == INVALID_ID {
+            return INVALID_ID;
+        }
+        if f == f0 && a == f1 {
+            return e;
+        }
+        return mk_app(inout k, f, a);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        let ty: ExprId = abstract_rec(inout k, f1, var_expr, target, depth + 1);
+        let body: ExprId = abstract_rec(inout k, f2, var_expr, target + 1, depth + 1);
+        if ty == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && body == f2 {
+            return e;
+        }
+        return mk_expr(inout k, kind, bi, f0, ty, body, 0);
+    }
+    if kind == EK_LET {
+        let ty: ExprId = abstract_rec(inout k, f1, var_expr, target, depth + 1);
+        let val: ExprId = abstract_rec(inout k, f2, var_expr, target, depth + 1);
+        let body: ExprId = abstract_rec(inout k, f3, var_expr, target + 1, depth + 1);
+        if ty == INVALID_ID || val == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && val == f2 && body == f3 {
+            return e;
+        }
+        return mk_let(inout k, f0, ty, val, body);
+    }
+    if kind == EK_PROJ {
+        let s: ExprId = abstract_rec(inout k, f2, var_expr, target, depth + 1);
+        if s == INVALID_ID {
+            return INVALID_ID;
+        }
+        if s == f2 {
+            return e;
+        }
+        return mk_proj(inout k, f0, f1, s);
+    }
+    return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
+}
+
+@no_recursion
+export "C" fn l4k_instantiate(inout k: LeanKernel, body: ExprId, arg: ExprId) -> ExprId {
+    return instantiate_rec(inout k, body, 0, arg, 0);
+}
+
+@no_recursion
+export "C" fn l4k_abstract(inout k: LeanKernel, e: ExprId, var_expr: ExprId) -> ExprId {
+    return abstract_rec(inout k, e, var_expr, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Universe level parameter substitution
+// ---------------------------------------------------------------------------
+
+fn subst_level_rec(
+    inout k: LeanKernel,
+    l: LevelId,
+    param_off: u32,
+    param_len: u32,
+    arg_off: u32,
+    depth: u32
+) -> LevelId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if l >= k.lvl_count {
+        return fail_with(inout k, ERR_LEVEL_MISMATCH);
+    }
+    let li: usize = l as usize;
+    let kind: u8 = k.lvl_kind[li];
+    if kind == LK_ZERO {
+        return 0;
+    }
+    if kind == LK_PARAM {
+        let pname: NameId = k.lvl_a[li];
+        var i: u32 = 0;
+        while i < param_len {
+            if k.param_list[(param_off + i) as usize] == pname {
+                return k.lvl_list[(arg_off + i) as usize];
+            }
+            i = i + 1;
+        }
+        return l;
+    }
+    if kind == LK_SUCC {
+        let la: LevelId = k.lvl_a[li];
+        let a: LevelId = subst_level_rec(inout k, la, param_off, param_len, arg_off, depth + 1);
+        if a == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_level(inout k, LK_SUCC, a, 0);
+    }
+    if kind == LK_MAX || kind == LK_IMAX {
+        let la: LevelId = k.lvl_a[li];
+        let lb: LevelId = k.lvl_b[li];
+        let a: LevelId = subst_level_rec(inout k, la, param_off, param_len, arg_off, depth + 1);
+        let b: LevelId = subst_level_rec(inout k, lb, param_off, param_len, arg_off, depth + 1);
+        if a == INVALID_ID || b == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_level(inout k, kind, a, b);
+    }
+    return fail_with(inout k, ERR_LEVEL_MISMATCH);
+}
+
+fn subst_expr_levels_rec(
+    inout k: LeanKernel,
+    e: ExprId,
+    param_off: u32,
+    param_len: u32,
+    arg_off: u32,
+    depth: u32
+) -> ExprId {
+    if param_len == 0 {
+        return e;
+    }
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if e >= k.expr_count {
+        return fail_with(inout k, ERR_UNBOUND_BVAR);
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR || kind == EK_LIT_NAT {
+        return e;
+    }
+    let f0: u32 = k.expr_f0[ei];
+    let f1: u32 = k.expr_f1[ei];
+    let f2: u32 = k.expr_f2[ei];
+    let f3: u32 = k.expr_f3[ei];
+    let bi: u8 = k.expr_bi[ei];
+    if kind == EK_SORT {
+        let nl: LevelId = subst_level_rec(inout k, f0, param_off, param_len, arg_off, depth + 1);
+        if nl == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_sort(inout k, nl);
+    }
+    if kind == EK_CONST {
+        let loff: u32 = k.expr_f1[ei];
+        let llen: u32 = k.expr_f2[ei];
+        if llen == 0 {
+            return e;
+        }
+        if ((k.lvl_list_len as usize) + (llen as usize)) > LEVEL_LIST_CAP {
+            return fail_with(inout k, ERR_ARENA_FULL);
+        }
+        let new_off: u32 = k.lvl_list_len;
+        k.lvl_list_len = k.lvl_list_len + llen;
+        var i: u32 = 0;
+        while i < llen {
+            let old_l: LevelId = k.lvl_list[(loff + i) as usize];
+            let new_l: LevelId = subst_level_rec(inout k, old_l, param_off, param_len, arg_off, depth + 1);
+            if new_l == INVALID_ID {
+                return INVALID_ID;
+            }
+            let nnl: LevelId = level_norm_rec(inout k, new_l, depth + 1);
+            if nnl == INVALID_ID {
+                return INVALID_ID;
+            }
+            k.lvl_list[(new_off + i) as usize] = nnl;
+            i = i + 1;
+        }
+        return mk_const(inout k, f0, new_off, llen);
+    }
+    if kind == EK_APP {
+        let f: ExprId = subst_expr_levels_rec(inout k, f0, param_off, param_len, arg_off, depth + 1);
+        let a: ExprId = subst_expr_levels_rec(inout k, f1, param_off, param_len, arg_off, depth + 1);
+        if f == INVALID_ID || a == INVALID_ID {
+            return INVALID_ID;
+        }
+        if f == f0 && a == f1 {
+            return e;
+        }
+        return mk_app(inout k, f, a);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        let ty: ExprId = subst_expr_levels_rec(inout k, f1, param_off, param_len, arg_off, depth + 1);
+        let body: ExprId = subst_expr_levels_rec(inout k, f2, param_off, param_len, arg_off, depth + 1);
+        if ty == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && body == f2 {
+            return e;
+        }
+        return mk_expr(inout k, kind, bi, f0, ty, body, 0);
+    }
+    if kind == EK_LET {
+        let ty: ExprId = subst_expr_levels_rec(inout k, f1, param_off, param_len, arg_off, depth + 1);
+        let val: ExprId = subst_expr_levels_rec(inout k, f2, param_off, param_len, arg_off, depth + 1);
+        let body: ExprId = subst_expr_levels_rec(inout k, f3, param_off, param_len, arg_off, depth + 1);
+        if ty == INVALID_ID || val == INVALID_ID || body == INVALID_ID {
+            return INVALID_ID;
+        }
+        if ty == f1 && val == f2 && body == f3 {
+            return e;
+        }
+        return mk_let(inout k, f0, ty, val, body);
+    }
+    if kind == EK_PROJ {
+        let s: ExprId = subst_expr_levels_rec(inout k, f2, param_off, param_len, arg_off, depth + 1);
+        if s == INVALID_ID {
+            return INVALID_ID;
+        }
+        if s == f2 {
+            return e;
+        }
+        return mk_proj(inout k, f0, f1, s);
+    }
+    return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
+}
+
+// ---------------------------------------------------------------------------
+// WHNF reduction (beta, zeta, delta)
+// ---------------------------------------------------------------------------
+
+fn whnf_rec(inout k: LeanKernel, e_in: ExprId, depth: u32) -> ExprId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    var cur: ExprId = e_in;
+    var steps: u32 = 0;
+    while steps < MAX_WHNF_STEPS {
+        if cur >= k.expr_count {
+            return fail_with(inout k, ERR_UNBOUND_BVAR);
+        }
+        let ei: usize = cur as usize;
+        let kind: u8 = k.expr_kind[ei];
+        if kind == EK_LET {
+            // zeta-reduction: let x : T := v in b  -->  b[0 := v]
+            let let_body: ExprId = k.expr_f3[ei];
+            let let_val: ExprId = k.expr_f2[ei];
+            let next: ExprId = instantiate_rec(inout k, let_body, 0, let_val, depth + 1);
+            if next == INVALID_ID {
+                return INVALID_ID;
+            }
+            cur = next;
+            steps = steps + 1;
+        } else if kind == EK_APP {
+            let fn_e: ExprId = k.expr_f0[ei];
+            let arg_e: ExprId = k.expr_f1[ei];
+            let wfn: ExprId = whnf_rec(inout k, fn_e, depth + 1);
+            if wfn == INVALID_ID {
+                return INVALID_ID;
+            }
+            if k.expr_kind[wfn as usize] == EK_LAM {
+                // beta-reduction: (fun x => body) arg  -->  body[0 := arg]
+                let lam_body: ExprId = k.expr_f2[wfn as usize];
+                let next: ExprId = instantiate_rec(inout k, lam_body, 0, arg_e, depth + 1);
+                if next == INVALID_ID {
+                    return INVALID_ID;
+                }
+                cur = next;
+                steps = steps + 1;
+            } else {
+                if wfn == fn_e {
+                    return cur;
+                }
+                return mk_app(inout k, wfn, arg_e);
+            }
+        } else if kind == EK_CONST {
+            // delta-reduction for defs (and theorems during def-eq / whnf)
+            let did: DeclId = env_find_decl(in k, k.expr_f0[ei]);
+            if did == INVALID_ID {
+                return cur;
+            }
+            let di: usize = did as usize;
+            if k.decl_kind[di] == DK_AXIOM {
+                return cur;
+            }
+            if k.expr_f2[ei] != k.decl_param_len[di] {
+                return fail_with(inout k, ERR_LEVEL_MISMATCH);
+            }
+            let d_val: ExprId = k.decl_val[di];
+            let d_poff: u32 = k.decl_param_off[di];
+            let d_plen: u32 = k.decl_param_len[di];
+            let e_loff: u32 = k.expr_f1[ei];
+            let unfolded: ExprId = subst_expr_levels_rec(
+                inout k,
+                d_val,
+                d_poff,
+                d_plen,
+                e_loff,
+                depth + 1
+            );
+            if unfolded == INVALID_ID {
+                return INVALID_ID;
+            }
+            cur = unfolded;
+            steps = steps + 1;
+        } else if kind == EK_BVAR {
+            let bidx: u32 = k.expr_f0[ei];
+            if bidx >= k.ctx_len {
+                return cur;
+            }
+            let cslot: usize = (k.ctx_len - 1 - bidx) as usize;
+            if k.ctx_has_val[cslot] != 0 {
+                // Shift context value into the current de Bruijn scope
+                let cval: ExprId = k.ctx_val[cslot];
+                let shifted: ExprId = shift_bvars_rec(inout k, cval, 0, bidx + 1, depth + 1);
+                if shifted == INVALID_ID {
+                    return INVALID_ID;
+                }
+                cur = shifted;
+                steps = steps + 1;
+            } else {
+                return cur;
+            }
+        } else {
+            return cur;
+        }
+    }
+    return cur;
+}
+
+@no_recursion
+export "C" fn l4k_whnf(inout k: LeanKernel, e: ExprId) -> ExprId {
+    return whnf_rec(inout k, e, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Type inference & Definitional Equality (with Prop proof irrelevance)
+// ---------------------------------------------------------------------------
+
+fn ctx_push(inout k: LeanKernel, ty: ExprId, has_val: u8, val: ExprId) -> bool {
+    if (k.ctx_len as usize) >= CTX_CAP {
+        let _: u32 = fail_with(inout k, ERR_ARENA_FULL);
+        return false;
+    }
+    let slot: usize = k.ctx_len as usize;
+    k.ctx_type[slot] = ty;
+    k.ctx_has_val[slot] = has_val;
+    k.ctx_val[slot] = val;
+    k.ctx_len = k.ctx_len + 1;
+    return true;
+}
+
+@no_recursion
+fn ctx_pop(inout k: LeanKernel) {
+    if k.ctx_len > 0 {
+        k.ctx_len = k.ctx_len - 1;
+    }
+}
+
+fn ensure_sort(inout k: LeanKernel, e: ExprId, depth: u32) -> LevelId {
+    let w: ExprId = whnf_rec(inout k, e, depth + 1);
+    if w == INVALID_ID {
+        return INVALID_ID;
+    }
+    if k.expr_kind[w as usize] != EK_SORT {
+        return fail_with(inout k, ERR_NOT_A_SORT);
+    }
+    return k.expr_f0[w as usize];
+}
+
+fn infer_type_rec(inout k: LeanKernel, e: ExprId, depth: u32) -> ExprId {
+    if depth > MAX_CHECK_DEPTH {
+        return fail_with(inout k, ERR_ARENA_FULL);
+    }
+    if e >= k.expr_count {
+        return fail_with(inout k, ERR_UNBOUND_BVAR);
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+
+    if kind == EK_BVAR {
+        let bidx: u32 = k.expr_f0[ei];
+        if bidx >= k.ctx_len {
+            return fail_with(inout k, ERR_UNBOUND_BVAR);
+        }
+        let cslot: usize = (k.ctx_len - 1 - bidx) as usize;
+        let cty: ExprId = k.ctx_type[cslot];
+        return shift_bvars_rec(inout k, cty, 0, bidx + 1, depth + 1);
+    }
+
+    if kind == EK_SORT {
+        // Sort u : Sort (u + 1)
+        let s_lvl: LevelId = k.expr_f0[ei];
+        let u1: LevelId = mk_level(inout k, LK_SUCC, s_lvl, 0);
+        if u1 == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_sort(inout k, u1);
+    }
+
+    if kind == EK_CONST {
+        let did: DeclId = env_find_decl(in k, k.expr_f0[ei]);
+        if did == INVALID_ID {
+            return fail_with(inout k, ERR_UNKNOWN_CONST);
+        }
+        let di: usize = did as usize;
+        if k.expr_f2[ei] != k.decl_param_len[di] {
+            return fail_with(inout k, ERR_LEVEL_MISMATCH);
+        }
+        let d_ty: ExprId = k.decl_type[di];
+        let d_poff: u32 = k.decl_param_off[di];
+        let d_plen: u32 = k.decl_param_len[di];
+        let e_loff: u32 = k.expr_f1[ei];
+        return subst_expr_levels_rec(
+            inout k,
+            d_ty,
+            d_poff,
+            d_plen,
+            e_loff,
+            depth + 1
+        );
+    }
+
+    if kind == EK_APP {
+        let app_fn: ExprId = k.expr_f0[ei];
+        let app_arg: ExprId = k.expr_f1[ei];
+        let fn_ty: ExprId = infer_type_rec(inout k, app_fn, depth + 1);
+        if fn_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let wfn_ty: ExprId = whnf_rec(inout k, fn_ty, depth + 1);
+        if wfn_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        if k.expr_kind[wfn_ty as usize] != EK_FORALL {
+            return fail_with(inout k, ERR_NOT_A_FUNCTION);
+        }
+        let dom_ty: ExprId = k.expr_f1[wfn_ty as usize];
+        let body_ty: ExprId = k.expr_f2[wfn_ty as usize];
+        let arg_ty: ExprId = infer_type_rec(inout k, app_arg, depth + 1);
+        if arg_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        if !is_def_eq_rec(inout k, arg_ty, dom_ty, depth + 1) {
+            return fail_with(inout k, ERR_TYPE_MISMATCH);
+        }
+        return instantiate_rec(inout k, body_ty, 0, app_arg, depth + 1);
+    }
+
+    if kind == EK_LAM {
+        let lam_bi: u8 = k.expr_bi[ei];
+        let lam_name: NameId = k.expr_f0[ei];
+        let dom_ty: ExprId = k.expr_f1[ei];
+        let lam_body: ExprId = k.expr_f2[ei];
+        let dom_sort_ty: ExprId = infer_type_rec(inout k, dom_ty, depth + 1);
+        if dom_sort_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let dom_lvl: LevelId = ensure_sort(inout k, dom_sort_ty, depth + 1);
+        if dom_lvl == INVALID_ID {
+            return INVALID_ID;
+        }
+        if !ctx_push(inout k, dom_ty, 0, 0) {
+            return INVALID_ID;
+        }
+        let body_ty: ExprId = infer_type_rec(inout k, lam_body, depth + 1);
+        ctx_pop(inout k);
+        if body_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_forall(inout k, lam_bi, lam_name, dom_ty, body_ty);
+    }
+
+    if kind == EK_FORALL {
+        let dom_ty: ExprId = k.expr_f1[ei];
+        let body_e: ExprId = k.expr_f2[ei];
+        let dom_sort_ty: ExprId = infer_type_rec(inout k, dom_ty, depth + 1);
+        if dom_sort_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let l1: LevelId = ensure_sort(inout k, dom_sort_ty, depth + 1);
+        if l1 == INVALID_ID {
+            return INVALID_ID;
+        }
+        if !ctx_push(inout k, dom_ty, 0, 0) {
+            return INVALID_ID;
+        }
+        let body_sort_ty: ExprId = infer_type_rec(inout k, body_e, depth + 1);
+        ctx_pop(inout k);
+        if body_sort_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let l2: LevelId = ensure_sort(inout k, body_sort_ty, depth + 1);
+        if l2 == INVALID_ID {
+            return INVALID_ID;
+        }
+        let im: LevelId = mk_level(inout k, LK_IMAX, l1, l2);
+        if im == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_sort(inout k, im);
+    }
+
+    if kind == EK_LET {
+        let ty: ExprId = k.expr_f1[ei];
+        let val: ExprId = k.expr_f2[ei];
+        let body: ExprId = k.expr_f3[ei];
+        let ty_sort_ty: ExprId = infer_type_rec(inout k, ty, depth + 1);
+        if ty_sort_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let ty_lvl: LevelId = ensure_sort(inout k, ty_sort_ty, depth + 1);
+        if ty_lvl == INVALID_ID {
+            return INVALID_ID;
+        }
+        let val_ty: ExprId = infer_type_rec(inout k, val, depth + 1);
+        if val_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        if !is_def_eq_rec(inout k, val_ty, ty, depth + 1) {
+            return fail_with(inout k, ERR_TYPE_MISMATCH);
+        }
+        if !ctx_push(inout k, ty, 1, val) {
+            return INVALID_ID;
+        }
+        let body_ty: ExprId = infer_type_rec(inout k, body, depth + 1);
+        ctx_pop(inout k);
+        if body_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        return instantiate_rec(inout k, body_ty, 0, val, depth + 1);
+    }
+
+    // LitNat and Proj are represented in the IR but fail closed in M0
+    // until inductive/Nat environment support is added in M1.
+    return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
+}
+
+fn is_prop_type(inout k: LeanKernel, e: ExprId, depth: u32) -> bool {
+    let saved_err: u32 = k.last_err;
+    let ty: ExprId = infer_type_rec(inout k, e, depth + 1);
+    if ty == INVALID_ID {
+        k.last_err = saved_err;
+        return false;
+    }
+    let w: ExprId = whnf_rec(inout k, ty, depth + 1);
+    if w == INVALID_ID {
+        k.last_err = saved_err;
+        return false;
+    }
+    if k.expr_kind[w as usize] != EK_SORT {
+        k.last_err = saved_err;
+        return false;
+    }
+    let wl: LevelId = k.expr_f0[w as usize];
+    let nl: LevelId = level_norm_rec(inout k, wl, depth + 1);
+    k.last_err = saved_err;
+    return nl == 0;
+}
+
+fn const_levels_eq(inout k: LeanKernel, e1: ExprId, e2: ExprId, depth: u32) -> bool {
+    let i1: usize = e1 as usize;
+    let i2: usize = e2 as usize;
+    if k.expr_f0[i1] != k.expr_f0[i2] {
+        return false;
+    }
+    let len1: u32 = k.expr_f2[i1];
+    let len2: u32 = k.expr_f2[i2];
+    if len1 != len2 {
+        return false;
+    }
+    let off1: u32 = k.expr_f1[i1];
+    let off2: u32 = k.expr_f1[i2];
+    var i: u32 = 0;
+    while i < len1 {
+        let r1: LevelId = k.lvl_list[(off1 + i) as usize];
+        let r2: LevelId = k.lvl_list[(off2 + i) as usize];
+        let l1: LevelId = level_norm_rec(inout k, r1, depth + 1);
+        let l2: LevelId = level_norm_rec(inout k, r2, depth + 1);
+        if l1 == INVALID_ID || l2 == INVALID_ID {
+            return false;
+        }
+        if l1 != l2 {
+            if !level_is_geq_rec(inout k, l1, l2, depth + 1)
+                || !level_is_geq_rec(inout k, l2, l1, depth + 1)
+            {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn is_def_eq_structural(inout k: LeanKernel, t: ExprId, s: ExprId, depth: u32) -> bool {
+    if t == s {
+        return true;
+    }
+    if t >= k.expr_count || s >= k.expr_count {
+        return false;
+    }
+    let ti: usize = t as usize;
+    let si: usize = s as usize;
+    let kt: u8 = k.expr_kind[ti];
+    let ks: u8 = k.expr_kind[si];
+    if kt != ks {
+        return false;
+    }
+    if kt == EK_BVAR {
+        return k.expr_f0[ti] == k.expr_f0[si];
+    }
+    let tf0: u32 = k.expr_f0[ti];
+    let tf1: u32 = k.expr_f1[ti];
+    let tf2: u32 = k.expr_f2[ti];
+    let tf3: u32 = k.expr_f3[ti];
+    let sf0: u32 = k.expr_f0[si];
+    let sf1: u32 = k.expr_f1[si];
+    let sf2: u32 = k.expr_f2[si];
+    let sf3: u32 = k.expr_f3[si];
+    if kt == EK_SORT {
+        let l1: LevelId = level_norm_rec(inout k, tf0, depth + 1);
+        let l2: LevelId = level_norm_rec(inout k, sf0, depth + 1);
+        if l1 == INVALID_ID || l2 == INVALID_ID {
+            return false;
+        }
+        if l1 == l2 {
+            return true;
+        }
+        return level_is_geq_rec(inout k, l1, l2, depth + 1)
+            && level_is_geq_rec(inout k, l2, l1, depth + 1);
+    }
+    if kt == EK_CONST {
+        return const_levels_eq(inout k, t, s, depth + 1);
+    }
+    if kt == EK_APP {
+        return is_def_eq_rec(inout k, tf0, sf0, depth + 1)
+            && is_def_eq_rec(inout k, tf1, sf1, depth + 1);
+    }
+    if kt == EK_LAM || kt == EK_FORALL {
+        if !is_def_eq_rec(inout k, tf1, sf1, depth + 1) {
+            return false;
+        }
+        if !ctx_push(inout k, tf1, 0, 0) {
+            return false;
+        }
+        let ok: bool = is_def_eq_rec(inout k, tf2, sf2, depth + 1);
+        ctx_pop(inout k);
+        return ok;
+    }
+    if kt == EK_LET {
+        if !is_def_eq_rec(inout k, tf1, sf1, depth + 1) {
+            return false;
+        }
+        if !is_def_eq_rec(inout k, tf2, sf2, depth + 1) {
+            return false;
+        }
+        if !ctx_push(inout k, tf1, 1, tf2) {
+            return false;
+        }
+        let ok: bool = is_def_eq_rec(inout k, tf3, sf3, depth + 1);
+        ctx_pop(inout k);
+        return ok;
+    }
+    if kt == EK_LIT_NAT {
+        return k.expr_f0[ti] == k.expr_f0[si];
+    }
+    return false;
+}
+
+fn is_def_eq_rec(inout k: LeanKernel, t_in: ExprId, s_in: ExprId, depth: u32) -> bool {
+    if depth > MAX_CHECK_DEPTH {
+        let _: u32 = fail_with(inout k, ERR_ARENA_FULL);
+        return false;
+    }
+    if t_in == s_in {
+        return true;
+    }
+    // 1. Structural fast path before WHNF unfolding
+    if is_def_eq_structural(inout k, t_in, s_in, depth + 1) {
+        return true;
+    }
+    // 2. Prop proof-irrelevance hook: if t : P, s : P, and P : Prop, then t == s
+    let saved_err: u32 = k.last_err;
+    let ty_t: ExprId = infer_type_rec(inout k, t_in, depth + 1);
+    let ty_s: ExprId = infer_type_rec(inout k, s_in, depth + 1);
+    k.last_err = saved_err;
+    if ty_t != INVALID_ID && ty_s != INVALID_ID {
+        if is_prop_type(inout k, ty_t, depth + 1) {
+            if is_def_eq_structural(inout k, ty_t, ty_s, depth + 1) {
+                return true;
+            }
+        }
+    }
+    // 3. Reduce both sides to WHNF (beta, zeta, delta)
+    let wt: ExprId = whnf_rec(inout k, t_in, depth + 1);
+    let ws: ExprId = whnf_rec(inout k, s_in, depth + 1);
+    if wt == INVALID_ID || ws == INVALID_ID {
+        return false;
+    }
+    if wt == ws {
+        return true;
+    }
+    if is_def_eq_structural(inout k, wt, ws, depth + 1) {
+        return true;
+    }
+    // 4. Re-check Prop proof irrelevance on WHNF types
+    if ty_t != INVALID_ID && ty_s != INVALID_ID {
+        if is_prop_type(inout k, ty_t, depth + 1) {
+            let wty_t: ExprId = whnf_rec(inout k, ty_t, depth + 1);
+            let wty_s: ExprId = whnf_rec(inout k, ty_s, depth + 1);
+            if wty_t != INVALID_ID && wty_s != INVALID_ID {
+                if is_def_eq_structural(inout k, wty_t, wty_s, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+@no_recursion
+export "C" fn l4k_infer_type(inout k: LeanKernel, e: ExprId) -> ExprId {
+    k.ctx_len = 0;
+    return infer_type_rec(inout k, e, 0);
+}
+
+@no_recursion
+export "C" fn l4k_is_def_eq(inout k: LeanKernel, t: ExprId, s: ExprId) -> bool {
+    k.ctx_len = 0;
+    return is_def_eq_rec(inout k, t, s, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Declaration checking
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn check_decl(
+    inout k: LeanKernel,
+    kind: u8,
+    name: NameId,
+    ty: ExprId,
+    val: ExprId,
+    param_off: u32,
+    param_len: u32
+) -> u32 {
+    k.ctx_len = 0;
+    // Declaration type must be a valid Sort
+    let ty_of_ty: ExprId = infer_type_rec(inout k, ty, 0);
+    if ty_of_ty == INVALID_ID {
+        return k.last_err;
+    }
+    let ty_lvl: LevelId = ensure_sort(inout k, ty_of_ty, 0);
+    if ty_lvl == INVALID_ID {
+        return k.last_err;
+    }
+
+    if kind == DK_DEF || kind == DK_THM {
+        let val_ty: ExprId = infer_type_rec(inout k, val, 0);
+        if val_ty == INVALID_ID {
+            return k.last_err;
+        }
+        if !is_def_eq_rec(inout k, val_ty, ty, 0) {
+            return ERR_TYPE_MISMATCH;
+        }
+        // Theorems must live in Prop (Sort 0)
+        if kind == DK_THM {
+            let nl: LevelId = level_norm_rec(inout k, ty_lvl, 0);
+            if nl != 0 {
+                return ERR_LEVEL_MISMATCH;
+            }
+        }
+    }
+
+    let did: DeclId = env_add_decl(inout k, kind, name, ty, val, param_off, param_len);
+    if did == INVALID_ID {
+        return k.last_err;
+    }
+    k.decls_checked = k.decls_checked + 1;
+    return ERR_OK;
+}
+
+// ---------------------------------------------------------------------------
+// lean4export flat line-protocol parser
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn is_ws(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 13;
+}
+
+@no_recursion
+fn parse_u32_tok(in buf: [u8], off: usize, len: usize, inout out_val: u32) -> bool {
+    if len == 0 {
+        return false;
+    }
+    var val: u64 = 0;
+    var i: usize = 0;
+    while i < len {
+        let c: u8 = buf[off + i];
+        if c < 48 || c > 57 {
+            return false;
+        }
+        val = val * 10 + ((c - 48) as u64);
+        if val > 0xFFFFFFFF {
+            return false;
+        }
+        i = i + 1;
+    }
+    out_val = val as u32;
+    return true;
+}
+
+@no_recursion
+fn tok_eq2(in buf: [u8], off: usize, len: usize, c0: u8, c1: u8) -> bool {
+    return len == 2 && buf[off] == c0 && buf[off + 1] == c1;
+}
+
+@no_recursion
+fn tok_eq3(in buf: [u8], off: usize, len: usize, c0: u8, c1: u8, c2: u8) -> bool {
+    return len == 3 && buf[off] == c0 && buf[off + 1] == c1 && buf[off + 2] == c2;
+}
+
+@no_recursion
+fn tok_eq4(in buf: [u8], off: usize, len: usize, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    return len == 4
+        && buf[off] == c0
+        && buf[off + 1] == c1
+        && buf[off + 2] == c2
+        && buf[off + 3] == c3;
+}
+
+@no_recursion
+fn parse_binder_info(in buf: [u8], off: usize, len: usize, inout out_bi: u8) -> bool {
+    // "#BD" = default, "#BI" = implicit, "#BS" = strictImplicit, "#BC" = instImplicit
+    if tok_eq3(in buf, off, len, 35, 66, 68) {
+        out_bi = BI_DEFAULT;
+        return true;
+    }
+    if tok_eq3(in buf, off, len, 35, 66, 73) {
+        out_bi = BI_IMPLICIT;
+        return true;
+    }
+    if tok_eq3(in buf, off, len, 35, 66, 83) {
+        out_bi = BI_STRICT_IMPLICIT;
+        return true;
+    }
+    if tok_eq3(in buf, off, len, 35, 66, 67) {
+        out_bi = BI_INST_IMPLICIT;
+        return true;
+    }
+    return false;
+}
+
+@no_recursion
+fn lookup_exp_name(in k: LeanKernel, idx: u32) -> NameId {
+    if (idx as usize) >= NAME_CAP {
+        return INVALID_ID;
+    }
+    if k.exp_name_set[idx as usize] == 0 {
+        return INVALID_ID;
+    }
+    return k.exp_names[idx as usize];
+}
+
+@no_recursion
+fn lookup_exp_lvl(in k: LeanKernel, idx: u32) -> LevelId {
+    if (idx as usize) >= LEVEL_CAP {
+        return INVALID_ID;
+    }
+    if k.exp_lvl_set[idx as usize] == 0 {
+        return INVALID_ID;
+    }
+    return k.exp_lvls[idx as usize];
+}
+
+@no_recursion
+fn lookup_exp_expr(in k: LeanKernel, idx: u32) -> ExprId {
+    if (idx as usize) >= EXPR_CAP {
+        return INVALID_ID;
+    }
+    if k.exp_expr_set[idx as usize] == 0 {
+        return INVALID_ID;
+    }
+    return k.exp_exprs[idx as usize];
+}
+
+@no_recursion
+fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: usize) -> u32 {
+    var tok_off: [usize; 16] = @zeroed();
+    var tok_len: [usize; 16] = @zeroed();
+    var ntok: usize = 0;
+
+    var pos: usize = line_off;
+    let end: usize = line_off + line_len;
+    while pos < end {
+        while pos < end && is_ws(buf[pos]) {
+            pos = pos + 1;
+        }
+        if pos >= end {
+            break;
+        }
+        let tstart: usize = pos;
+        while pos < end && !is_ws(buf[pos]) {
+            pos = pos + 1;
+        }
+        if ntok >= MAX_EXP_TOKENS {
+            return ERR_PARSE_ERROR;
+        }
+        tok_off[ntok] = tstart;
+        tok_len[ntok] = pos - tstart;
+        ntok = ntok + 1;
+    }
+
+    if ntok == 0 {
+        return ERR_OK;
+    }
+
+    // Declaration lines start directly with #AX, #DEF, #THM
+    let t0o: usize = tok_off[0];
+    let t0l: usize = tok_len[0];
+
+    // "#AX" <name> <type> <param>*
+    if tok_eq3(in buf, t0o, t0l, 35, 65, 88) {
+        if ntok < 3 {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[1], tok_len[1], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout tidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let name: NameId = lookup_exp_name(in k, nidx);
+        let ty: ExprId = lookup_exp_expr(in k, tidx);
+        if name == INVALID_ID || ty == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let pcount: u32 = (ntok - 3) as u32;
+        if ((k.param_list_len as usize) + (pcount as usize)) > PARAM_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let poff: u32 = k.param_list_len;
+        k.param_list_len = k.param_list_len + pcount;
+        var pi: u32 = 0;
+        while pi < pcount {
+            var pidx: u32 = 0;
+            if !parse_u32_tok(in buf, tok_off[3 + (pi as usize)], tok_len[3 + (pi as usize)], inout pidx) {
+                return ERR_PARSE_ERROR;
+            }
+            let pname: NameId = lookup_exp_name(in k, pidx);
+            if pname == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            k.param_list[(poff + pi) as usize] = pname;
+            pi = pi + 1;
+        }
+        return check_decl(inout k, DK_AXIOM, name, ty, 0, poff, pcount);
+    }
+
+    // "#DEF" <name> <type> <value> <param>*
+    if tok_eq4(in buf, t0o, t0l, 35, 68, 69, 70) {
+        if ntok < 4 {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var vidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[1], tok_len[1], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout vidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let name: NameId = lookup_exp_name(in k, nidx);
+        let ty: ExprId = lookup_exp_expr(in k, tidx);
+        let val: ExprId = lookup_exp_expr(in k, vidx);
+        if name == INVALID_ID || ty == INVALID_ID || val == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let pcount: u32 = (ntok - 4) as u32;
+        if ((k.param_list_len as usize) + (pcount as usize)) > PARAM_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let poff: u32 = k.param_list_len;
+        k.param_list_len = k.param_list_len + pcount;
+        var pi: u32 = 0;
+        while pi < pcount {
+            var pidx: u32 = 0;
+            if !parse_u32_tok(in buf, tok_off[4 + (pi as usize)], tok_len[4 + (pi as usize)], inout pidx) {
+                return ERR_PARSE_ERROR;
+            }
+            let pname: NameId = lookup_exp_name(in k, pidx);
+            if pname == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            k.param_list[(poff + pi) as usize] = pname;
+            pi = pi + 1;
+        }
+        return check_decl(inout k, DK_DEF, name, ty, val, poff, pcount);
+    }
+
+    // "#THM" <name> <type> <value> <param>*
+    if tok_eq4(in buf, t0o, t0l, 35, 84, 72, 77) {
+        if ntok < 4 {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var vidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[1], tok_len[1], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout vidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let name: NameId = lookup_exp_name(in k, nidx);
+        let ty: ExprId = lookup_exp_expr(in k, tidx);
+        let val: ExprId = lookup_exp_expr(in k, vidx);
+        if name == INVALID_ID || ty == INVALID_ID || val == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let pcount: u32 = (ntok - 4) as u32;
+        if ((k.param_list_len as usize) + (pcount as usize)) > PARAM_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let poff: u32 = k.param_list_len;
+        k.param_list_len = k.param_list_len + pcount;
+        var pi: u32 = 0;
+        while pi < pcount {
+            var pidx: u32 = 0;
+            if !parse_u32_tok(in buf, tok_off[4 + (pi as usize)], tok_len[4 + (pi as usize)], inout pidx) {
+                return ERR_PARSE_ERROR;
+            }
+            let pname: NameId = lookup_exp_name(in k, pidx);
+            if pname == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            k.param_list[(poff + pi) as usize] = pname;
+            pi = pi + 1;
+        }
+        return check_decl(inout k, DK_THM, name, ty, val, poff, pcount);
+    }
+
+    // Known unsupported top-level construct tags fail closed with ERR_UNSUPPORTED_CONSTRUCT
+    if t0l >= 2 && buf[t0o] == 35 {
+        if tok_eq4(in buf, t0o, t0l, 35, 73, 78, 68) {
+            return ERR_UNSUPPORTED_CONSTRUCT;
+        }
+        return ERR_PARSE_ERROR;
+    }
+
+    // Indexed node lines: <idx> <tag> ...
+    if ntok < 2 {
+        return ERR_PARSE_ERROR;
+    }
+    var out_idx: u32 = 0;
+    if !parse_u32_tok(in buf, t0o, t0l, inout out_idx) {
+        return ERR_PARSE_ERROR;
+    }
+    let tag_o: usize = tok_off[1];
+    let tag_l: usize = tok_len[1];
+
+    // "#NS" <parent> <str>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 78, 83) {
+        if ntok != 4 || (out_idx as usize) >= NAME_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var pidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout pidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let parent: NameId = lookup_exp_name(in k, pidx);
+        if parent == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let nid: NameId = mk_name_str(inout k, parent, in buf, tok_off[3], tok_len[3]);
+        if nid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_names[out_idx as usize] = nid;
+        k.exp_name_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#NI" <parent> <num>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 78, 73) {
+        if ntok != 4 || (out_idx as usize) >= NAME_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var pidx: u32 = 0;
+        var num: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout pidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout num)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let parent: NameId = lookup_exp_name(in k, pidx);
+        if parent == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let nid: NameId = mk_name_num(inout k, parent, num);
+        if nid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_names[out_idx as usize] = nid;
+        k.exp_name_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#US" <lvl>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 85, 83) {
+        if ntok != 3 || (out_idx as usize) >= LEVEL_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var aidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout aidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let a: LevelId = lookup_exp_lvl(in k, aidx);
+        if a == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let lid: LevelId = mk_level(inout k, LK_SUCC, a, 0);
+        if lid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_lvls[out_idx as usize] = lid;
+        k.exp_lvl_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#UM" <l1> <l2>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 85, 77) {
+        if ntok != 4 || (out_idx as usize) >= LEVEL_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var aidx: u32 = 0;
+        var bidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout aidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout bidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let a: LevelId = lookup_exp_lvl(in k, aidx);
+        let b: LevelId = lookup_exp_lvl(in k, bidx);
+        if a == INVALID_ID || b == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let lid: LevelId = mk_level(inout k, LK_MAX, a, b);
+        if lid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_lvls[out_idx as usize] = lid;
+        k.exp_lvl_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#UIM" <l1> <l2>
+    if tok_eq4(in buf, tag_o, tag_l, 35, 85, 73, 77) {
+        if ntok != 4 || (out_idx as usize) >= LEVEL_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var aidx: u32 = 0;
+        var bidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout aidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout bidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let a: LevelId = lookup_exp_lvl(in k, aidx);
+        let b: LevelId = lookup_exp_lvl(in k, bidx);
+        if a == INVALID_ID || b == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let lid: LevelId = mk_level(inout k, LK_IMAX, a, b);
+        if lid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_lvls[out_idx as usize] = lid;
+        k.exp_lvl_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#UP" <name>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 85, 80) {
+        if ntok != 3 || (out_idx as usize) >= LEVEL_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let pname: NameId = lookup_exp_name(in k, nidx);
+        if pname == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let lid: LevelId = mk_level(inout k, LK_PARAM, pname, 0);
+        if lid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_lvls[out_idx as usize] = lid;
+        k.exp_lvl_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EV" <bvar_idx>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 86) {
+        if ntok != 3 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var bidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout bidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_bvar(inout k, bidx);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#ES" <lvl>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 83) {
+        if ntok != 3 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var lidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout lidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let lvl: LevelId = lookup_exp_lvl(in k, lidx);
+        if lvl == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_sort(inout k, lvl);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EC" <name> <lvl>*
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 67) {
+        if ntok < 3 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nidx) {
+            return ERR_PARSE_ERROR;
+        }
+        let name: NameId = lookup_exp_name(in k, nidx);
+        if name == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let lcount: u32 = (ntok - 3) as u32;
+        if ((k.lvl_list_len as usize) + (lcount as usize)) > LEVEL_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let loff: u32 = k.lvl_list_len;
+        k.lvl_list_len = k.lvl_list_len + lcount;
+        var li: u32 = 0;
+        while li < lcount {
+            var lidx: u32 = 0;
+            if !parse_u32_tok(in buf, tok_off[3 + (li as usize)], tok_len[3 + (li as usize)], inout lidx) {
+                return ERR_PARSE_ERROR;
+            }
+            let lvl: LevelId = lookup_exp_lvl(in k, lidx);
+            if lvl == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            let nl: LevelId = level_norm_rec(inout k, lvl, 0);
+            if nl == INVALID_ID {
+                return k.last_err;
+            }
+            k.lvl_list[(loff + li) as usize] = nl;
+            li = li + 1;
+        }
+        let eid: ExprId = mk_const(inout k, name, loff, lcount);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EA" <fn> <arg>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 65) {
+        if ntok != 4 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var fidx: u32 = 0;
+        var aidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout fidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout aidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let fn_e: ExprId = lookup_exp_expr(in k, fidx);
+        let arg_e: ExprId = lookup_exp_expr(in k, aidx);
+        if fn_e == INVALID_ID || arg_e == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_app(inout k, fn_e, arg_e);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EL" <bi> <name> <type> <body>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 76) {
+        if ntok != 6 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var bi: u8 = BI_DEFAULT;
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var bidx: u32 = 0;
+        if !parse_binder_info(in buf, tok_off[2], tok_len[2], inout bi)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[4], tok_len[4], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[5], tok_len[5], inout bidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let bname: NameId = lookup_exp_name(in k, nidx);
+        let bty: ExprId = lookup_exp_expr(in k, tidx);
+        let body: ExprId = lookup_exp_expr(in k, bidx);
+        if bname == INVALID_ID || bty == INVALID_ID || body == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_lam(inout k, bi, bname, bty, body);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EP" <bi> <name> <type> <body>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 80) {
+        if ntok != 6 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var bi: u8 = BI_DEFAULT;
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var bidx: u32 = 0;
+        if !parse_binder_info(in buf, tok_off[2], tok_len[2], inout bi)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[4], tok_len[4], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[5], tok_len[5], inout bidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let bname: NameId = lookup_exp_name(in k, nidx);
+        let bty: ExprId = lookup_exp_expr(in k, tidx);
+        let body: ExprId = lookup_exp_expr(in k, bidx);
+        if bname == INVALID_ID || bty == INVALID_ID || body == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_forall(inout k, bi, bname, bty, body);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EZ" <name> <type> <value> <body>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 90) {
+        if ntok != 6 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var vidx: u32 = 0;
+        var bidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[4], tok_len[4], inout vidx)
+            || !parse_u32_tok(in buf, tok_off[5], tok_len[5], inout bidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let bname: NameId = lookup_exp_name(in k, nidx);
+        let ty: ExprId = lookup_exp_expr(in k, tidx);
+        let val: ExprId = lookup_exp_expr(in k, vidx);
+        let body: ExprId = lookup_exp_expr(in k, bidx);
+        if bname == INVALID_ID || ty == INVALID_ID || val == INVALID_ID || body == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_let(inout k, bname, ty, val, body);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // Unsupported expr tags: #ELN, #ELS, #EJ
+    if tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 78)
+        || tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 83)
+        || tok_eq3(in buf, tag_o, tag_l, 35, 69, 74)
+    {
+        return ERR_UNSUPPORTED_CONSTRUCT;
+    }
+
+    // Fail closed on any unknown tag
+    return ERR_PARSE_ERROR;
+}
+
+// ---------------------------------------------------------------------------
+// Primary freestanding C-ABI entrypoint
+// ---------------------------------------------------------------------------
+
+@no_recursion
+export "C" fn l4k_check_export(inout k: LeanKernel, in buf: [u8]) -> KernelReport {
+    l4k_init(inout k);
+    let total: usize = buf.len;
+    var pos: usize = 0;
+    var lineno: u32 = 1;
+
+    while pos < total {
+        let start: usize = pos;
+        while pos < total && buf[pos] != 10 {
+            pos = pos + 1;
+        }
+        let rc: u32 = process_line(inout k, in buf, start, pos - start);
+        if rc != ERR_OK {
+            k.last_err = rc;
+            k.error_line = lineno;
+            return make_report(in k, rc);
+        }
+        if pos < total && buf[pos] == 10 {
+            pos = pos + 1;
+        }
+        lineno = lineno + 1;
+    }
+    return make_report(in k, ERR_OK);
+}
+
+// Direct C-ABI helpers for unit-testing IR primitives
+@no_recursion
+export "C" fn l4k_mk_name_num(inout k: LeanKernel, parent: NameId, num: u32) -> NameId {
+    return mk_name_num(inout k, parent, num);
+}
+
+@no_recursion
+export "C" fn l4k_mk_level_succ(inout k: LeanKernel, l: LevelId) -> LevelId {
+    return mk_level(inout k, LK_SUCC, l, 0);
+}
+
+@no_recursion
+export "C" fn l4k_mk_level_max(inout k: LeanKernel, l1: LevelId, l2: LevelId) -> LevelId {
+    return mk_level(inout k, LK_MAX, l1, l2);
+}
+
+@no_recursion
+export "C" fn l4k_mk_level_imax(inout k: LeanKernel, l1: LevelId, l2: LevelId) -> LevelId {
+    return mk_level(inout k, LK_IMAX, l1, l2);
+}
+
+@no_recursion
+export "C" fn l4k_mk_level_param(inout k: LeanKernel, name: NameId) -> LevelId {
+    return mk_level(inout k, LK_PARAM, name, 0);
+}
+
+@no_recursion
+export "C" fn l4k_mk_lit_nat(inout k: LeanKernel, n: u32) -> ExprId {
+    return mk_lit_nat(inout k, n);
+}
+
+@no_recursion
+export "C" fn l4k_mk_proj(inout k: LeanKernel, type_name: NameId, field_idx: u32, s: ExprId) -> ExprId {
+    return mk_proj(inout k, type_name, field_idx, s);
+}
+
+@no_recursion
+export "C" fn l4k_last_err(in k: LeanKernel) -> u32 {
+    return k.last_err;
+}
