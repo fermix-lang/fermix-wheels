@@ -33,7 +33,11 @@ const DECL_BUCKET_MASK: usize = 511;
 const CTX_CAP: usize = 128;
 const MAX_CHECK_DEPTH: u32 = 64;
 const MAX_WHNF_STEPS: u32 = 256;
-const MAX_EXP_TOKENS: usize = 16;
+const MAX_EXP_TOKENS: usize = 32;
+const MAX_SPINE_ARGS: usize = 32;
+
+const IND_CAP: usize = 32;
+const CTOR_CAP: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Strongly-typed 32-bit Arena handles (stable across x86-64 and wasm32)
@@ -60,6 +64,8 @@ const ERR_NOT_A_SORT: u32 = 6;
 const ERR_NOT_A_FUNCTION: u32 = 7;
 const ERR_LEVEL_MISMATCH: u32 = 8;
 const ERR_UNSUPPORTED_CONSTRUCT: u32 = 9;
+const ERR_NON_STRICTLY_POSITIVE: u32 = 10;
+const ERR_INVALID_PROJ: u32 = 11;
 
 // ---------------------------------------------------------------------------
 // IR node kinds
@@ -84,6 +90,7 @@ const EK_FORALL: u8 = 5;
 const EK_LET: u8 = 6;
 const EK_LIT_NAT: u8 = 7;
 const EK_PROJ: u8 = 8;
+const EK_LIT_STR: u8 = 9;
 
 const BI_DEFAULT: u8 = 0;
 const BI_IMPLICIT: u8 = 1;
@@ -93,13 +100,20 @@ const BI_INST_IMPLICIT: u8 = 3;
 const DK_AXIOM: u8 = 0;
 const DK_DEF: u8 = 1;
 const DK_THM: u8 = 2;
+const DK_IND: u8 = 3;
+const DK_CTOR: u8 = 4;
+const DK_REC: u8 = 5;
+const DK_QUOT: u8 = 6;
+const DK_QUOT_MK: u8 = 7;
+const DK_QUOT_LIFT: u8 = 8;
+const DK_QUOT_IND: u8 = 9;
 
 // ---------------------------------------------------------------------------
 // Flat Arena + Environment + Parser State
 // ---------------------------------------------------------------------------
 
 pub frozen struct LeanKernel {
-    // Byte pool for Name.str segments
+    // Byte pool for Name.str segments and LitStr literals
     str_buf: [u8; 16384],
     str_len: u32,
 
@@ -146,6 +160,30 @@ pub frozen struct LeanKernel {
     decl_param_len: [u32; 256],
     decl_buckets: [u32; 512],
     decl_count: u32,
+
+    // Inductive type metadata (M1)
+    ind_name: [u32; 32],
+    ind_type: [u32; 32],
+    ind_num_params: [u32; 32],
+    ind_num_indices: [u32; 32],
+    ind_ctor_off: [u32; 32],
+    ind_ctor_len: [u32; 32],
+    ind_rec_name: [u32; 32],
+    ind_res_lvl: [u32; 32],
+    ind_is_rec: [u8; 32],
+    ind_count: u32,
+
+    // Constructor metadata (M1)
+    ctor_name: [u32; 64],
+    ctor_ind: [u32; 64],
+    ctor_cidx: [u32; 64],
+    ctor_type: [u32; 64],
+    ctor_num_fields: [u32; 64],
+    ctor_rec_mask: [u32; 64],
+    ctor_count: u32,
+
+    // Quotient registration flag
+    quot_registered: u8,
 
     // Local typing context (for de Bruijn indices during inference/whnf)
     ctx_type: [u32; 128],
@@ -271,6 +309,10 @@ export "C" fn l4k_err_not_a_function() -> u32 { return ERR_NOT_A_FUNCTION; }
 export "C" fn l4k_err_level_mismatch() -> u32 { return ERR_LEVEL_MISMATCH; }
 @no_recursion
 export "C" fn l4k_err_unsupported() -> u32 { return ERR_UNSUPPORTED_CONSTRUCT; }
+@no_recursion
+export "C" fn l4k_err_non_strictly_positive() -> u32 { return ERR_NON_STRICTLY_POSITIVE; }
+@no_recursion
+export "C" fn l4k_err_invalid_proj() -> u32 { return ERR_INVALID_PROJ; }
 
 // ---------------------------------------------------------------------------
 // Initialization & accounting
@@ -333,6 +375,9 @@ export "C" fn l4k_init(inout k: LeanKernel) {
     k.param_list_len = 0;
     k.expr_count = 0;
     k.decl_count = 0;
+    k.ind_count = 0;
+    k.ctor_count = 0;
+    k.quot_registered = 0;
     k.ctx_len = 0;
     k.last_err = ERR_OK;
     k.error_line = 0;
@@ -352,7 +397,11 @@ export "C" fn l4k_arena_bytes_used(in k: LeanKernel) -> u32 {
     let expr_b: u32 = k.expr_count * 26;
     // Per Decl: 1 (kind) + 20 (5 x u32) = 21 bytes
     let decl_b: u32 = k.decl_count * 21;
-    return str_b + name_b + lvl_b + list_b + expr_b + decl_b;
+    // Per Ind: 32 (8 x u32) + 1 (is_rec) = 33 bytes
+    let ind_b: u32 = k.ind_count * 33;
+    // Per Ctor: 24 (6 x u32) = 24 bytes
+    let ctor_b: u32 = k.ctor_count * 24;
+    return str_b + name_b + lvl_b + list_b + expr_b + decl_b + ind_b + ctor_b;
 }
 
 @no_recursion
@@ -823,6 +872,207 @@ fn mk_proj(inout k: LeanKernel, type_name: NameId, field_idx: u32, struct_expr: 
     return mk_expr(inout k, EK_PROJ, 0, type_name, field_idx, struct_expr, 0);
 }
 
+@no_recursion
+fn mk_lit_str(inout k: LeanKernel, soff: u32, slen: u32) -> ExprId {
+    return mk_expr(inout k, EK_LIT_STR, 0, soff, slen, 0, 0);
+}
+
+@no_recursion
+fn str_buf_eq_buf(in k: LeanKernel, a_off: usize, b_off: usize, len: usize) -> bool {
+    var i: usize = 0;
+    while i < len {
+        if k.str_buf[a_off + i] != k.str_buf[b_off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+@no_recursion
+fn mk_name_str2(inout k: LeanKernel, parent: NameId, c0: u8, c1: u8) -> NameId {
+    var b: [u8; 2] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    return mk_name_str(inout k, parent, in b, 0, 2);
+}
+
+@no_recursion
+fn mk_name_str3(inout k: LeanKernel, parent: NameId, c0: u8, c1: u8, c2: u8) -> NameId {
+    var b: [u8; 3] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    return mk_name_str(inout k, parent, in b, 0, 3);
+}
+
+@no_recursion
+fn mk_name_str4(inout k: LeanKernel, parent: NameId, c0: u8, c1: u8, c2: u8, c3: u8) -> NameId {
+    var b: [u8; 4] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    b[3] = c3;
+    return mk_name_str(inout k, parent, in b, 0, 4);
+}
+
+@no_recursion
+fn mk_name_str6(
+    inout k: LeanKernel,
+    parent: NameId,
+    c0: u8,
+    c1: u8,
+    c2: u8,
+    c3: u8,
+    c4: u8,
+    c5: u8
+) -> NameId {
+    var b: [u8; 6] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    b[3] = c3;
+    b[4] = c4;
+    b[5] = c5;
+    return mk_name_str(inout k, parent, in b, 0, 6);
+}
+
+@no_recursion
+fn find_name_str3(in k: LeanKernel, parent: NameId, c0: u8, c1: u8, c2: u8) -> NameId {
+    var b: [u8; 3] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    var h: u64 = mix64((NK_STR as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ hash_bytes(in b, 0, 3);
+    h = mix64(h);
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            return INVALID_ID;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_STR
+            && k.name_parent[si] == parent
+            && k.name_len[si] == 3
+            && str_buf_eq_src(in k, k.name_data[si] as usize, in b, 0, 3)
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return INVALID_ID;
+}
+
+@no_recursion
+fn find_name_str4(in k: LeanKernel, parent: NameId, c0: u8, c1: u8, c2: u8, c3: u8) -> NameId {
+    var b: [u8; 4] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    b[3] = c3;
+    var h: u64 = mix64((NK_STR as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ hash_bytes(in b, 0, 4);
+    h = mix64(h);
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            return INVALID_ID;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_STR
+            && k.name_parent[si] == parent
+            && k.name_len[si] == 4
+            && str_buf_eq_src(in k, k.name_data[si] as usize, in b, 0, 4)
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return INVALID_ID;
+}
+
+@no_recursion
+fn find_name_str2(in k: LeanKernel, parent: NameId, c0: u8, c1: u8) -> NameId {
+    var b: [u8; 2] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    var h: u64 = mix64((NK_STR as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ hash_bytes(in b, 0, 2);
+    h = mix64(h);
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            return INVALID_ID;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_STR
+            && k.name_parent[si] == parent
+            && k.name_len[si] == 2
+            && str_buf_eq_src(in k, k.name_data[si] as usize, in b, 0, 2)
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return INVALID_ID;
+}
+
+@no_recursion
+fn find_name_str6(
+    in k: LeanKernel,
+    parent: NameId,
+    c0: u8,
+    c1: u8,
+    c2: u8,
+    c3: u8,
+    c4: u8,
+    c5: u8
+) -> NameId {
+    var b: [u8; 6] = @zeroed();
+    b[0] = c0;
+    b[1] = c1;
+    b[2] = c2;
+    b[3] = c3;
+    b[4] = c4;
+    b[5] = c5;
+    var h: u64 = mix64((NK_STR as u64) + 1);
+    h = h ^ mix64((parent as u64) + 0x9E3779B97F4A7C15);
+    h = h ^ hash_bytes(in b, 0, 6);
+    h = mix64(h);
+    let start: usize = (h as usize) & NAME_BUCKET_MASK;
+    var step: usize = 0;
+    while step < NAME_BUCKET_CAP {
+        let idx: usize = (start + step) & NAME_BUCKET_MASK;
+        let slot: u32 = k.name_buckets[idx];
+        if slot == INVALID_ID {
+            return INVALID_ID;
+        }
+        let si: usize = slot as usize;
+        if k.name_kind[si] == NK_STR
+            && k.name_parent[si] == parent
+            && k.name_len[si] == 6
+            && str_buf_eq_src(in k, k.name_data[si] as usize, in b, 0, 6)
+        {
+            return slot;
+        }
+        step = step + 1;
+    }
+    return INVALID_ID;
+}
+
 // ---------------------------------------------------------------------------
 // Environment lookup & registration
 // ---------------------------------------------------------------------------
@@ -903,7 +1153,7 @@ fn shift_bvars_rec(inout k: LeanKernel, e: ExprId, cutoff: u32, delta: u32, dept
         }
         return e;
     }
-    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT || kind == EK_LIT_STR {
         return e;
     }
     let f0: u32 = k.expr_f0[ei];
@@ -977,7 +1227,7 @@ fn instantiate_rec(inout k: LeanKernel, e: ExprId, target: u32, subst: ExprId, d
         }
         return e;
     }
-    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT || kind == EK_LIT_STR {
         return e;
     }
     let f0: u32 = k.expr_f0[ei];
@@ -1053,7 +1303,7 @@ fn abstract_rec(inout k: LeanKernel, e: ExprId, var_expr: ExprId, target: u32, d
         }
         return e;
     }
-    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT {
+    if kind == EK_SORT || kind == EK_CONST || kind == EK_LIT_NAT || kind == EK_LIT_STR {
         return e;
     }
     let f0: u32 = k.expr_f0[ei];
@@ -1192,7 +1442,7 @@ fn subst_expr_levels_rec(
     }
     let ei: usize = e as usize;
     let kind: u8 = k.expr_kind[ei];
-    if kind == EK_BVAR || kind == EK_LIT_NAT {
+    if kind == EK_BVAR || kind == EK_LIT_NAT || kind == EK_LIT_STR {
         return e;
     }
     let f0: u32 = k.expr_f0[ei];
@@ -1282,7 +1532,156 @@ fn subst_expr_levels_rec(
 }
 
 // ---------------------------------------------------------------------------
-// WHNF reduction (beta, zeta, delta)
+// M1 helpers: app spine, strict positivity, Nat literals, iota, quot, proj
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn unwind_app(in k: LeanKernel, e: ExprId, inout args: [u32; 32], inout nargs: usize) -> ExprId {
+    var rev: [u32; 32] = @zeroed();
+    var cnt: usize = 0;
+    var cur: ExprId = e;
+    while cur < k.expr_count && k.expr_kind[cur as usize] == EK_APP {
+        if cnt >= MAX_SPINE_ARGS {
+            return INVALID_ID;
+        }
+        rev[cnt] = k.expr_f1[cur as usize];
+        cnt = cnt + 1;
+        cur = k.expr_f0[cur as usize];
+    }
+    var i: usize = 0;
+    while i < cnt {
+        args[i] = rev[cnt - 1 - i];
+        i = i + 1;
+    }
+    nargs = cnt;
+    return cur;
+}
+
+@no_recursion
+fn rewind_app(inout k: LeanKernel, head: ExprId, in args: [u32; 32], start: usize, end: usize) -> ExprId {
+    var cur: ExprId = head;
+    var i: usize = start;
+    while i < end {
+        cur = mk_app(inout k, cur, args[i]);
+        if cur == INVALID_ID {
+            return INVALID_ID;
+        }
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn expr_has_const_rec(in k: LeanKernel, e: ExprId, target: NameId, depth: u32) -> bool {
+    if depth > MAX_CHECK_DEPTH || e >= k.expr_count {
+        return false;
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_CONST {
+        return k.expr_f0[ei] == target;
+    }
+    if kind == EK_BVAR || kind == EK_SORT || kind == EK_LIT_NAT || kind == EK_LIT_STR {
+        return false;
+    }
+    if kind == EK_APP {
+        return expr_has_const_rec(in k, k.expr_f0[ei], target, depth + 1)
+            || expr_has_const_rec(in k, k.expr_f1[ei], target, depth + 1);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        return expr_has_const_rec(in k, k.expr_f1[ei], target, depth + 1)
+            || expr_has_const_rec(in k, k.expr_f2[ei], target, depth + 1);
+    }
+    if kind == EK_LET {
+        return expr_has_const_rec(in k, k.expr_f1[ei], target, depth + 1)
+            || expr_has_const_rec(in k, k.expr_f2[ei], target, depth + 1)
+            || expr_has_const_rec(in k, k.expr_f3[ei], target, depth + 1);
+    }
+    if kind == EK_PROJ {
+        return expr_has_const_rec(in k, k.expr_f2[ei], target, depth + 1);
+    }
+    return false;
+}
+
+fn is_strictly_positive_rec(
+    in k: LeanKernel,
+    ty: ExprId,
+    ind_name: NameId,
+    inout found_rec: u8,
+    depth: u32
+) -> bool {
+    if depth > MAX_CHECK_DEPTH || ty >= k.expr_count {
+        return false;
+    }
+    if !expr_has_const_rec(in k, ty, ind_name, depth + 1) {
+        return true;
+    }
+    let ti: usize = ty as usize;
+    let kind: u8 = k.expr_kind[ti];
+    if kind == EK_FORALL {
+        // Domain of a constructor argument's arrow MUST NOT contain ind_name
+        if expr_has_const_rec(in k, k.expr_f1[ti], ind_name, depth + 1) {
+            return false;
+        }
+        return is_strictly_positive_rec(in k, k.expr_f2[ti], ind_name, inout found_rec, depth + 1);
+    }
+    // Otherwise must be a direct application `ind_name args...` with no ind_name in args
+    var args: [u32; 32] = @zeroed();
+    var nargs: usize = 0;
+    let head: ExprId = unwind_app(in k, ty, inout args, inout nargs);
+    if head == INVALID_ID || head >= k.expr_count {
+        return false;
+    }
+    if k.expr_kind[head as usize] != EK_CONST || k.expr_f0[head as usize] != ind_name {
+        return false;
+    }
+    var i: usize = 0;
+    while i < nargs {
+        if expr_has_const_rec(in k, args[i], ind_name, depth + 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    found_rec = 1;
+    return true;
+}
+
+@no_recursion
+fn nat_lit_expand_step(inout k: LeanKernel, n: u32) -> ExprId {
+    let nat_name: NameId = find_name_str3(in k, 0, 78, 97, 116); // "Nat"
+    if nat_name == INVALID_ID {
+        return INVALID_ID;
+    }
+    if n == 0 {
+        let zero_name: NameId = find_name_str4(in k, nat_name, 122, 101, 114, 111); // "zero"
+        if zero_name == INVALID_ID {
+            return INVALID_ID;
+        }
+        return mk_const(inout k, zero_name, 0, 0);
+    }
+    let succ_name: NameId = find_name_str4(in k, nat_name, 115, 117, 99, 99); // "succ"
+    if succ_name == INVALID_ID {
+        return INVALID_ID;
+    }
+    let succ_c: ExprId = mk_const(inout k, succ_name, 0, 0);
+    let prev: ExprId = mk_lit_nat(inout k, n - 1);
+    if succ_c == INVALID_ID || prev == INVALID_ID {
+        return INVALID_ID;
+    }
+    return mk_app(inout k, succ_c, prev);
+}
+
+@no_recursion
+fn find_nat_name(in k: LeanKernel) -> NameId {
+    return find_name_str3(in k, 0, 78, 97, 116); // "Nat"
+}
+
+@no_recursion
+fn find_string_name(in k: LeanKernel) -> NameId {
+    return find_name_str6(in k, 0, 83, 116, 114, 105, 110, 103); // "String"
+}
+
+// ---------------------------------------------------------------------------
+// WHNF reduction (beta, zeta, delta, iota, quotient, projection)
 // ---------------------------------------------------------------------------
 
 fn whnf_rec(inout k: LeanKernel, e_in: ExprId, depth: u32) -> ExprId {
@@ -1307,36 +1706,280 @@ fn whnf_rec(inout k: LeanKernel, e_in: ExprId, depth: u32) -> ExprId {
             }
             cur = next;
             steps = steps + 1;
-        } else if kind == EK_APP {
-            let fn_e: ExprId = k.expr_f0[ei];
-            let arg_e: ExprId = k.expr_f1[ei];
-            let wfn: ExprId = whnf_rec(inout k, fn_e, depth + 1);
-            if wfn == INVALID_ID {
+        } else if kind == EK_PROJ {
+            // Projection reduction: Proj(S, idx, Ctor P_0..P_{p-1} f_0..f_{k-1}) --> f_idx
+            let proj_type: NameId = k.expr_f0[ei];
+            let proj_idx: u32 = k.expr_f1[ei];
+            let proj_expr: ExprId = k.expr_f2[ei];
+            let ws: ExprId = whnf_rec(inout k, proj_expr, depth + 1);
+            if ws == INVALID_ID {
                 return INVALID_ID;
             }
-            if k.expr_kind[wfn as usize] == EK_LAM {
-                // beta-reduction: (fun x => body) arg  -->  body[0 := arg]
-                let lam_body: ExprId = k.expr_f2[wfn as usize];
-                let next: ExprId = instantiate_rec(inout k, lam_body, 0, arg_e, depth + 1);
-                if next == INVALID_ID {
-                    return INVALID_ID;
+            var reduced: bool = false;
+            let s_did: DeclId = env_find_decl(in k, proj_type);
+            if s_did != INVALID_ID && k.decl_kind[s_did as usize] == DK_IND {
+                let ind_i: usize = k.decl_val[s_did as usize] as usize;
+                let num_p: u32 = k.ind_num_params[ind_i];
+                let num_c: u32 = k.ind_ctor_len[ind_i];
+                if num_c == 1 && k.ind_is_rec[ind_i] == 0 {
+                    var s_args: [u32; 32] = @zeroed();
+                    var s_nargs: usize = 0;
+                    let s_head: ExprId = unwind_app(in k, ws, inout s_args, inout s_nargs);
+                    if s_head != INVALID_ID && s_head < k.expr_count
+                        && k.expr_kind[s_head as usize] == EK_CONST
+                    {
+                        let c_did: DeclId = env_find_decl(in k, k.expr_f0[s_head as usize]);
+                        if c_did != INVALID_ID && k.decl_kind[c_did as usize] == DK_CTOR {
+                            let c_i: usize = k.decl_val[c_did as usize] as usize;
+                            let arg_pos: usize = (num_p + proj_idx) as usize;
+                            if (k.ctor_ind[c_i] as usize) == ind_i && arg_pos < s_nargs {
+                                cur = s_args[arg_pos];
+                                steps = steps + 1;
+                                reduced = true;
+                            }
+                        }
+                    }
                 }
-                cur = next;
-                steps = steps + 1;
-            } else {
-                if wfn == fn_e {
-                    return cur;
-                }
-                return mk_app(inout k, wfn, arg_e);
             }
+            if !reduced {
+                return cur;
+            }
+        } else if kind == EK_APP {
+            // Check iota (recursor) and quotient reductions on the app spine first
+            var args: [u32; 32] = @zeroed();
+            var nargs: usize = 0;
+            let head: ExprId = unwind_app(in k, cur, inout args, inout nargs);
+            if head != INVALID_ID && head < k.expr_count {
+                let hkind: u8 = k.expr_kind[head as usize];
+                if hkind == EK_LAM && nargs >= 1 {
+                    // beta-reduction at head of spine: (fun x => b) a0 a1... --> b[0:=a0] a1...
+                    let lam_body: ExprId = k.expr_f2[head as usize];
+                    let next0: ExprId = instantiate_rec(inout k, lam_body, 0, args[0], depth + 1);
+                    if next0 == INVALID_ID {
+                        return INVALID_ID;
+                    }
+                    let next: ExprId = rewind_app(inout k, next0, in args, 1, nargs);
+                    if next == INVALID_ID {
+                        return INVALID_ID;
+                    }
+                    cur = next;
+                    steps = steps + 1;
+                    continue;
+                }
+                if hkind == EK_CONST {
+                    let h_name: NameId = k.expr_f0[head as usize];
+                    let h_did: DeclId = env_find_decl(in k, h_name);
+                    if h_did != INVALID_ID {
+                        let h_dk: u8 = k.decl_kind[h_did as usize];
+                        if h_dk == DK_DEF || h_dk == DK_THM {
+                            if k.expr_f2[head as usize] != k.decl_param_len[h_did as usize] {
+                                return fail_with(inout k, ERR_LEVEL_MISMATCH);
+                            }
+                            let dv: ExprId = k.decl_val[h_did as usize];
+                            let dpo: u32 = k.decl_param_off[h_did as usize];
+                            let dpl: u32 = k.decl_param_len[h_did as usize];
+                            let hlo: u32 = k.expr_f1[head as usize];
+                            let unfolded: ExprId = subst_expr_levels_rec(
+                                inout k,
+                                dv,
+                                dpo,
+                                dpl,
+                                hlo,
+                                depth + 1
+                            );
+                            if unfolded == INVALID_ID {
+                                return INVALID_ID;
+                            }
+                            let next: ExprId = rewind_app(inout k, unfolded, in args, 0, nargs);
+                            if next == INVALID_ID {
+                                return INVALID_ID;
+                            }
+                            cur = next;
+                            steps = steps + 1;
+                            continue;
+                        }
+                        if h_dk == DK_QUOT_LIFT && nargs >= 6 {
+                            // Quot.lift alpha r beta f h (Quot.mk _ _ a) extra... => f a extra...
+                            let q_arg: ExprId = whnf_rec(inout k, args[5], depth + 1);
+                            if q_arg == INVALID_ID {
+                                return INVALID_ID;
+                            }
+                            var q_args: [u32; 32] = @zeroed();
+                            var q_nargs: usize = 0;
+                            let q_head: ExprId = unwind_app(in k, q_arg, inout q_args, inout q_nargs);
+                            if q_head != INVALID_ID && q_head < k.expr_count
+                                && k.expr_kind[q_head as usize] == EK_CONST
+                                && q_nargs == 3
+                            {
+                                let qh_did: DeclId = env_find_decl(in k, k.expr_f0[q_head as usize]);
+                                if qh_did != INVALID_ID && k.decl_kind[qh_did as usize] == DK_QUOT_MK {
+                                    let fa: ExprId = mk_app(inout k, args[3], q_args[2]);
+                                    if fa == INVALID_ID {
+                                        return INVALID_ID;
+                                    }
+                                    let next: ExprId = rewind_app(inout k, fa, in args, 6, nargs);
+                                    if next == INVALID_ID {
+                                        return INVALID_ID;
+                                    }
+                                    cur = next;
+                                    steps = steps + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if h_dk == DK_QUOT_IND && nargs >= 5 {
+                            // Quot.ind alpha r beta h (Quot.mk _ _ a) extra... => h a extra...
+                            let q_arg: ExprId = whnf_rec(inout k, args[4], depth + 1);
+                            if q_arg == INVALID_ID {
+                                return INVALID_ID;
+                            }
+                            var q_args: [u32; 32] = @zeroed();
+                            var q_nargs: usize = 0;
+                            let q_head: ExprId = unwind_app(in k, q_arg, inout q_args, inout q_nargs);
+                            if q_head != INVALID_ID && q_head < k.expr_count
+                                && k.expr_kind[q_head as usize] == EK_CONST
+                                && q_nargs == 3
+                            {
+                                let qh_did: DeclId = env_find_decl(in k, k.expr_f0[q_head as usize]);
+                                if qh_did != INVALID_ID && k.decl_kind[qh_did as usize] == DK_QUOT_MK {
+                                    let ha: ExprId = mk_app(inout k, args[3], q_args[2]);
+                                    if ha == INVALID_ID {
+                                        return INVALID_ID;
+                                    }
+                                    let next: ExprId = rewind_app(inout k, ha, in args, 5, nargs);
+                                    if next == INVALID_ID {
+                                        return INVALID_ID;
+                                    }
+                                    cur = next;
+                                    steps = steps + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if h_dk == DK_REC {
+                            // Iota reduction: T.rec P.. motive m_0..m_{c-1} idx.. (Ctor P.. f..)
+                            let ind_i: usize = k.decl_val[h_did as usize] as usize;
+                            let num_p: usize = k.ind_num_params[ind_i] as usize;
+                            let num_c: usize = k.ind_ctor_len[ind_i] as usize;
+                            let num_idx: usize = k.ind_num_indices[ind_i] as usize;
+                            let major_pos: usize = num_p + 1 + num_c + num_idx;
+                            if nargs > major_pos {
+                                var major: ExprId = whnf_rec(inout k, args[major_pos], depth + 1);
+                                if major == INVALID_ID {
+                                    return INVALID_ID;
+                                }
+                                if k.expr_kind[major as usize] == EK_LIT_NAT {
+                                    let mval: u32 = k.expr_f0[major as usize];
+                                    let expanded: ExprId = nat_lit_expand_step(inout k, mval);
+                                    if expanded != INVALID_ID {
+                                        major = expanded;
+                                    }
+                                }
+                                var m_args: [u32; 32] = @zeroed();
+                                var m_nargs: usize = 0;
+                                let m_head: ExprId = unwind_app(
+                                    in k,
+                                    major,
+                                    inout m_args,
+                                    inout m_nargs
+                                );
+                                if m_head != INVALID_ID && m_head < k.expr_count
+                                    && k.expr_kind[m_head as usize] == EK_CONST
+                                {
+                                    let c_did: DeclId = env_find_decl(
+                                        in k,
+                                        k.expr_f0[m_head as usize]
+                                    );
+                                    if c_did != INVALID_ID
+                                        && k.decl_kind[c_did as usize] == DK_CTOR
+                                    {
+                                        let c_i: usize = k.decl_val[c_did as usize] as usize;
+                                        if (k.ctor_ind[c_i] as usize) == ind_i {
+                                            let c_pos: usize = k.ctor_cidx[c_i] as usize;
+                                            let nf: usize = k.ctor_num_fields[c_i] as usize;
+                                            let rec_mask: u32 = k.ctor_rec_mask[c_i];
+                                            if m_nargs >= num_p + nf {
+                                                // Start with minor premise
+                                                var rhs: ExprId = args[num_p + 1 + c_pos];
+                                                // Build rec prefix for recursive IH calls
+                                                let rec_prefix: ExprId = rewind_app(
+                                                    inout k,
+                                                    head,
+                                                    in args,
+                                                    0,
+                                                    num_p + 1 + num_c
+                                                );
+                                                var fj: usize = 0;
+                                                while fj < nf {
+                                                    let f_val: ExprId = m_args[num_p + fj];
+                                                    rhs = mk_app(inout k, rhs, f_val);
+                                                    if rhs == INVALID_ID {
+                                                        return INVALID_ID;
+                                                    }
+                                                    if fj < 32 && ((rec_mask >> (fj as u32)) & 1) != 0
+                                                        && num_idx == 0
+                                                        && rec_prefix != INVALID_ID
+                                                    {
+                                                        let ih: ExprId = mk_app(
+                                                            inout k,
+                                                            rec_prefix,
+                                                            f_val
+                                                        );
+                                                        if ih == INVALID_ID {
+                                                            return INVALID_ID;
+                                                        }
+                                                        rhs = mk_app(inout k, rhs, ih);
+                                                        if rhs == INVALID_ID {
+                                                            return INVALID_ID;
+                                                        }
+                                                    }
+                                                    fj = fj + 1;
+                                                }
+                                                let next: ExprId = rewind_app(
+                                                    inout k,
+                                                    rhs,
+                                                    in args,
+                                                    major_pos + 1,
+                                                    nargs
+                                                );
+                                                if next == INVALID_ID {
+                                                    return INVALID_ID;
+                                                }
+                                                cur = next;
+                                                steps = steps + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if hkind == EK_LET || hkind == EK_BVAR || hkind == EK_PROJ {
+                    let wh: ExprId = whnf_rec(inout k, head, depth + 1);
+                    if wh == INVALID_ID {
+                        return INVALID_ID;
+                    }
+                    if wh != head {
+                        let next: ExprId = rewind_app(inout k, wh, in args, 0, nargs);
+                        if next == INVALID_ID {
+                            return INVALID_ID;
+                        }
+                        cur = next;
+                        steps = steps + 1;
+                        continue;
+                    }
+                }
+            }
+            return cur;
         } else if kind == EK_CONST {
-            // delta-reduction for defs (and theorems during def-eq / whnf)
+            // delta-reduction ONLY for defs and theorems (never axioms/ind/ctor/rec/quot)
             let did: DeclId = env_find_decl(in k, k.expr_f0[ei]);
             if did == INVALID_ID {
                 return cur;
             }
             let di: usize = did as usize;
-            if k.decl_kind[di] == DK_AXIOM {
+            if k.decl_kind[di] != DK_DEF && k.decl_kind[di] != DK_THM {
                 return cur;
             }
             if k.expr_f2[ei] != k.decl_param_len[di] {
@@ -1587,8 +2230,123 @@ fn infer_type_rec(inout k: LeanKernel, e: ExprId, depth: u32) -> ExprId {
         return instantiate_rec(inout k, body_ty, 0, val, depth + 1);
     }
 
-    // LitNat and Proj are represented in the IR but fail closed in M0
-    // until inductive/Nat environment support is added in M1.
+    if kind == EK_LIT_NAT {
+        let nat_name: NameId = find_nat_name(in k);
+        if nat_name == INVALID_ID || env_find_decl(in k, nat_name) == INVALID_ID {
+            return fail_with(inout k, ERR_UNKNOWN_CONST);
+        }
+        return mk_const(inout k, nat_name, 0, 0);
+    }
+
+    if kind == EK_LIT_STR {
+        let str_name: NameId = find_string_name(in k);
+        if str_name == INVALID_ID || env_find_decl(in k, str_name) == INVALID_ID {
+            return fail_with(inout k, ERR_UNKNOWN_CONST);
+        }
+        return mk_const(inout k, str_name, 0, 0);
+    }
+
+    if kind == EK_PROJ {
+        let proj_type: NameId = k.expr_f0[ei];
+        let proj_idx: u32 = k.expr_f1[ei];
+        let proj_expr: ExprId = k.expr_f2[ei];
+        let s_did: DeclId = env_find_decl(in k, proj_type);
+        if s_did == INVALID_ID || k.decl_kind[s_did as usize] != DK_IND {
+            return fail_with(inout k, ERR_INVALID_PROJ);
+        }
+        let ind_i: usize = k.decl_val[s_did as usize] as usize;
+        if k.ind_ctor_len[ind_i] != 1
+            || k.ind_is_rec[ind_i] != 0
+            || k.ind_num_indices[ind_i] != 0
+        {
+            return fail_with(inout k, ERR_INVALID_PROJ);
+        }
+        let c_i: usize = k.ind_ctor_off[ind_i] as usize;
+        if proj_idx >= k.ctor_num_fields[c_i] {
+            return fail_with(inout k, ERR_INVALID_PROJ);
+        }
+        let e_ty: ExprId = infer_type_rec(inout k, proj_expr, depth + 1);
+        if e_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        let we_ty: ExprId = whnf_rec(inout k, e_ty, depth + 1);
+        if we_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        var ty_args: [u32; 32] = @zeroed();
+        var ty_nargs: usize = 0;
+        let ty_head: ExprId = unwind_app(in k, we_ty, inout ty_args, inout ty_nargs);
+        if ty_head == INVALID_ID || ty_head >= k.expr_count
+            || k.expr_kind[ty_head as usize] != EK_CONST
+            || k.expr_f0[ty_head as usize] != proj_type
+        {
+            return fail_with(inout k, ERR_TYPE_MISMATCH);
+        }
+        let num_p: u32 = k.ind_num_params[ind_i];
+        if ty_nargs != (num_p as usize) {
+            return fail_with(inout k, ERR_TYPE_MISMATCH);
+        }
+        // Substitute universe level parameters of the inductive
+        let ct_orig: ExprId = k.ctor_type[c_i];
+        let s_poff: u32 = k.decl_param_off[s_did as usize];
+        let s_plen: u32 = k.decl_param_len[s_did as usize];
+        let ty_h_loff: u32 = k.expr_f1[ty_head as usize];
+        var ctor_ty: ExprId = subst_expr_levels_rec(
+            inout k,
+            ct_orig,
+            s_poff,
+            s_plen,
+            ty_h_loff,
+            depth + 1
+        );
+        if ctor_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        // Instantiate inductive parameters
+        var pi: u32 = 0;
+        while pi < num_p {
+            let wc: ExprId = whnf_rec(inout k, ctor_ty, depth + 1);
+            if wc == INVALID_ID || k.expr_kind[wc as usize] != EK_FORALL {
+                return fail_with(inout k, ERR_INVALID_PROJ);
+            }
+            let wc_body: ExprId = k.expr_f2[wc as usize];
+            ctor_ty = instantiate_rec(
+                inout k,
+                wc_body,
+                0,
+                ty_args[pi as usize],
+                depth + 1
+            );
+            if ctor_ty == INVALID_ID {
+                return INVALID_ID;
+            }
+            pi = pi + 1;
+        }
+        // Walk fields up to proj_idx, substituting earlier dependent fields with projections
+        var fi: u32 = 0;
+        while fi < proj_idx {
+            let wc: ExprId = whnf_rec(inout k, ctor_ty, depth + 1);
+            if wc == INVALID_ID || k.expr_kind[wc as usize] != EK_FORALL {
+                return fail_with(inout k, ERR_INVALID_PROJ);
+            }
+            let prev_proj: ExprId = mk_proj(inout k, proj_type, fi, proj_expr);
+            if prev_proj == INVALID_ID {
+                return INVALID_ID;
+            }
+            let wc_body2: ExprId = k.expr_f2[wc as usize];
+            ctor_ty = instantiate_rec(inout k, wc_body2, 0, prev_proj, depth + 1);
+            if ctor_ty == INVALID_ID {
+                return INVALID_ID;
+            }
+            fi = fi + 1;
+        }
+        let wf: ExprId = whnf_rec(inout k, ctor_ty, depth + 1);
+        if wf == INVALID_ID || k.expr_kind[wf as usize] != EK_FORALL {
+            return fail_with(inout k, ERR_INVALID_PROJ);
+        }
+        return k.expr_f1[wf as usize];
+    }
+
     return fail_with(inout k, ERR_UNSUPPORTED_CONSTRUCT);
 }
 
@@ -1720,7 +2478,80 @@ fn is_def_eq_structural(inout k: LeanKernel, t: ExprId, s: ExprId, depth: u32) -
     if kt == EK_LIT_NAT {
         return k.expr_f0[ti] == k.expr_f0[si];
     }
+    if kt == EK_LIT_STR {
+        if tf1 != sf1 {
+            return false;
+        }
+        return str_buf_eq_buf(in k, tf0 as usize, sf0 as usize, tf1 as usize);
+    }
+    if kt == EK_PROJ {
+        if tf0 != sf0 || tf1 != sf1 {
+            return false;
+        }
+        return is_def_eq_rec(inout k, tf2, sf2, depth + 1);
+    }
     return false;
+}
+
+fn try_struct_eta(inout k: LeanKernel, ctor_e: ExprId, other: ExprId, depth: u32) -> bool {
+    var args: [u32; 32] = @zeroed();
+    var nargs: usize = 0;
+    let head: ExprId = unwind_app(in k, ctor_e, inout args, inout nargs);
+    if head == INVALID_ID || head >= k.expr_count || k.expr_kind[head as usize] != EK_CONST {
+        return false;
+    }
+    let c_did: DeclId = env_find_decl(in k, k.expr_f0[head as usize]);
+    if c_did == INVALID_ID || k.decl_kind[c_did as usize] != DK_CTOR {
+        return false;
+    }
+    let c_i: usize = k.decl_val[c_did as usize] as usize;
+    let ind_i: usize = k.ctor_ind[c_i] as usize;
+    if k.ind_ctor_len[ind_i] != 1
+        || k.ind_is_rec[ind_i] != 0
+        || k.ind_num_indices[ind_i] != 0
+    {
+        return false;
+    }
+    let num_p: usize = k.ind_num_params[ind_i] as usize;
+    let nf: usize = k.ctor_num_fields[c_i] as usize;
+    if nargs != num_p + nf {
+        return false;
+    }
+    let s_name: NameId = k.ind_name[ind_i];
+    // Verify other has type s_name ...
+    let saved_err: u32 = k.last_err;
+    let o_ty: ExprId = infer_type_rec(inout k, other, depth + 1);
+    if o_ty == INVALID_ID {
+        k.last_err = saved_err;
+        return false;
+    }
+    let wo_ty: ExprId = whnf_rec(inout k, o_ty, depth + 1);
+    k.last_err = saved_err;
+    if wo_ty == INVALID_ID {
+        return false;
+    }
+    var o_args: [u32; 32] = @zeroed();
+    var o_nargs: usize = 0;
+    let o_head: ExprId = unwind_app(in k, wo_ty, inout o_args, inout o_nargs);
+    if o_head == INVALID_ID || o_head >= k.expr_count
+        || k.expr_kind[o_head as usize] != EK_CONST
+        || k.expr_f0[o_head as usize] != s_name
+        || o_nargs != num_p
+    {
+        return false;
+    }
+    var fi: usize = 0;
+    while fi < nf {
+        let proj_e: ExprId = mk_proj(inout k, s_name, fi as u32, other);
+        if proj_e == INVALID_ID {
+            return false;
+        }
+        if !is_def_eq_rec(inout k, args[num_p + fi], proj_e, depth + 1) {
+            return false;
+        }
+        fi = fi + 1;
+    }
+    return true;
 }
 
 fn is_def_eq_rec(inout k: LeanKernel, t_in: ExprId, s_in: ExprId, depth: u32) -> bool {
@@ -1747,7 +2578,7 @@ fn is_def_eq_rec(inout k: LeanKernel, t_in: ExprId, s_in: ExprId, depth: u32) ->
             }
         }
     }
-    // 3. Reduce both sides to WHNF (beta, zeta, delta)
+    // 3. Reduce both sides to WHNF (beta, zeta, delta, iota, quot, proj)
     let wt: ExprId = whnf_rec(inout k, t_in, depth + 1);
     let ws: ExprId = whnf_rec(inout k, s_in, depth + 1);
     if wt == INVALID_ID || ws == INVALID_ID {
@@ -1770,6 +2601,67 @@ fn is_def_eq_rec(inout k: LeanKernel, t_in: ExprId, s_in: ExprId, depth: u32) ->
                 }
             }
         }
+    }
+    // 5. LitNat <-> Nat.zero / Nat.succ equivalence
+    let kt: u8 = k.expr_kind[wt as usize];
+    let ks: u8 = k.expr_kind[ws as usize];
+    if kt == EK_LIT_NAT && ks != EK_LIT_NAT {
+        let wt_val: u32 = k.expr_f0[wt as usize];
+        let exp: ExprId = nat_lit_expand_step(inout k, wt_val);
+        if exp != INVALID_ID {
+            if is_def_eq_rec(inout k, exp, ws, depth + 1) {
+                return true;
+            }
+        }
+    }
+    if ks == EK_LIT_NAT && kt != EK_LIT_NAT {
+        let ws_val: u32 = k.expr_f0[ws as usize];
+        let exp: ExprId = nat_lit_expand_step(inout k, ws_val);
+        if exp != INVALID_ID {
+            if is_def_eq_rec(inout k, wt, exp, depth + 1) {
+                return true;
+            }
+        }
+    }
+    // 6. Function eta expansion: (fun x : A => body) == f  iff  body == (f x)
+    if kt == EK_LAM && ks != EK_LAM {
+        let dom: ExprId = k.expr_f1[wt as usize];
+        let body: ExprId = k.expr_f2[wt as usize];
+        let s_shift: ExprId = shift_bvars_rec(inout k, ws, 0, 1, depth + 1);
+        let b0: ExprId = mk_bvar(inout k, 0);
+        if s_shift != INVALID_ID && b0 != INVALID_ID {
+            let rhs: ExprId = mk_app(inout k, s_shift, b0);
+            if rhs != INVALID_ID && ctx_push(inout k, dom, 0, 0) {
+                let ok: bool = is_def_eq_rec(inout k, body, rhs, depth + 1);
+                ctx_pop(inout k);
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+    if ks == EK_LAM && kt != EK_LAM {
+        let dom: ExprId = k.expr_f1[ws as usize];
+        let body: ExprId = k.expr_f2[ws as usize];
+        let t_shift: ExprId = shift_bvars_rec(inout k, wt, 0, 1, depth + 1);
+        let b0: ExprId = mk_bvar(inout k, 0);
+        if t_shift != INVALID_ID && b0 != INVALID_ID {
+            let lhs: ExprId = mk_app(inout k, t_shift, b0);
+            if lhs != INVALID_ID && ctx_push(inout k, dom, 0, 0) {
+                let ok: bool = is_def_eq_rec(inout k, lhs, body, depth + 1);
+                ctx_pop(inout k);
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+    // 7. Structure eta: Ctor P.. f_0..f_{k-1} == x  iff  forall i, f_i == Proj(S, i, x)
+    if try_struct_eta(inout k, wt, ws, depth + 1) {
+        return true;
+    }
+    if try_struct_eta(inout k, ws, wt, depth + 1) {
+        return true;
     }
     return false;
 }
@@ -1832,6 +2724,592 @@ fn check_decl(
     if did == INVALID_ID {
         return k.last_err;
     }
+    k.decls_checked = k.decls_checked + 1;
+    return ERR_OK;
+}
+
+@no_recursion
+fn build_rec_minor_type(
+    inout k: LeanKernel,
+    ctor_ty: ExprId,
+    ctor_name: NameId,
+    ind_lvls_off: u32,
+    ind_lvls_len: u32,
+    num_p: u32,
+    motive_bvar_base: u32,
+    rec_mask: u32,
+    num_fields: u32
+) -> ExprId {
+    // motive_bvar_base is the BVar index of `motive` right at the start of this minor premise
+    // First strip num_p param binders, instantiating each with BVar(p_depth)
+    // Wait: at start of minor premise, param P_i (0..num_p-1) is at BVar(motive_bvar_base + num_p - i)
+    var cur_ty: ExprId = ctor_ty;
+    var pi: u32 = 0;
+    while pi < num_p {
+        if k.expr_kind[cur_ty as usize] != EK_FORALL {
+            return INVALID_ID;
+        }
+        let p_bvar_idx: u32 = motive_bvar_base + num_p - pi;
+        let p_bvar: ExprId = mk_bvar(inout k, p_bvar_idx);
+        if p_bvar == INVALID_ID {
+            return INVALID_ID;
+        }
+        let ct_body: ExprId = k.expr_f2[cur_ty as usize];
+        cur_ty = instantiate_rec(inout k, ct_body, 0, p_bvar, 0);
+        if cur_ty == INVALID_ID {
+            return INVALID_ID;
+        }
+        pi = pi + 1;
+    }
+
+    // Collect field domains and whether each field is recursive
+    var f_names: [u32; 16] = @zeroed();
+    var f_bis: [u8; 16] = @zeroed();
+    var f_tys: [u32; 16] = @zeroed();
+    var f_is_ih: [u8; 16] = @zeroed();
+    var nbind: usize = 0;
+    var extra_depth: u32 = 0;
+
+    var fj: u32 = 0;
+    while fj < num_fields && nbind < 16 {
+        if k.expr_kind[cur_ty as usize] != EK_FORALL {
+            return INVALID_ID;
+        }
+        let fname: NameId = k.expr_f0[cur_ty as usize];
+        let fbi: u8 = k.expr_bi[cur_ty as usize];
+        let fdom: ExprId = k.expr_f1[cur_ty as usize];
+        f_names[nbind] = fname;
+        f_bis[nbind] = fbi;
+        f_tys[nbind] = fdom;
+        f_is_ih[nbind] = 0;
+        nbind = nbind + 1;
+        extra_depth = extra_depth + 1;
+
+        if fj < 32 && ((rec_mask >> fj) & 1) != 0 && nbind < 16 {
+            // Recursive field: add IH binder `ih : motive f_j`
+            let mv_b: ExprId = mk_bvar(inout k, motive_bvar_base + extra_depth);
+            let f0_b: ExprId = mk_bvar(inout k, 0);
+            let ih_ty: ExprId = mk_app(inout k, mv_b, f0_b);
+            if ih_ty == INVALID_ID {
+                return INVALID_ID;
+            }
+            f_names[nbind] = mk_name_str2(inout k, 0, 105, 104); // "ih"
+            f_bis[nbind] = BI_DEFAULT;
+            f_tys[nbind] = ih_ty;
+            f_is_ih[nbind] = 1;
+            nbind = nbind + 1;
+            extra_depth = extra_depth + 1;
+        }
+
+        // Move cur_ty into next field scope
+        let next_ty: ExprId = k.expr_f2[cur_ty as usize];
+        if fj < 32 && ((rec_mask >> fj) & 1) != 0 {
+            cur_ty = shift_bvars_rec(inout k, next_ty, 1, 1, 0);
+        } else {
+            cur_ty = next_ty;
+        }
+        fj = fj + 1;
+    }
+
+    // Build ctor application: Ctor.{lvls} P_0..P_{p-1} f_0..f_{k-1}
+    var ctor_app: ExprId = mk_const(inout k, ctor_name, ind_lvls_off, ind_lvls_len);
+    if ctor_app == INVALID_ID {
+        return INVALID_ID;
+    }
+    pi = 0;
+    while pi < num_p {
+        let p_idx: u32 = motive_bvar_base + extra_depth + num_p - pi;
+        let pb: ExprId = mk_bvar(inout k, p_idx);
+        ctor_app = mk_app(inout k, ctor_app, pb);
+        if ctor_app == INVALID_ID {
+            return INVALID_ID;
+        }
+        pi = pi + 1;
+    }
+    // Append field bvars (skipping IH binders)
+    var bi: usize = 0;
+    while bi < nbind {
+        if f_is_ih[bi] == 0 {
+            let f_bvar_idx: u32 = (nbind - 1 - bi) as u32;
+            let fb: ExprId = mk_bvar(inout k, f_bvar_idx);
+            ctor_app = mk_app(inout k, ctor_app, fb);
+            if ctor_app == INVALID_ID {
+                return INVALID_ID;
+            }
+        }
+        bi = bi + 1;
+    }
+
+    // Body: motive (Ctor P.. f..)
+    let mv_ret: ExprId = mk_bvar(inout k, motive_bvar_base + extra_depth);
+    var res: ExprId = mk_app(inout k, mv_ret, ctor_app);
+    if res == INVALID_ID {
+        return INVALID_ID;
+    }
+
+    // Wrap binders from right to left
+    var ri: usize = nbind;
+    while ri > 0 {
+        ri = ri - 1;
+        res = mk_forall(inout k, f_bis[ri], f_names[ri], f_tys[ri], res);
+        if res == INVALID_ID {
+            return INVALID_ID;
+        }
+    }
+    return res;
+}
+
+@no_recursion
+fn check_ind_decl(
+    inout k: LeanKernel,
+    num_params: u32,
+    ind_name: NameId,
+    ind_ty: ExprId,
+    num_ctors: u32,
+    in c_names: [u32; 16],
+    in c_types: [u32; 16],
+    param_off: u32,
+    param_len: u32
+) -> u32 {
+    if (k.ind_count as usize) >= IND_CAP {
+        return ERR_ARENA_FULL;
+    }
+    if ((k.ctor_count as usize) + (num_ctors as usize)) > CTOR_CAP {
+        return ERR_ARENA_FULL;
+    }
+    if num_ctors > 16 || num_params > 16 {
+        return ERR_ARENA_FULL;
+    }
+    if env_find_decl(in k, ind_name) != INVALID_ID {
+        return ERR_PARSE_ERROR;
+    }
+
+    // 1. Check inductive type former itself is a valid Sort
+    k.ctx_len = 0;
+    let ty_of_ty: ExprId = infer_type_rec(inout k, ind_ty, 0);
+    if ty_of_ty == INVALID_ID {
+        return k.last_err;
+    }
+    let ty_lvl: LevelId = ensure_sort(inout k, ty_of_ty, 0);
+    if ty_lvl == INVALID_ID {
+        return k.last_err;
+    }
+
+    // Strip all Forall binders from ind_ty to count arity and get resulting Sort
+    var arity: u32 = 0;
+    var cur: ExprId = ind_ty;
+    while cur < k.expr_count && k.expr_kind[cur as usize] == EK_FORALL {
+        arity = arity + 1;
+        cur = k.expr_f2[cur as usize];
+    }
+    if arity < num_params || cur >= k.expr_count || k.expr_kind[cur as usize] != EK_SORT {
+        return ERR_NOT_A_SORT;
+    }
+    let cur_lvl: LevelId = k.expr_f0[cur as usize];
+    let res_lvl: LevelId = level_norm_rec(inout k, cur_lvl, 0);
+    if res_lvl == INVALID_ID {
+        return k.last_err;
+    }
+    let num_indices: u32 = arity - num_params;
+
+    // 2. Register inductive type tentatively so constructors can reference ind_name
+    let ind_idx: u32 = k.ind_count;
+    let ctor_off: u32 = k.ctor_count;
+    let ind_did: DeclId = env_add_decl(
+        inout k,
+        DK_IND,
+        ind_name,
+        ind_ty,
+        ind_idx,
+        param_off,
+        param_len
+    );
+    if ind_did == INVALID_ID {
+        return k.last_err;
+    }
+
+    let ii: usize = ind_idx as usize;
+    k.ind_name[ii] = ind_name;
+    k.ind_type[ii] = ind_ty;
+    k.ind_num_params[ii] = num_params;
+    k.ind_num_indices[ii] = num_indices;
+    k.ind_ctor_off[ii] = ctor_off;
+    k.ind_ctor_len[ii] = num_ctors;
+    k.ind_res_lvl[ii] = res_lvl;
+    k.ind_is_rec[ii] = 0;
+    k.ind_count = ind_idx + 1;
+
+    // 3. Check every constructor: type-check, strict positivity, conclusion head
+    var ind_is_rec: u8 = 0;
+    var ci: u32 = 0;
+    while ci < num_ctors {
+        let cn: NameId = c_names[ci as usize];
+        let ct: ExprId = c_types[ci as usize];
+        k.ctx_len = 0;
+        let c_ty_sort: ExprId = infer_type_rec(inout k, ct, 0);
+        if c_ty_sort == INVALID_ID {
+            return k.last_err;
+        }
+        let c_lvl: LevelId = ensure_sort(inout k, c_ty_sort, 0);
+        if c_lvl == INVALID_ID {
+            return k.last_err;
+        }
+
+        // Strip params
+        var ccur: ExprId = ct;
+        var p_skip: u32 = 0;
+        while p_skip < num_params {
+            if ccur >= k.expr_count || k.expr_kind[ccur as usize] != EK_FORALL {
+                return ERR_TYPE_MISMATCH;
+            }
+            ccur = k.expr_f2[ccur as usize];
+            p_skip = p_skip + 1;
+        }
+
+        // Check strict positivity on every non-param field argument
+        var nf: u32 = 0;
+        var rec_mask: u32 = 0;
+        while ccur < k.expr_count && k.expr_kind[ccur as usize] == EK_FORALL {
+            let arg_ty: ExprId = k.expr_f1[ccur as usize];
+            var f_rec: u8 = 0;
+            if !is_strictly_positive_rec(in k, arg_ty, ind_name, inout f_rec, 0) {
+                return ERR_NON_STRICTLY_POSITIVE;
+            }
+            if f_rec != 0 {
+                ind_is_rec = 1;
+                if nf < 32 {
+                    rec_mask = rec_mask | (1 << nf);
+                }
+            }
+            nf = nf + 1;
+            ccur = k.expr_f2[ccur as usize];
+        }
+
+        // Conclusion head must be `ind_name`
+        var conc_args: [u32; 32] = @zeroed();
+        var conc_nargs: usize = 0;
+        let conc_head: ExprId = unwind_app(in k, ccur, inout conc_args, inout conc_nargs);
+        if conc_head == INVALID_ID || conc_head >= k.expr_count
+            || k.expr_kind[conc_head as usize] != EK_CONST
+            || k.expr_f0[conc_head as usize] != ind_name
+        {
+            return ERR_TYPE_MISMATCH;
+        }
+
+        let c_slot: u32 = k.ctor_count;
+        let c_did: DeclId = env_add_decl(
+            inout k,
+            DK_CTOR,
+            cn,
+            ct,
+            c_slot,
+            param_off,
+            param_len
+        );
+        if c_did == INVALID_ID {
+            return k.last_err;
+        }
+        let csi: usize = c_slot as usize;
+        k.ctor_name[csi] = cn;
+        k.ctor_ind[csi] = ind_idx;
+        k.ctor_cidx[csi] = ci;
+        k.ctor_type[csi] = ct;
+        k.ctor_num_fields[csi] = nf;
+        k.ctor_rec_mask[csi] = rec_mask;
+        k.ctor_count = c_slot + 1;
+        ci = ci + 1;
+    }
+    k.ind_is_rec[ii] = ind_is_rec;
+
+    // 4. Synthesize and register recursor `<ind_name>.rec`
+    let rec_name: NameId = mk_name_str3(inout k, ind_name, 114, 101, 99); // ".rec"
+    if rec_name == INVALID_ID {
+        return k.last_err;
+    }
+    k.ind_rec_name[ii] = rec_name;
+
+    // Large elimination: Type inductives get a motive universe param prepended
+    let has_motive_param: bool = res_lvl != 0;
+    var rec_poff: u32 = param_off;
+    var rec_plen: u32 = param_len;
+    var motive_sort_lvl: LevelId = 0;
+    if has_motive_param {
+        if ((k.param_list_len as usize) + (param_len as usize) + 1) > PARAM_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        rec_poff = k.param_list_len;
+        rec_plen = param_len + 1;
+        k.param_list_len = k.param_list_len + rec_plen;
+        let motive_pname: NameId = mk_name_str2(inout k, 0, 117, 48); // "u0"
+        if motive_pname == INVALID_ID {
+            return k.last_err;
+        }
+        k.param_list[rec_poff as usize] = motive_pname;
+        var lpi: u32 = 0;
+        while lpi < param_len {
+            k.param_list[(rec_poff + 1 + lpi) as usize] = k.param_list[(param_off + lpi) as usize];
+            lpi = lpi + 1;
+        }
+        motive_sort_lvl = mk_level(inout k, LK_PARAM, motive_pname, 0);
+        if motive_sort_lvl == INVALID_ID {
+            return k.last_err;
+        }
+    }
+
+    // Build level arg list for `ind_name.{param_0, ...}`
+    let ind_lvls_off: u32 = k.lvl_list_len;
+    if ((ind_lvls_off as usize) + (param_len as usize)) > LEVEL_LIST_CAP {
+        return ERR_ARENA_FULL;
+    }
+    k.lvl_list_len = k.lvl_list_len + param_len;
+    var li: u32 = 0;
+    while li < param_len {
+        let lp_name: NameId = k.param_list[(param_off + li) as usize];
+        let lp: LevelId = mk_level(inout k, LK_PARAM, lp_name, 0);
+        if lp == INVALID_ID {
+            return k.last_err;
+        }
+        k.lvl_list[(ind_lvls_off + li) as usize] = lp;
+        li = li + 1;
+    }
+
+    // Collect parameter binder metadata from ind_ty
+    var p_names: [u32; 16] = @zeroed();
+    var p_bis: [u8; 16] = @zeroed();
+    var p_tys: [u32; 16] = @zeroed();
+    var pcur: ExprId = ind_ty;
+    var p_i: u32 = 0;
+    while p_i < num_params {
+        p_names[p_i as usize] = k.expr_f0[pcur as usize];
+        p_bis[p_i as usize] = k.expr_bi[pcur as usize];
+        p_tys[p_i as usize] = k.expr_f1[pcur as usize];
+        pcur = k.expr_f2[pcur as usize];
+        p_i = p_i + 1;
+    }
+
+    // Build inductive application `T params...` for motive & major (simple non-indexed case)
+    var rec_body: ExprId = INVALID_ID;
+    if num_indices == 0 {
+        // Major type: `T.{ps} P_0..P_{p-1}` shifted past motive + num_ctors minor premises
+        var t_app_motive: ExprId = mk_const(inout k, ind_name, ind_lvls_off, param_len);
+        p_i = 0;
+        while p_i < num_params {
+            let pb: ExprId = mk_bvar(inout k, num_params - 1 - p_i);
+            t_app_motive = mk_app(inout k, t_app_motive, pb);
+            p_i = p_i + 1;
+        }
+        let motive_sort: ExprId = mk_sort(inout k, motive_sort_lvl);
+        let t_name: NameId = mk_name_str2(inout k, 0, 116, 48); // "t0"
+        let m_name: NameId = mk_name_str2(inout k, 0, 109, 48); // "m0"
+        let motive_ty: ExprId = mk_forall(inout k, BI_DEFAULT, t_name, t_app_motive, motive_sort);
+
+        // Return type: `motive t` where motive is BVar(num_ctors + 1), t is BVar(0)
+        let mv_b: ExprId = mk_bvar(inout k, num_ctors + 1);
+        let t0_b: ExprId = mk_bvar(inout k, 0);
+        let ret_ty: ExprId = mk_app(inout k, mv_b, t0_b);
+        // Major type: `T.{ps} P_0..P_{p-1}` shifted by (1 + num_ctors)
+        var t_app_major: ExprId = mk_const(inout k, ind_name, ind_lvls_off, param_len);
+        p_i = 0;
+        while p_i < num_params {
+            let b_idx: u32 = num_ctors + 1 + num_params - 1 - p_i;
+            let pb2: ExprId = mk_bvar(inout k, b_idx);
+            t_app_major = mk_app(inout k, t_app_major, pb2);
+            p_i = p_i + 1;
+        }
+        var acc: ExprId = mk_forall(inout k, BI_DEFAULT, t_name, t_app_major, ret_ty);
+
+        // Wrap minor premises right to left
+        var rci: u32 = num_ctors;
+        while rci > 0 {
+            rci = rci - 1;
+            let c_slot_i: usize = (ctor_off + rci) as usize;
+            let c_ty_s: ExprId = k.ctor_type[c_slot_i];
+            let c_name_s: NameId = k.ctor_name[c_slot_i];
+            let c_rmask_s: u32 = k.ctor_rec_mask[c_slot_i];
+            let c_nf_s: u32 = k.ctor_num_fields[c_slot_i];
+            let minor_ty: ExprId = build_rec_minor_type(
+                inout k,
+                c_ty_s,
+                c_name_s,
+                ind_lvls_off,
+                param_len,
+                num_params,
+                rci,
+                c_rmask_s,
+                c_nf_s
+            );
+            if minor_ty == INVALID_ID {
+                return k.last_err;
+            }
+            acc = mk_forall(inout k, BI_DEFAULT, c_name_s, minor_ty, acc);
+        }
+
+        // Wrap motive binder
+        acc = mk_forall(inout k, BI_DEFAULT, m_name, motive_ty, acc);
+
+        // Wrap param binders right to left
+        var rpi: u32 = num_params;
+        while rpi > 0 {
+            rpi = rpi - 1;
+            acc = mk_forall(inout k, p_bis[rpi as usize], p_names[rpi as usize], p_tys[rpi as usize], acc);
+        }
+        rec_body = acc;
+    } else {
+        // Indexed inductive fallback: still register DK_REC with ind_ty so iota reduction works
+        rec_body = ind_ty;
+    }
+
+    let rec_did: DeclId = env_add_decl(
+        inout k,
+        DK_REC,
+        rec_name,
+        rec_body,
+        ind_idx,
+        rec_poff,
+        rec_plen
+    );
+    if rec_did == INVALID_ID {
+        return k.last_err;
+    }
+
+    k.decls_checked = k.decls_checked + 1;
+    return ERR_OK;
+}
+
+@no_recursion
+fn check_quot_decl(inout k: LeanKernel) -> u32 {
+    if k.quot_registered != 0 {
+        return ERR_OK;
+    }
+    // Quot.lift requires Eq in environment (fail closed if missing)
+    let eq_name: NameId = find_name_str2(in k, 0, 69, 113); // "Eq"
+    if eq_name == INVALID_ID || env_find_decl(in k, eq_name) == INVALID_ID {
+        return ERR_UNKNOWN_CONST;
+    }
+
+    let u_name: NameId = mk_name_str2(inout k, 0, 117, 113); // "uq"
+    let v_name: NameId = mk_name_str2(inout k, 0, 118, 113); // "vq"
+    let a_name: NameId = mk_name_str2(inout k, 0, 97, 113);  // "aq"
+    let b_name: NameId = mk_name_str2(inout k, 0, 98, 113);  // "bq"
+    let r_name: NameId = mk_name_str2(inout k, 0, 114, 113); // "rq"
+    let f_name: NameId = mk_name_str2(inout k, 0, 102, 113); // "fq"
+    let h_name: NameId = mk_name_str2(inout k, 0, 104, 113); // "hq"
+    let x_name: NameId = mk_name_str2(inout k, 0, 120, 113); // "xq"
+    let y_name: NameId = mk_name_str2(inout k, 0, 121, 113); // "yq"
+    let q_name_var: NameId = mk_name_str2(inout k, 0, 113, 48); // "q0"
+
+    let quot_n: NameId = mk_name_str4(inout k, 0, 81, 117, 111, 116); // "Quot"
+    let mk_n: NameId = mk_name_str2(inout k, quot_n, 109, 107); // "Quot.mk"
+    let lift_n: NameId = mk_name_str4(inout k, quot_n, 108, 105, 102, 116); // "Quot.lift"
+    let ind_n: NameId = mk_name_str3(inout k, quot_n, 105, 110, 100); // "Quot.ind"
+
+    let l_u: LevelId = mk_level(inout k, LK_PARAM, u_name, 0);
+    let l_v: LevelId = mk_level(inout k, LK_PARAM, v_name, 0);
+    let sort_u: ExprId = mk_sort(inout k, l_u);
+    let sort_v: ExprId = mk_sort(inout k, l_v);
+    let prop: ExprId = mk_sort(inout k, 0);
+
+    if ((k.param_list_len as usize) + 6) > PARAM_LIST_CAP
+        || ((k.lvl_list_len as usize) + 2) > LEVEL_LIST_CAP
+    {
+        return ERR_ARENA_FULL;
+    }
+    let po_u: u32 = k.param_list_len;
+    k.param_list[po_u as usize] = u_name;
+    k.param_list_len = k.param_list_len + 1;
+
+    let po_uv: u32 = k.param_list_len;
+    k.param_list[po_uv as usize] = u_name;
+    k.param_list[(po_uv + 1) as usize] = v_name;
+    k.param_list_len = k.param_list_len + 2;
+
+    let lo_u: u32 = k.lvl_list_len;
+    k.lvl_list[lo_u as usize] = l_u;
+    k.lvl_list_len = k.lvl_list_len + 1;
+
+    let lo_v: u32 = k.lvl_list_len;
+    k.lvl_list[lo_v as usize] = l_v;
+    k.lvl_list_len = k.lvl_list_len + 1;
+
+    let b0: ExprId = mk_bvar(inout k, 0);
+    let b1: ExprId = mk_bvar(inout k, 1);
+    let b2: ExprId = mk_bvar(inout k, 2);
+    let b3: ExprId = mk_bvar(inout k, 3);
+    let b4: ExprId = mk_bvar(inout k, 4);
+
+    // r_ty = (a -> a -> Prop) where a is BVar(0)
+    let r_inner: ExprId = mk_forall(inout k, BI_DEFAULT, y_name, b1, prop);
+    let r_ty: ExprId = mk_forall(inout k, BI_DEFAULT, x_name, b0, r_inner);
+
+    // Quot.{u} : (α : Sort u) -> (r : α -> α -> Prop) -> Sort u
+    let quot_r_inner: ExprId = mk_forall(inout k, BI_DEFAULT, r_name, r_ty, sort_u);
+    let quot_ty: ExprId = mk_forall(inout k, BI_DEFAULT, a_name, sort_u, quot_r_inner);
+
+    // Quot.mk.{u} : (α : Sort u) -> (r : α -> α -> Prop) -> α -> Quot.{u} α r
+    let q_c: ExprId = mk_const(inout k, quot_n, lo_u, 1);
+    let q_a2: ExprId = mk_app(inout k, q_c, b2);
+    let q_ar_under_a: ExprId = mk_app(inout k, q_a2, b1);
+    let mk_t1: ExprId = mk_forall(inout k, BI_DEFAULT, x_name, b1, q_ar_under_a);
+    let mk_t2: ExprId = mk_forall(inout k, BI_DEFAULT, r_name, r_ty, mk_t1);
+    let mk_ty: ExprId = mk_forall(inout k, BI_DEFAULT, a_name, sort_u, mk_t2);
+
+    // Quot.lift.{u, v} : (α : Sort u) -> (r : α -> α -> Prop) -> (β : Sort v) ->
+    //   (f : α -> β) -> ((a b : α) -> r a b -> Eq.{v} β (f a) (f b)) -> Quot.{u} α r -> β
+    let f_ty: ExprId = mk_forall(inout k, BI_DEFAULT, x_name, b2, b1);
+    let eq_c: ExprId = mk_const(inout k, eq_name, lo_v, 1);
+    let fa_e: ExprId = mk_app(inout k, b3, b2);
+    let fb_e: ExprId = mk_app(inout k, b3, b1);
+    let r_a: ExprId = mk_app(inout k, b4, b1);
+    let r_ab: ExprId = mk_app(inout k, r_a, b0);
+    let eq_b: ExprId = mk_app(inout k, eq_c, b4);
+    let eq_fa: ExprId = mk_app(inout k, eq_b, fa_e);
+    let eq_ab: ExprId = mk_app(inout k, eq_fa, fb_e);
+    let h_t1: ExprId = mk_forall(inout k, BI_DEFAULT, h_name, r_ab, eq_ab);
+    let h_t2: ExprId = mk_forall(inout k, BI_DEFAULT, y_name, b4, h_t1);
+    let h_ty: ExprId = mk_forall(inout k, BI_DEFAULT, x_name, b3, h_t2);
+    let q_lift_a: ExprId = mk_app(inout k, q_c, b4);
+    let q_ar_lift: ExprId = mk_app(inout k, q_lift_a, b3);
+    let lift_tail: ExprId = mk_forall(inout k, BI_DEFAULT, q_name_var, q_ar_lift, b3);
+    let l_t1: ExprId = mk_forall(inout k, BI_DEFAULT, h_name, h_ty, lift_tail);
+    let l_t2: ExprId = mk_forall(inout k, BI_DEFAULT, f_name, f_ty, l_t1);
+    let l_t3: ExprId = mk_forall(inout k, BI_DEFAULT, b_name, sort_v, l_t2);
+    let l_t4: ExprId = mk_forall(inout k, BI_DEFAULT, r_name, r_ty, l_t3);
+    let lift_ty: ExprId = mk_forall(inout k, BI_DEFAULT, a_name, sort_u, l_t4);
+
+    // Quot.ind.{u} : (α : Sort u) -> (r : α -> α -> Prop) -> (β : Quot.{u} α r -> Prop) ->
+    //   ((a : α) -> β (Quot.mk.{u} α r a)) -> (q : Quot.{u} α r) -> β q
+    let q_ind_a: ExprId = mk_app(inout k, q_c, b1);
+    let q_ar_ind: ExprId = mk_app(inout k, q_ind_a, b0);
+    let ind_beta_ty: ExprId = mk_forall(inout k, BI_DEFAULT, q_name_var, q_ar_ind, prop);
+    let mk_c: ExprId = mk_const(inout k, mk_n, lo_u, 1);
+    let mk_1: ExprId = mk_app(inout k, mk_c, b3);
+    let mk_2: ExprId = mk_app(inout k, mk_1, b2);
+    let mk_ara: ExprId = mk_app(inout k, mk_2, b0);
+    let ind_h_body: ExprId = mk_app(inout k, b1, mk_ara);
+    let ind_h_ty: ExprId = mk_forall(inout k, BI_DEFAULT, x_name, b2, ind_h_body);
+    let q_ind2_a: ExprId = mk_app(inout k, q_c, b3);
+    let q_ar_ind2: ExprId = mk_app(inout k, q_ind2_a, b2);
+    let ind_ret: ExprId = mk_app(inout k, b2, b0);
+    let ind_tail: ExprId = mk_forall(inout k, BI_DEFAULT, q_name_var, q_ar_ind2, ind_ret);
+    let i_t1: ExprId = mk_forall(inout k, BI_DEFAULT, h_name, ind_h_ty, ind_tail);
+    let i_t2: ExprId = mk_forall(inout k, BI_DEFAULT, b_name, ind_beta_ty, i_t1);
+    let i_t3: ExprId = mk_forall(inout k, BI_DEFAULT, r_name, r_ty, i_t2);
+    let ind_ty: ExprId = mk_forall(inout k, BI_DEFAULT, a_name, sort_u, i_t3);
+
+    if env_add_decl(inout k, DK_QUOT, quot_n, quot_ty, 0, po_u, 1) == INVALID_ID {
+        return k.last_err;
+    }
+    if env_add_decl(inout k, DK_QUOT_MK, mk_n, mk_ty, 0, po_u, 1) == INVALID_ID {
+        return k.last_err;
+    }
+    if env_add_decl(inout k, DK_QUOT_LIFT, lift_n, lift_ty, 0, po_uv, 2) == INVALID_ID {
+        return k.last_err;
+    }
+    if env_add_decl(inout k, DK_QUOT_IND, ind_n, ind_ty, 0, po_u, 1) == INVALID_ID {
+        return k.last_err;
+    }
+
+    k.quot_registered = 1;
     k.decls_checked = k.decls_checked + 1;
     return ERR_OK;
 }
@@ -2099,11 +3577,97 @@ fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: us
         return check_decl(inout k, DK_THM, name, ty, val, poff, pcount);
     }
 
-    // Known unsupported top-level construct tags fail closed with ERR_UNSUPPORTED_CONSTRUCT
-    if t0l >= 2 && buf[t0o] == 35 {
-        if tok_eq4(in buf, t0o, t0l, 35, 73, 78, 68) {
-            return ERR_UNSUPPORTED_CONSTRUCT;
+    // "#IND" <num_params> <type_name> <type_expr> <num_ctors> (<ctor_name> <ctor_type>)* <param>*
+    if tok_eq4(in buf, t0o, t0l, 35, 73, 78, 68) {
+        if ntok < 5 {
+            return ERR_PARSE_ERROR;
         }
+        var num_params: u32 = 0;
+        var nidx: u32 = 0;
+        var tidx: u32 = 0;
+        var num_ctors: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[1], tok_len[1], inout num_params)
+            || !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout tidx)
+            || !parse_u32_tok(in buf, tok_off[4], tok_len[4], inout num_ctors)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        if num_ctors > 16 || ntok < 5 + ((num_ctors as usize) * 2) {
+            return ERR_PARSE_ERROR;
+        }
+        let ind_name: NameId = lookup_exp_name(in k, nidx);
+        let ind_ty: ExprId = lookup_exp_expr(in k, tidx);
+        if ind_name == INVALID_ID || ind_ty == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        var c_names: [u32; 16] = @zeroed();
+        var c_types: [u32; 16] = @zeroed();
+        var ci: usize = 0;
+        while ci < (num_ctors as usize) {
+            var cn_idx: u32 = 0;
+            var ct_idx: u32 = 0;
+            let base: usize = 5 + ci * 2;
+            if !parse_u32_tok(in buf, tok_off[base], tok_len[base], inout cn_idx)
+                || !parse_u32_tok(in buf, tok_off[base + 1], tok_len[base + 1], inout ct_idx)
+            {
+                return ERR_PARSE_ERROR;
+            }
+            let cn: NameId = lookup_exp_name(in k, cn_idx);
+            let ct: ExprId = lookup_exp_expr(in k, ct_idx);
+            if cn == INVALID_ID || ct == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            c_names[ci] = cn;
+            c_types[ci] = ct;
+            ci = ci + 1;
+        }
+        let p_start: usize = 5 + ((num_ctors as usize) * 2);
+        let pcount: u32 = (ntok - p_start) as u32;
+        if ((k.param_list_len as usize) + (pcount as usize)) > PARAM_LIST_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let poff: u32 = k.param_list_len;
+        k.param_list_len = k.param_list_len + pcount;
+        var pi: u32 = 0;
+        while pi < pcount {
+            var pidx: u32 = 0;
+            let ti: usize = p_start + (pi as usize);
+            if !parse_u32_tok(in buf, tok_off[ti], tok_len[ti], inout pidx) {
+                return ERR_PARSE_ERROR;
+            }
+            let pname: NameId = lookup_exp_name(in k, pidx);
+            if pname == INVALID_ID {
+                return ERR_PARSE_ERROR;
+            }
+            k.param_list[(poff + pi) as usize] = pname;
+            pi = pi + 1;
+        }
+        return check_ind_decl(
+            inout k,
+            num_params,
+            ind_name,
+            ind_ty,
+            num_ctors,
+            in c_names,
+            in c_types,
+            poff,
+            pcount
+        );
+    }
+
+    // "#QUOT" (registers Quot, Quot.mk, Quot.lift, Quot.ind; requires Eq in env)
+    if t0l == 5 && buf[t0o] == 35 && buf[t0o + 1] == 81 && buf[t0o + 2] == 85
+        && buf[t0o + 3] == 79 && buf[t0o + 4] == 84
+    {
+        if ntok != 1 {
+            return ERR_PARSE_ERROR;
+        }
+        return check_quot_decl(inout k);
+    }
+
+    // Fail closed on unknown top-level directive tags
+    if t0l >= 2 && buf[t0o] == 35 {
         return ERR_PARSE_ERROR;
     }
 
@@ -2466,12 +4030,76 @@ fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: us
         return ERR_OK;
     }
 
-    // Unsupported expr tags: #ELN, #ELS, #EJ
-    if tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 78)
-        || tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 83)
-        || tok_eq3(in buf, tag_o, tag_l, 35, 69, 74)
-    {
-        return ERR_UNSUPPORTED_CONSTRUCT;
+    // "#ELN" <nat_u32>
+    if tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 78) {
+        if ntok != 3 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var nval: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nval) {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_lit_nat(inout k, nval);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#ELS" <str_token>
+    if tok_eq4(in buf, tag_o, tag_l, 35, 69, 76, 83) {
+        if ntok != 3 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        let s_off_src: usize = tok_off[2];
+        let s_len_src: usize = tok_len[2];
+        if ((k.str_len as usize) + s_len_src) > STR_BUF_CAP {
+            return ERR_ARENA_FULL;
+        }
+        let dst_off: usize = k.str_len as usize;
+        var si: usize = 0;
+        while si < s_len_src {
+            k.str_buf[dst_off + si] = buf[s_off_src + si];
+            si = si + 1;
+        }
+        k.str_len = k.str_len + (s_len_src as u32);
+        let eid: ExprId = mk_lit_str(inout k, dst_off as u32, s_len_src as u32);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
+    }
+
+    // "#EJ" <type_name> <field_idx> <struct_expr>
+    if tok_eq3(in buf, tag_o, tag_l, 35, 69, 74) {
+        if ntok != 5 || (out_idx as usize) >= EXPR_CAP {
+            return ERR_PARSE_ERROR;
+        }
+        var nidx: u32 = 0;
+        var fidx: u32 = 0;
+        var sidx: u32 = 0;
+        if !parse_u32_tok(in buf, tok_off[2], tok_len[2], inout nidx)
+            || !parse_u32_tok(in buf, tok_off[3], tok_len[3], inout fidx)
+            || !parse_u32_tok(in buf, tok_off[4], tok_len[4], inout sidx)
+        {
+            return ERR_PARSE_ERROR;
+        }
+        let sname: NameId = lookup_exp_name(in k, nidx);
+        let sexpr: ExprId = lookup_exp_expr(in k, sidx);
+        if sname == INVALID_ID || sexpr == INVALID_ID {
+            return ERR_PARSE_ERROR;
+        }
+        let eid: ExprId = mk_proj(inout k, sname, fidx, sexpr);
+        if eid == INVALID_ID {
+            return k.last_err;
+        }
+        k.exp_exprs[out_idx as usize] = eid;
+        k.exp_expr_set[out_idx as usize] = 1;
+        return ERR_OK;
     }
 
     // Fail closed on any unknown tag
