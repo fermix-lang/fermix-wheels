@@ -1,0 +1,25 @@
+[package]
+format = "FMXPKG/1"
+name = "fmx_lean4_kernel"
+version = "0.1.0"
+kind = "library"
+category = "formal"
+license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
+description = "Pure-Fermix freestanding Lean 4 M0 type-checking kernel with hash-consed flat Arena, lean4export flat-stream parser, universe normalization, WHNF/def-eq, Prop proof irrelevance, and strict fail-closed error codes"
+
+[entrypoints]
+source = "fmx_lean4_kernel.fmx"
+verifier = "verify.py"
+abi_header = "lib"
+
+[capabilities]
+using = []
+forbid_raw_ffi = true
+freestanding = true
+c_stds = ["c89", "c99", "c23"]
+
+[targets]
+platforms = ["fermix-os", "freestanding"]
+arches = ["any"]
+abis = ["fmx-abi-1"]
+runtime = "fermix_std"

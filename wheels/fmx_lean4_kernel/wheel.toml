@@ -1,0 +1,8 @@
+[wheel]
+name = "fmx_lean4_kernel"
+category = "formal"
+entry = "fmx_lean4_kernel.fmx"
+verifier = "verify.py"
+forbid_raw_ffi = true
+description = "Pure-Fermix freestanding Lean 4 M0 type-checking kernel with hash-consed flat Arena, lean4export flat-stream parser, universe normalization, WHNF/def-eq, Prop proof irrelevance, and strict fail-closed error codes"
+abi_header = "lib"
