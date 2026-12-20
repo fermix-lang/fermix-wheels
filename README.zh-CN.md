@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
 [![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25446058.svg)](https://doi.org/10.5281/zenodo.25446058)
 
 使用 **100% 纯 Fermix** 编写的真实系统级基础设施轮子库——通过版本化工具链契约（[`TOOLCHAIN.toml`](TOOLCHAIN.toml)）与编译器本体仓库（[`fermix-lang/fermix`](https://github.com/fermix-lang/fermix)）严格隔离，专职承担「**以造真实基建检验编译器（Wheel-Driven Dogfooding）**」的端到端狗粮压测与生态孵化。
 
