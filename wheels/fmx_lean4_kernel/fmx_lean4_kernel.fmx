@@ -66,6 +66,10 @@ const ERR_LEVEL_MISMATCH: u32 = 8;
 const ERR_UNSUPPORTED_CONSTRUCT: u32 = 9;
 const ERR_NON_STRICTLY_POSITIVE: u32 = 10;
 const ERR_INVALID_PROJ: u32 = 11;
+const ERR_DUPLICATE_DECL: u32 = 12;
+const ERR_SORRY_AX: u32 = 13;
+const ERR_DUP_UNIV_PARAM: u32 = 14;
+const ERR_UNDECL_UNIV_PARAM: u32 = 15;
 
 // ---------------------------------------------------------------------------
 // IR node kinds
@@ -203,11 +207,14 @@ pub frozen struct LeanKernel {
     last_err: u32,
     error_line: u32,
     decls_checked: u32,
+    axiom_count: u32,
+    reject_sorry: u8,
 }
 
 pub frozen struct KernelReport {
     code: u32,
     decls_checked: u32,
+    axiom_count: u32,
     names_used: u32,
     levels_used: u32,
     exprs_used: u32,
@@ -313,6 +320,18 @@ export "C" fn l4k_err_unsupported() -> u32 { return ERR_UNSUPPORTED_CONSTRUCT; }
 export "C" fn l4k_err_non_strictly_positive() -> u32 { return ERR_NON_STRICTLY_POSITIVE; }
 @no_recursion
 export "C" fn l4k_err_invalid_proj() -> u32 { return ERR_INVALID_PROJ; }
+@no_recursion
+export "C" fn l4k_err_duplicate_decl() -> u32 { return ERR_DUPLICATE_DECL; }
+@no_recursion
+export "C" fn l4k_err_sorry_ax() -> u32 { return ERR_SORRY_AX; }
+@no_recursion
+export "C" fn l4k_err_dup_univ_param() -> u32 { return ERR_DUP_UNIV_PARAM; }
+@no_recursion
+export "C" fn l4k_err_undecl_univ_param() -> u32 { return ERR_UNDECL_UNIV_PARAM; }
+@no_recursion
+export "C" fn l4k_set_reject_sorry(inout k: LeanKernel, enable: u8) {
+    k.reject_sorry = enable;
+}
 
 // ---------------------------------------------------------------------------
 // Initialization & accounting
@@ -382,6 +401,8 @@ export "C" fn l4k_init(inout k: LeanKernel) {
     k.last_err = ERR_OK;
     k.error_line = 0;
     k.decls_checked = 0;
+    k.axiom_count = 0;
+    k.reject_sorry = 0;
 }
 
 @no_recursion
@@ -409,6 +430,7 @@ fn make_report(in k: LeanKernel, code: u32) -> KernelReport {
     var r: KernelReport = @zeroed();
     r.code = code;
     r.decls_checked = k.decls_checked;
+    r.axiom_count = k.axiom_count;
     r.names_used = k.name_count;
     r.levels_used = k.lvl_count;
     r.exprs_used = k.expr_count;
@@ -1106,7 +1128,7 @@ fn env_add_decl(
     param_len: u32
 ) -> DeclId {
     if env_find_decl(in k, name) != INVALID_ID {
-        return fail_with(inout k, ERR_PARSE_ERROR);
+        return fail_with(inout k, ERR_DUPLICATE_DECL);
     }
     if (k.decl_count as usize) >= DECL_CAP {
         return fail_with(inout k, ERR_ARENA_FULL);
@@ -2540,6 +2562,13 @@ fn try_struct_eta(inout k: LeanKernel, ctor_e: ExprId, other: ExprId, depth: u32
     {
         return false;
     }
+    var pi: usize = 0;
+    while pi < num_p {
+        if !is_def_eq_rec(inout k, args[pi], o_args[pi], depth + 1) {
+            return false;
+        }
+        pi = pi + 1;
+    }
     var fi: usize = 0;
     while fi < nf {
         let proj_e: ExprId = mk_proj(inout k, s_name, fi as u32, other);
@@ -2682,6 +2711,142 @@ export "C" fn l4k_is_def_eq(inout k: LeanKernel, t: ExprId, s: ExprId) -> bool {
 // Declaration checking
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// M2 Soundness Audit Helpers (sorryAx, universe parameter hygiene)
+// ---------------------------------------------------------------------------
+
+@no_recursion
+fn is_sorry_ax_name(in k: LeanKernel, name: NameId) -> bool {
+    if name >= k.name_count {
+        return false;
+    }
+    let ni: usize = name as usize;
+    if k.name_kind[ni] != NK_STR || k.name_parent[ni] != 0 || k.name_len[ni] != 7 {
+        return false;
+    }
+    let off: usize = k.name_data[ni] as usize;
+    if off + 7 > (k.str_len as usize) {
+        return false;
+    }
+    return k.str_buf[off] == 115     // 's'
+        && k.str_buf[off + 1] == 111 // 'o'
+        && k.str_buf[off + 2] == 114 // 'r'
+        && k.str_buf[off + 3] == 114 // 'r'
+        && k.str_buf[off + 4] == 121 // 'y'
+        && k.str_buf[off + 5] == 65  // 'A'
+        && k.str_buf[off + 6] == 120; // 'x'
+}
+
+@no_recursion
+fn has_dup_univ_params(in k: LeanKernel, param_off: u32, param_len: u32) -> bool {
+    var i: u32 = 0;
+    while i < param_len {
+        let p_i: NameId = k.param_list[(param_off + i) as usize];
+        var j: u32 = i + 1;
+        while j < param_len {
+            if p_i == k.param_list[(param_off + j) as usize] {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+@no_recursion
+fn univ_param_in_list(in k: LeanKernel, pname: NameId, param_off: u32, param_len: u32) -> bool {
+    var i: u32 = 0;
+    while i < param_len {
+        if k.param_list[(param_off + i) as usize] == pname {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lvl_params_declared_rec(
+    in k: LeanKernel,
+    l: LevelId,
+    param_off: u32,
+    param_len: u32,
+    depth: u32
+) -> bool {
+    if depth > MAX_CHECK_DEPTH || l >= k.lvl_count {
+        return false;
+    }
+    let li: usize = l as usize;
+    let kind: u8 = k.lvl_kind[li];
+    if kind == LK_ZERO {
+        return true;
+    }
+    if kind == LK_PARAM {
+        return univ_param_in_list(in k, k.lvl_a[li], param_off, param_len);
+    }
+    if kind == LK_SUCC {
+        return lvl_params_declared_rec(in k, k.lvl_a[li], param_off, param_len, depth + 1);
+    }
+    if kind == LK_MAX || kind == LK_IMAX {
+        return lvl_params_declared_rec(in k, k.lvl_a[li], param_off, param_len, depth + 1)
+            && lvl_params_declared_rec(in k, k.lvl_b[li], param_off, param_len, depth + 1);
+    }
+    return false;
+}
+
+fn expr_univ_params_declared_rec(
+    in k: LeanKernel,
+    e: ExprId,
+    param_off: u32,
+    param_len: u32,
+    depth: u32
+) -> bool {
+    if depth > MAX_CHECK_DEPTH || e >= k.expr_count {
+        return false;
+    }
+    let ei: usize = e as usize;
+    let kind: u8 = k.expr_kind[ei];
+    if kind == EK_BVAR || kind == EK_LIT_NAT || kind == EK_LIT_STR {
+        return true;
+    }
+    if kind == EK_SORT {
+        return lvl_params_declared_rec(in k, k.expr_f0[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_CONST {
+        let loff: u32 = k.expr_f1[ei];
+        let llen: u32 = k.expr_f2[ei];
+        var i: u32 = 0;
+        while i < llen {
+            let idx: usize = (loff + i) as usize;
+            if idx >= LEVEL_LIST_CAP {
+                return false;
+            }
+            if !lvl_params_declared_rec(in k, k.lvl_list[idx], param_off, param_len, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if kind == EK_APP {
+        return expr_univ_params_declared_rec(in k, k.expr_f0[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_LAM || kind == EK_FORALL {
+        return expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_LET {
+        return expr_univ_params_declared_rec(in k, k.expr_f1[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1)
+            && expr_univ_params_declared_rec(in k, k.expr_f3[ei], param_off, param_len, depth + 1);
+    }
+    if kind == EK_PROJ {
+        return expr_univ_params_declared_rec(in k, k.expr_f2[ei], param_off, param_len, depth + 1);
+    }
+    return false;
+}
+
 @no_recursion
 fn check_decl(
     inout k: LeanKernel,
@@ -2692,6 +2857,24 @@ fn check_decl(
     param_off: u32,
     param_len: u32
 ) -> u32 {
+    if env_find_decl(in k, name) != INVALID_ID {
+        return ERR_DUPLICATE_DECL;
+    }
+    if has_dup_univ_params(in k, param_off, param_len) {
+        return ERR_DUP_UNIV_PARAM;
+    }
+    if !expr_univ_params_declared_rec(in k, ty, param_off, param_len, 0) {
+        return ERR_UNDECL_UNIV_PARAM;
+    }
+    if kind == DK_DEF || kind == DK_THM {
+        if !expr_univ_params_declared_rec(in k, val, param_off, param_len, 0) {
+            return ERR_UNDECL_UNIV_PARAM;
+        }
+    }
+    if k.reject_sorry != 0 && kind == DK_AXIOM && is_sorry_ax_name(in k, name) {
+        return ERR_SORRY_AX;
+    }
+
     k.ctx_len = 0;
     // Declaration type must be a valid Sort
     let ty_of_ty: ExprId = infer_type_rec(inout k, ty, 0);
@@ -2723,6 +2906,9 @@ fn check_decl(
     let did: DeclId = env_add_decl(inout k, kind, name, ty, val, param_off, param_len);
     if did == INVALID_ID {
         return k.last_err;
+    }
+    if kind == DK_AXIOM {
+        k.axiom_count = k.axiom_count + 1;
     }
     k.decls_checked = k.decls_checked + 1;
     return ERR_OK;
@@ -2881,7 +3067,32 @@ fn check_ind_decl(
         return ERR_ARENA_FULL;
     }
     if env_find_decl(in k, ind_name) != INVALID_ID {
-        return ERR_PARSE_ERROR;
+        return ERR_DUPLICATE_DECL;
+    }
+    if has_dup_univ_params(in k, param_off, param_len) {
+        return ERR_DUP_UNIV_PARAM;
+    }
+    if !expr_univ_params_declared_rec(in k, ind_ty, param_off, param_len, 0) {
+        return ERR_UNDECL_UNIV_PARAM;
+    }
+    var pre_ci: u32 = 0;
+    while pre_ci < num_ctors {
+        let pcn: NameId = c_names[pre_ci as usize];
+        let pct: ExprId = c_types[pre_ci as usize];
+        if pcn == ind_name || env_find_decl(in k, pcn) != INVALID_ID {
+            return ERR_DUPLICATE_DECL;
+        }
+        var pre_cj: u32 = 0;
+        while pre_cj < pre_ci {
+            if pcn == c_names[pre_cj as usize] {
+                return ERR_DUPLICATE_DECL;
+            }
+            pre_cj = pre_cj + 1;
+        }
+        if !expr_univ_params_declared_rec(in k, pct, param_off, param_len, 0) {
+            return ERR_UNDECL_UNIV_PARAM;
+        }
+        pre_ci = pre_ci + 1;
     }
 
     // 1. Check inductive type former itself is a valid Sort
@@ -2992,6 +3203,7 @@ fn check_ind_decl(
         if conc_head == INVALID_ID || conc_head >= k.expr_count
             || k.expr_kind[conc_head as usize] != EK_CONST
             || k.expr_f0[conc_head as usize] != ind_name
+            || conc_nargs != ((num_params + num_indices) as usize)
         {
             return ERR_TYPE_MISMATCH;
         }
@@ -3421,8 +3633,8 @@ fn lookup_exp_expr(in k: LeanKernel, idx: u32) -> ExprId {
 
 @no_recursion
 fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: usize) -> u32 {
-    var tok_off: [usize; 16] = @zeroed();
-    var tok_len: [usize; 16] = @zeroed();
+    var tok_off: [usize; 32] = @zeroed();
+    var tok_len: [usize; 32] = @zeroed();
     var ntok: usize = 0;
 
     var pos: usize = line_off;
@@ -4113,6 +4325,33 @@ fn process_line(inout k: LeanKernel, in buf: [u8], line_off: usize, line_len: us
 @no_recursion
 export "C" fn l4k_check_export(inout k: LeanKernel, in buf: [u8]) -> KernelReport {
     l4k_init(inout k);
+    let total: usize = buf.len;
+    var pos: usize = 0;
+    var lineno: u32 = 1;
+
+    while pos < total {
+        let start: usize = pos;
+        while pos < total && buf[pos] != 10 {
+            pos = pos + 1;
+        }
+        let rc: u32 = process_line(inout k, in buf, start, pos - start);
+        if rc != ERR_OK {
+            k.last_err = rc;
+            k.error_line = lineno;
+            return make_report(in k, rc);
+        }
+        if pos < total && buf[pos] == 10 {
+            pos = pos + 1;
+        }
+        lineno = lineno + 1;
+    }
+    return make_report(in k, ERR_OK);
+}
+
+@no_recursion
+export "C" fn l4k_check_export_strict(inout k: LeanKernel, in buf: [u8]) -> KernelReport {
+    l4k_init(inout k);
+    k.reject_sorry = 1;
     let total: usize = buf.len;
     var pos: usize = 0;
     var lineno: u32 = 1;
