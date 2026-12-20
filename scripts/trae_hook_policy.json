@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "repo": "fermix-lang/fermix-wheels",
+  "session_start_context": "[fermix-wheels Redlines & 4-Lane Trae Protocol] (1) Pure Fermix Boundary: never use `raw(FFI)`, `using(FFI)`, `extern \"C\"`, or `as *void` in `forbid_raw_ffi` wheels. (2) Toolchain Integrity: never downgrade or weaken `TOOLCHAIN.toml`. (3) Protected paths: `TOOLCHAIN.toml`, `.trae/**`, `.github/workflows/**`, `scripts/verify_governance.py`, `scripts/verify_wheels.py`, `scripts/trae_hook_guard.py`, `scripts/trae_hook_policy.json`, and root `TODO.md`. (4) 4-Lane Trae Claiming & PR Gate: claim only `agent:ready` issues (never `human:architecture`) with `lane:agent-1..4` + `status:in-progress`; work on a feature branch; never force-push or self-merge; place `<details><summary>简体中文</summary>...</details>` before `## Summary` with `## Verification` checkboxes.",
+  "protected_exact_paths": [
+    "TODO.md",
+    "TOOLCHAIN.toml",
+    "scripts/verify_governance.py",
+    "scripts/verify_wheels.py",
+    "scripts/trae_hook_guard.py",
+    "scripts/trae_hook_policy.json"
+  ],
+  "protected_dir_prefixes": [
+    ".trae",
+    ".github/workflows"
+  ],
+  "protected_globs": [],
+  "protected_exemptions": [],
+  "protected_branches": [
+    "main",
+    "master"
+  ],
+  "local_gate_commands": [
+    {
+      "label": "verify_governance",
+      "command": [
+        "{python}",
+        "scripts/verify_governance.py"
+      ],
+      "timeout": 60
+    },
+    {
+      "label": "unittest",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests"
+      ],
+      "timeout": 60
+    }
+  ],
+  "in_progress_label": "status:in-progress"
+}
