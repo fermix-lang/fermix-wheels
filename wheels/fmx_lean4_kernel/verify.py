@@ -1192,7 +1192,10 @@ def main() -> int:
         )
         print(run([str(host_bin), str(WHEEL_DIR / "fixtures"), *real_oleans], cwd=work))
         c23_label = c23_flag.replace("-std=", "")
-        print(f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, {c23_label}=OK, ilp32={ilp32_status}")
+        print(
+            f"[fmx_lean4_kernel] C standards: c89=OK, c99=OK, "
+            f"{c23_label}=OK, ilp32={ilp32_status}"
+        )
         print(f"[fmx_lean4_kernel] native .o section sizes:\n{text_size_info}")
         print(wasm_info)
     return 0
