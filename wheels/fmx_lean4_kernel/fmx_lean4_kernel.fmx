@@ -1,9 +1,10 @@
 module fmx_lean4_kernel;
 
-// Pure-Fermix, 100% freestanding, low-memory Lean 4 type-checking kernel (M0).
+// Pure-Fermix, 100% freestanding, low-memory Lean 4 type-checking kernel (M0-M3).
 // Strict fail-closed semantics with zero C++ fallback, zero heap allocation,
-// zero extern "C", zero raw(FFI), zero raw(Mem), and built-in lean4export
-// flat line-protocol parser.
+// zero extern "C", zero raw(FFI), zero raw(Mem), built-in lean4export flat
+// line-protocol parser, inductive/recursor/quotient checking, and read-only
+// .olean parser/validator with stable C export ABI.
 
 // ---------------------------------------------------------------------------
 // Capacity constants (sized for low-memory LP64 and ILP32 / wasm32 hosts)
