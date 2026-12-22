@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -782,6 +783,42 @@ int main(int argc, char **argv) {
         free(obuf);
     }
 
+    /* Synthetic valid v2 .olean buffer (128 bytes) for deterministic v2 coverage */
+    uint8_t base_v2[128];
+    memset(base_v2, 0, sizeof(base_v2));
+    memcpy(base_v2, "olean", 5);
+    base_v2[5] = 2u; /* version 2 (header_size = 96, root_ptr at offset 88) */
+    base_v2[6] = 1u; /* flags */
+    memcpy(base_v2 + 7, "4.37.0", 6);
+    memset(base_v2 + 40, 'b', 40); /* valid 40-char hex githash */
+    uint64_t baddr = 0x10000000ULL;
+    uint64_t rptr_v2 = baddr + 96ULL;
+    uint64_t cptr_v2 = baddr + 112ULL;
+    memcpy(base_v2 + 80, &baddr, 8);
+    memcpy(base_v2 + 88, &rptr_v2, 8);
+    /* Root object at offset 96: rc=0, cs_sz=16, other=1, tag=0, field[0]=cptr_v2 */
+    uint16_t r_cs = 16u;
+    memcpy(base_v2 + 96 + 4, &r_cs, 2);
+    base_v2[96 + 6] = 1u;
+    base_v2[96 + 7] = 0u;
+    memcpy(base_v2 + 104, &cptr_v2, 8);
+    /* Child object at offset 112: rc=0, cs_sz=8, other=0, tag=0 */
+    uint16_t c_cs = 8u;
+    memcpy(base_v2 + 112 + 4, &c_cs, 2);
+    OleanHeader oh_v2 = l4k_parse_olean_header(base_v2, sizeof(base_v2));
+    assert(oh_v2.err_code == E_OK);
+    assert(oh_v2.version == 2u);
+    assert(oh_v2.lean_ver_len == 6u);
+    assert(oh_v2.githash_valid == 1u);
+    assert(oh_v2.module_offset == 0u);
+    assert(oh_v2.root_offset == 96u);
+    assert(oh_v2.root_rc == 0u);
+    assert(oh_v2.root_cs_sz == 16u);
+    assert(oh_v2.root_other == 1u);
+    assert(oh_v2.root_tag == 0u);
+    assert(oh_v2.file_size == sizeof(base_v2));
+    assert(l4k_validate_olean_readonly(base_v2, sizeof(base_v2)) == E_OK);
+
     /* Synthetic valid v4 .olean buffer (128 bytes) for adversarial mutation */
     uint8_t base_v4[128];
     memset(base_v4, 0, sizeof(base_v4));
@@ -790,7 +827,6 @@ int main(int argc, char **argv) {
     base_v4[6] = 1u; /* flags */
     memcpy(base_v4 + 7, "4.37.0", 6);
     memset(base_v4 + 40, 'a', 40); /* valid 40-char hex githash */
-    uint64_t baddr = 0x10000000ULL;
     uint64_t mod_off = 104ULL;
     uint64_t rptr = baddr + 104ULL;
     uint64_t cptr = baddr + 120ULL;
@@ -798,13 +834,11 @@ int main(int argc, char **argv) {
     memcpy(base_v4 + 88, &mod_off, 8);
     memcpy(base_v4 + 96, &rptr, 8);
     /* Root object at offset 104: rc=0, cs_sz=16, other=1, tag=0, field[0]=cptr */
-    uint16_t r_cs = 16u;
     memcpy(base_v4 + 104 + 4, &r_cs, 2);
     base_v4[104 + 6] = 1u;
     base_v4[104 + 7] = 0u;
     memcpy(base_v4 + 112, &cptr, 8);
     /* Child object at offset 120: rc=0, cs_sz=8, other=0, tag=0 */
-    uint16_t c_cs = 8u;
     memcpy(base_v4 + 120 + 4, &c_cs, 2);
     assert(l4k_validate_olean_readonly(base_v4, sizeof(base_v4)) == E_OK);
 
@@ -881,6 +915,32 @@ int main(int argc, char **argv) {
     /* 20. Corrupt child rc != 0 */
     memcpy(mut, base_v4, sizeof(mut));
     mut[120] = 2u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 21. v2 truncated at 96 bytes (root_off + 8 > total) */
+    assert(l4k_validate_olean_readonly(base_v2, 96u) == E_OL_OOB); olean_neg++;
+    /* 22. v4 module_offset < 104 (pointing inside header) */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = 96ULL; memcpy(mut + 88, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 23. v4 root_off < header_size (root_ptr = base_addr + 88) */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 88ULL; memcpy(mut + 96, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 24. root_cs_sz < 8 */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint16_t bad = 4u; memcpy(mut + 104 + 4, &bad, 2); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 25. misaligned root_cs_sz (12) */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint16_t bad = 12u; memcpy(mut + 104 + 4, &bad, 2); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 26. 8 + root_other * 8 > root_cs_sz (declared child count overflows cs_sz) */
+    memcpy(mut, base_v4, sizeof(mut));
+    mut[104 + 6] = 2u;
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+    /* 27. child object ctag > 249 */
+    memcpy(mut, base_v4, sizeof(mut));
+    mut[120 + 7] = 250u;
     assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
 
     printf(
@@ -1113,6 +1173,18 @@ def main() -> int:
 
     cc = shlex.split(args.cc)
     real_oleans = discover_real_oleans()
+    if not real_oleans:
+        print(
+            "[fmx_lean4_kernel] note: no local ~/.elan/toolchains .olean files found; "
+            "relying on synthetic v2/v4 vectors"
+        )
+        if os.environ.get("FMX_REQUIRE_OLEAN") == "1":
+            print(
+                "[fmx_lean4_kernel] ERROR: FMX_REQUIRE_OLEAN=1 but no local "
+                ".olean files were discovered",
+                file=sys.stderr,
+            )
+            return 1
     with tempfile.TemporaryDirectory(prefix="fmx_lean4_kernel_") as td:
         work = Path(td)
         diag = work / "fmx_lean4_kernel.diag"
