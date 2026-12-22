@@ -26,6 +26,9 @@ enum JsonMode {
     InLitFalse,
     InLitNull,
     Failed,
+    ExpectLowSurrogateSlash,
+    ExpectLowSurrogateU,
+    InLowSurrogateHex,
 }
 
 pub frozen struct JsonSummary {
@@ -71,17 +74,17 @@ fn is_digit(b: i64) -> bool {
 }
 
 @flatten
-fn is_hex(b: i64) -> bool {
+fn hex_val(b: i64) -> i64 {
     if b >= 48 && b <= 57 {
-        return true;
+        return b - 48;
     }
     if b >= 65 && b <= 70 {
-        return true;
+        return b - 55;
     }
     if b >= 97 && b <= 102 {
-        return true;
+        return b - 87;
     }
-    return false;
+    return -1;
 }
 
 fn fail_at(inout st: JsonScanner, code: i64) -> i64 {
@@ -302,18 +305,65 @@ fn step_byte(inout st: JsonScanner, b: i64) -> i64 {
             if b == 117 {
                 // '\uXXXX'
                 st.unicode_rem = 4;
+                st.lit_idx = 0;
                 st.mode = JsonMode.InUnicodeHex;
                 return 0;
             }
             return fail_at(inout st, -5);
         },
         JsonMode.InUnicodeHex => {
-            if !is_hex(b) {
+            let hv: i64 = hex_val(b);
+            if hv < 0 {
                 return fail_at(inout st, -5);
             }
+            st.lit_idx = (st.lit_idx << 4) | hv;
             st.unicode_rem = st.unicode_rem - 1;
             if st.unicode_rem == 0 {
-                st.mode = JsonMode.InString;
+                let cp: i64 = st.lit_idx;
+                st.lit_idx = 0;
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate (U+D800..U+DBFF) must be followed by \uDC00..\uDFFF.
+                    st.mode = JsonMode.ExpectLowSurrogateSlash;
+                } else if cp >= 56320 && cp <= 57343 {
+                    // Unpaired low surrogate (U+DC00..U+DFFF) forbidden by RFC 8259.
+                    return fail_at(inout st, -5);
+                } else {
+                    st.mode = JsonMode.InString;
+                }
+            }
+            return 0;
+        },
+        JsonMode.ExpectLowSurrogateSlash => {
+            if b == 92 {
+                st.mode = JsonMode.ExpectLowSurrogateU;
+                return 0;
+            }
+            return fail_at(inout st, -5);
+        },
+        JsonMode.ExpectLowSurrogateU => {
+            if b == 117 {
+                st.unicode_rem = 4;
+                st.lit_idx = 0;
+                st.mode = JsonMode.InLowSurrogateHex;
+                return 0;
+            }
+            return fail_at(inout st, -5);
+        },
+        JsonMode.InLowSurrogateHex => {
+            let hv: i64 = hex_val(b);
+            if hv < 0 {
+                return fail_at(inout st, -5);
+            }
+            st.lit_idx = (st.lit_idx << 4) | hv;
+            st.unicode_rem = st.unicode_rem - 1;
+            if st.unicode_rem == 0 {
+                let cp: i64 = st.lit_idx;
+                st.lit_idx = 0;
+                if cp >= 56320 && cp <= 57343 {
+                    st.mode = JsonMode.InString;
+                } else {
+                    return fail_at(inout st, -5);
+                }
             }
             return 0;
         },

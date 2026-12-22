@@ -81,6 +81,9 @@ static void assert_invalid(const char *s, size_t n, int64_t expected_err) {
 }
 
 int main(void) {
+    // ABI invariance: JsonScanner layout must stay 624 bytes
+    assert(sizeof(JsonScanner) == 624);
+
     // 1. Valid scalars, containers, numbers, escapes, unicode, nesting
     assert_valid("null", 0, 0, 0, 0, 1, 0);
     assert_valid("true", 0, 0, 0, 0, 1, 0);
@@ -96,6 +99,13 @@ int main(void) {
         " \t\r\n{\"name\":\"fermix\",\"ver\":[0,2,true,false,null,{\"ok\":-3.14e2}]}\n",
         2, 1, 4, 3, 3, 3
     );
+    // UTF-16 BMP boundaries & valid surrogate pairs (values + object keys)
+    assert_valid("\"\\uD7FF\\uE000\"", 0, 0, 1, 0, 0, 0);
+    assert_valid("\"\\uD800\\uDC00\"", 0, 0, 1, 0, 0, 0);
+    assert_valid("\"\\uDBFF\\uDFFF\"", 0, 0, 1, 0, 0, 0);
+    assert_valid("\"\\uD83D\\uDE00\"", 0, 0, 1, 0, 0, 0);
+    assert_valid("\"\\ud83d\\ude00\"", 0, 0, 1, 0, 0, 0);
+    assert_valid("{\"\\uD83D\\uDE00\":1}", 1, 0, 1, 1, 0, 1);
 
     // 2. Exact maximum nesting depth = 64 must pass; depth = 65 must fail with -7
     char d64[130];
@@ -145,9 +155,23 @@ int main(void) {
     assert_invalid("trux", 4, -8);                    // invalid literal
     assert_invalid("nulL", 4, -8);                    // case-sensitive literal
     assert_invalid("fals", 4, -9);                    // truncated false
+    // UTF-16 surrogate-pair adversarial rejections (RFC 8259 §7)
+    assert_invalid("\"\\uD800\"", 8, -5);            // lone min high surrogate
+    assert_invalid("\"\\uDBFF\"", 8, -5);            // lone max high surrogate
+    assert_invalid("\"\\uDC00\"", 8, -5);            // lone min low surrogate
+    assert_invalid("\"\\uDFFF\"", 8, -5);            // lone max low surrogate
+    assert_invalid("\"\\uD800\\uD800\"", 14, -5);  // high + high surrogate
+    assert_invalid("\"\\uD800\\n\"", 10, -5);      // high + non-u escape
+    assert_invalid("\"\\uD800\\u0041\"", 14, -5);  // high + BMP escape
+    assert_invalid("\"\\uD800\\uD7FF\"", 14, -5);  // high + below low surrogate
+    assert_invalid("\"\\uD800\\uE000\"", 14, -5);  // high + above low surrogate
+    assert_invalid("{\"\\uD800\":1}", 12, -5);      // lone high surrogate in object key
+    assert_invalid("\"\\uD83D", 7, -9);              // truncated EOF expecting low slash
+    assert_invalid("\"\\uD83D\\", 8, -9);          // truncated EOF expecting low u
+    assert_invalid("\"\\uD83D\\uDE", 11, -9);      // truncated EOF inside low hex
 
     printf(
-        "fmx_json C23 ASan+UBSan PASS (valid=12, depth64=1, adversarial=31, state_size=%zuB)\n",
+        "fmx_json C23 ASan+UBSan PASS (valid=18, depth64=1, adversarial=44, state_size=%zuB)\n",
         sizeof(JsonScanner)
     );
     return 0;
