@@ -56,6 +56,17 @@ void fermix_trap_code(uint32_t code) {{
     abort();
 }}
 
+static void recompute_ustar_checksum(uint8_t hdr[512]) {{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 512; ++i) {{
+        sum += (i >= 148 && i < 156) ? (uint32_t)0x20 : (uint32_t)hdr[i];
+    }}
+    memset(hdr + 148, 0, 8);
+    snprintf((char *)(hdr + 148), 7, "%06o", sum);
+    hdr[154] = 0;
+    hdr[155] = 0x20;
+}}
+
 int main(void) {{
     static const uint8_t kArchive[] = {{ {arr} }};
     const size_t n = sizeof(kArchive);
@@ -121,7 +132,89 @@ int main(void) {{
         == TarErr_BufferTooSmall
     );
 
-    printf("[fmx_tar] PASS: USTAR tarfile vectors + builder round-trip + 5 adversarial PoCs\\n");
+    /* 11. Adversarial: non-octal digit ('8') in size with valid checksum */
+    uint8_t bad_octal[512];
+    memcpy(bad_octal, kArchive, 512);
+    memcpy(bad_octal + 124, "00000000080\\0", 12);
+    recompute_ustar_checksum(bad_octal);
+    assert(tar_parse_header(bad_octal, 512, 0).err == TarErr_InvalidOctal);
+
+    /* 12. Adversarial: trailing garbage after NUL and after space in size */
+    uint8_t trail_nul[512];
+    memcpy(trail_nul, kArchive, 512);
+    memcpy(trail_nul + 124, "0000000\\0X\\0\\0\\0", 12);
+    recompute_ustar_checksum(trail_nul);
+    assert(tar_parse_header(trail_nul, 512, 0).err == TarErr_InvalidOctal);
+
+    uint8_t trail_sp[512];
+    memcpy(trail_sp, kArchive, 512);
+    memcpy(trail_sp + 124, "0000000 Z\\0\\0\\0", 12);
+    recompute_ustar_checksum(trail_sp);
+    assert(tar_parse_header(trail_sp, 512, 0).err == TarErr_InvalidOctal);
+
+    /* 13. Adversarial: SizeOverflow (4 GiB = 0o40000000000 > 0xFFFFFFFF) */
+    uint8_t size_ovf[512];
+    memcpy(size_ovf, kArchive, 512);
+    memcpy(size_ovf + 124, "40000000000\\0", 12);
+    recompute_ustar_checksum(size_ovf);
+    assert(tar_parse_header(size_ovf, 512, 0).err == TarErr_SizeOverflow);
+
+    /* 14. Adversarial: path traversal, absolute path, backslash, prefix, embedded NUL (parse) */
+    const char *bad_names[] = {{
+        "/etc/passwd",
+        "../escape",
+        "a/../b",
+        "..",
+        "a\\\\b"
+    }};
+    for (size_t bi = 0; bi < sizeof(bad_names) / sizeof(bad_names[0]); ++bi) {{
+        uint8_t bad_p[512];
+        memcpy(bad_p, kArchive, 512);
+        memset(bad_p, 0, 100);
+        memcpy(bad_p, bad_names[bi], strlen(bad_names[bi]));
+        recompute_ustar_checksum(bad_p);
+        assert(tar_parse_header(bad_p, 512, 0).err == TarErr_InvalidPath);
+    }}
+
+    /* 15. Adversarial: USTAR prefix traversal (offset 345) */
+    uint8_t bad_pfx[512];
+    memcpy(bad_pfx, kArchive, 512);
+    memset(bad_pfx + 345, 0, 155);
+    memcpy(bad_pfx + 345, "../pfx", 6);
+    recompute_ustar_checksum(bad_pfx);
+    assert(tar_parse_header(bad_pfx, 512, 0).err == TarErr_InvalidPath);
+
+    /* 16. Adversarial: embedded NUL smuggling inside 100B name field */
+    uint8_t nul_smug[512];
+    memcpy(nul_smug, kArchive, 512);
+    memset(nul_smug, 0, 100);
+    memcpy(nul_smug, "safe.txt\\0../evil", 16);
+    recompute_ustar_checksum(nul_smug);
+    assert(tar_parse_header(nul_smug, 512, 0).err == TarErr_InvalidPath);
+
+    /* 17. Adversarial: builder rejects absolute, traversal, backslash, embedded NUL */
+    uint8_t blk[512];
+    const uint8_t b_abs[] = "/abs";
+    const uint8_t b_rel[] = "../rel";
+    const uint8_t b_bs[] = "a\\\\b";
+    const uint8_t b_nul[] = {{'o', 'k', 0, 'b', 'a', 'd'}};
+    assert(tar_build_ustar_header(blk, 512, b_abs, 4, 0644, 0, 0, '0') == TarErr_InvalidPath);
+    assert(tar_build_ustar_header(blk, 512, b_rel, 6, 0644, 0, 0, '0') == TarErr_InvalidPath);
+    assert(tar_build_ustar_header(blk, 512, b_bs, 3, 0644, 0, 0, '0') == TarErr_InvalidPath);
+    assert(tar_build_ustar_header(blk, 512, b_nul, 6, 0644, 0, 0, '0') == TarErr_InvalidPath);
+
+    /* 18. Positive regressions: legitimate double-dot substrings ("docs/a..b.txt", "..hidden") */
+    const uint8_t ok_dots1[] = "docs/a..b.txt";
+    assert(tar_build_ustar_header(blk, 512, ok_dots1, 13, 0644, 0, 0, '0') == TarErr_Ok);
+    assert(tar_parse_header(blk, 512, 0).err == TarErr_Ok);
+    const uint8_t ok_dots2[] = "..hidden";
+    assert(tar_build_ustar_header(blk, 512, ok_dots2, 8, 0644, 0, 0, '0') == TarErr_Ok);
+    assert(tar_parse_header(blk, 512, 0).err == TarErr_Ok);
+
+    /* 19. Verify TarErr_InvalidPath discriminant == 8 (C ABI stability) */
+    assert((uint32_t)TarErr_InvalidPath == 8u);
+
+    printf("[fmx_tar] PASS: USTAR vectors + builder + 19 adversarial checks\\n");
     return 0;
 }}
 """

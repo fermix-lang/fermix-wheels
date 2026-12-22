@@ -17,6 +17,7 @@ pub enum TarErr {
     SizeOverflow,
     TruncatedPayload,
     BufferTooSmall,
+    InvalidPath,
 }
 
 pub frozen struct TarHeaderView {
@@ -109,6 +110,20 @@ fn parse_octal_field(buf: [u8], start: u32, field_len: u32) -> TarOctalParse {
         i = i + 1;
     }
 
+    // Reject trailing non-terminator garbage; allow any mix of NUL (0x00) and space (0x20)
+    // to stay compatible with POSIX USTAR checksum fields ("\0 ").
+    while i < field_len {
+        let pos: u32 = start + i;
+        if pos >= total {
+            return out;
+        }
+        let tb: u8 = buf[pos];
+        if tb != 0x00 && tb != 0x20 {
+            return out;
+        }
+        i = i + 1;
+    }
+
     out.val = acc;
     out.ok = true;
     return out;
@@ -152,8 +167,89 @@ fn is_zero_block(buf: [u8], offset: u32) -> bool {
 }
 
 @no_recursion
+fn validate_tar_path_component(
+    buf: [u8],
+    start: u32,
+    field_len: u32,
+    is_fixed_field: bool,
+) -> bool {
+    if buf.len > (0xFFFFFFFF as usize) {
+        return false;
+    }
+    let total: u32 = buf.len as u32;
+    var end_pos: u32 = 0;
+    if !@checked_add.[u32](start, field_len, inout end_pos) || end_pos > total {
+        return false;
+    }
+
+    // Determine effective string length up to first NUL and reject embedded NUL smuggling.
+    var eff_len: u32 = field_len;
+    var i: u32 = 0;
+    var saw_nul: bool = false;
+    while i < field_len {
+        let b: u8 = buf[start + i];
+        if !saw_nul {
+            if b == 0x00 {
+                if !is_fixed_field {
+                    return false;
+                }
+                saw_nul = true;
+                eff_len = i;
+            }
+        } else {
+            if b != 0x00 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+
+    if eff_len == 0 {
+        return true;
+    }
+
+    // Reject absolute POSIX paths.
+    if buf[start] == 0x2F {
+        return false;
+    }
+
+    // Walk '/'-delimited segments: reject backslashes ('\') and exact ".." segments.
+    var seg_start: u32 = 0;
+    i = 0;
+    while i <= eff_len {
+        var at_sep: bool = false;
+        if i == eff_len {
+            at_sep = true;
+        } else {
+            let b: u8 = buf[start + i];
+            if b == 0x5C {
+                return false;
+            }
+            if b == 0x2F {
+                at_sep = true;
+            }
+        }
+        if at_sep {
+            let seg_len: u32 = i - seg_start;
+            if seg_len == 2 &&
+               buf[start + seg_start] == 0x2E &&
+               buf[start + seg_start + 1] == 0x2E {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+@no_recursion
 export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
     var out: TarHeaderView = @zeroed();
+    if archive.len > (0xFFFFFFFF as usize) {
+        out.err = TarErr.SizeOverflow;
+        return out;
+    }
     let total: u32 = archive.len as u32;
     var hdr_end: u32 = 0;
     if !@checked_add.[u32](offset, 512, inout hdr_end) || hdr_end > total {
@@ -221,8 +317,17 @@ export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
         return out;
     }
 
+    if !validate_tar_path_component(archive, offset, 100, true) ||
+       !validate_tar_path_component(archive, offset + 345, 155, true) {
+        out.err = TarErr.InvalidPath;
+        return out;
+    }
     out.name_offset = offset;
     out.name_len = cstr_len_bounded(archive, offset, 100);
+    if out.name_len == 0 {
+        out.err = TarErr.InvalidPath;
+        return out;
+    }
     out.prefix_offset = offset + 345;
     out.prefix_len = cstr_len_bounded(archive, offset + 345, 155);
     out.mode = p_mode.val as u32;
@@ -241,6 +346,10 @@ export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
 @no_recursion
 export "C" fn tar_count_entries(archive: [u8]) -> TarScanSummary {
     var out: TarScanSummary = @zeroed();
+    if archive.len > (0xFFFFFFFF as usize) {
+        out.err = TarErr.SizeOverflow;
+        return out;
+    }
     var off: u32 = 0;
     let total: u32 = archive.len as u32;
 
@@ -255,8 +364,18 @@ export "C" fn tar_count_entries(archive: [u8]) -> TarScanSummary {
             out.err = TarErr.Ok;
             return out;
         }
-        out.entry_count = out.entry_count + 1;
-        out.total_payload_bytes = out.total_payload_bytes + hdr.size;
+        var next_count: u32 = 0;
+        if !@checked_add.[u32](out.entry_count, 1, inout next_count) {
+            out.err = TarErr.SizeOverflow;
+            return out;
+        }
+        var next_bytes: u64 = 0;
+        if !@checked_add.[u64](out.total_payload_bytes, hdr.size, inout next_bytes) {
+            out.err = TarErr.SizeOverflow;
+            return out;
+        }
+        out.entry_count = next_count;
+        out.total_payload_bytes = next_bytes;
         off = hdr.next_offset;
     }
 
@@ -298,6 +417,9 @@ export "C" fn tar_build_ustar_header(
     }
     if name.len == 0 || name.len > 100 {
         return TarErr.BufferTooSmall;
+    }
+    if !validate_tar_path_component(name, 0, name.len as u32, false) {
+        return TarErr.InvalidPath;
     }
 
     var i: usize = 0;
