@@ -46,7 +46,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | Cryptography / AEAD | Pure-Fermix zero-alloc freestanding RFC 8439 ChaCha20-Poly1305 AEAD (constant-time 20-round ChaCha20 + radix-$2^{26}$ Poly1305 + constant-time tag verify) | `fermix check`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, ASan+UBSan (official RFC 8439 §2.5.2 & §2.8.2 test vectors + tamper rejection) |
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | Fermix ABI 1.0.0-beta.2 / Resilient | Flagship `"FMX1"` opaque-handle resilient KV store (`resilient struct KvStore` opaque forward decl + `fermix_vwt_t` VWT + fallible `-> i64 ! KvErr` C ABI) | `fermix check`, `export-h` zero private-field leak audit (`FERMIX_VWT_MAGIC`), freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, ASan+UBSan |
 | [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | Bare-Metal / Concurrency | Pure-Fermix `@align(64)` cache-line ticket lock, `SeqCounter`, `@packed` hardware descriptors (`HwRingDesc`/`IdtGateDesc`), `@offset_of`/`@alignof`, `static var` under `raw(Mem)`, audited `@asm`/`@global_asm`, `@interrupt`/`@naked` handlers, `E2` stack closures, `E4` capability aliases, and direct `emit --lib` `FmxClosure` + `type` aliases | `fermix check`, `emit --lib` header audit (`FmxClosure`/`FMX_PACKED`/`typedef`), freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (`@global_asm` marker + 256-entry IDT vector boundary dogfood) |
-| [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | Assets / Encoding | Pure-Fermix arch-independent `FMXPKG1` read-only asset bundle verifier (`O(log N)` TOC + IEEE CRC-32) and `FMXENC1` Unicode glyph/encoding table codec + RFC 3629 UTF-8 stepper for `fermix-os#27` | `fermix check`, `emit --lib` header audit, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan against real `pack_registry.py` `FMXPKG1` blobs |
+| [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | Assets / Encoding | Pure-Fermix arch-independent canonical 40B/40B `FMXPKG1` + `FMXSIG1` asset bundle verifier (`O(log N)` TOC + external `strtab` + IEEE CRC-32; depends on `fmx_crc32`) and `FMXENC1` Unicode glyph/encoding table codec + RFC 3629 UTF-8 stepper for `fermix-os#27` | `fermix check`, `emit --lib` header audit, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan against signed `pack_registry.py` 40B/40B `FMXPKG1` + `FMXSIG1` blobs & extracted `fmx_crc32` dep |
 | [`wheels/fmx_str_fmt`](wheels/fmx_str_fmt/) | Text / Formatting | Zero-alloc byte-slice search/trim helpers and overflow-checked decimal/hex integer formatting & parsing (`fmt_u64_dec`, `fmt_i64_dec`, `fmt_u64_hex`, `parse_*`) | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (`INT64_MIN`/`UINT64_MAX` & overflow gates) |
 | [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | Memory / Allocators | Zero-heap freestanding aligned `BumpArena` (with scoped `arena_mark`/`arena_restore`) and 64-slot generational `SlabPool` preventing double-free & stale handles | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (alignment, OOM, and generation-bump gates) |
 | [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | Collections / Data Structures | Zero-heap 64-slot open-addressing `HashMap64` with splitmix64 key mixing, tombstone reuse, and FNV-1a 64-bit byte-slice hashing | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (FNV-1a vectors, full/update, tombstone churn) |
@@ -105,13 +105,13 @@ The repository is a versioned `FMXPKG/1` software and read-only asset source con
 # absence of Rust/Cargo, and deterministic pack + SHA-256 roundtrip
 python3 scripts/validate_fmxpkg.py
 
-# Build deterministic FMXPKG1 containers, manifest.json, and SHA256SUMS
-python3 scripts/pack_registry.py
-python3 scripts/pack_registry.py --verify-dist
+# Build deterministic signed 40B/40B FMXPKG1 + FMXSIG1 containers, manifest.json, and SHA256SUMS
+python3 scripts/pack_registry.py --ephemeral-key
+python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>
 
 # Validate only, or pack a package together with its dependency closure
 python3 scripts/pack_registry.py --validate
-python3 scripts/pack_registry.py --package fmx_os_desktop
+python3 scripts/pack_registry.py --ephemeral-key --package fmx_os_desktop
 ```
 
 `--verify-dist` enforces canonical deterministic `manifest.json` ordering, strict `SHA256SUMS` coverage/ordering/path hygiene, capability/`c_stds`/SemVer/target/ABI/OS metadata, dependency closure/acyclicity, integrity digests, and byte-level TOC/payload SHA-256/CRC-32 cross-checks. Both `scripts/pack_registry.py` and `scripts/validate_fmxpkg.py` use only the Python standard library.

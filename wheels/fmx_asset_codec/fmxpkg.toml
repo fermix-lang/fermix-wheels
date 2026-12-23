@@ -23,3 +23,6 @@ platforms = ["fermix-os", "freestanding"]
 arches = ["any"]
 abis = ["fmx-abi-1"]
 runtime = "fermix_std"
+
+[dependencies]
+fmx_crc32 = "^0.1.0"

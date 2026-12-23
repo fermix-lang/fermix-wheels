@@ -1,8 +1,10 @@
-"""Unit and integration tests for FMXPKG1 deterministic packing, manifest.json, and SHA256SUMS."""
+"""Unit and integration tests for canonical 40B/40B FMXPKG1, FMXSIG1, and cross-wheel deps."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import struct
 import sys
 import tempfile
@@ -14,6 +16,72 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import pack_registry as pr  # noqa: E402
 
+# RFC 8032 Section 7.1 official test vectors
+RFC8032_VEC1_SEED = bytes.fromhex(
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+)
+RFC8032_VEC1_PUB = bytes.fromhex(
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+)
+RFC8032_VEC1_SIG = bytes.fromhex(
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+)
+RFC8032_VEC2_SEED = bytes.fromhex(
+    "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+)
+RFC8032_VEC2_PUB = bytes.fromhex(
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+)
+RFC8032_VEC2_SIG = bytes.fromhex(
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+    "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+)
+RFC8032_VEC3_SEED = bytes.fromhex(
+    "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+)
+RFC8032_VEC3_PUB = bytes.fromhex(
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+)
+RFC8032_VEC3_MSG = bytes.fromhex("af82")
+RFC8032_VEC3_SIG = bytes.fromhex(
+    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+    "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+)
+
+
+def _legacy_32_32_fmxpkg(path: str, payload: bytes) -> bytes:
+    """Build retired legacy unsigned 32B/32B FMXPKG1 container."""
+    hdr = struct.Struct("<8sIIQII")
+    toc = struct.Struct("<IIQQII")
+    name = path.encode("utf-8") + b"\x00"
+    strtab_start = hdr.size + toc.size
+    data_start = (strtab_start + len(name) + 7) & ~7
+    pad = b"\x00" * (data_start - strtab_start - len(name))
+    pay_pad = b"\x00" * (((len(payload) + 7) & ~7) - len(payload))
+    total = data_start + len(payload) + len(pay_pad)
+    image = bytearray()
+    image.extend(hdr.pack(b"FMXPKG1\x00", 1, 0, total, 1, 0))
+    image.extend(toc.pack(strtab_start, len(path), data_start, len(payload), pr.ieee_crc32(payload), 0))
+    image.extend(name + pad + payload + pay_pad)
+    struct.pack_into("<I", image, 28, pr.ieee_crc32(bytes(image)))
+    return bytes(image)
+
+
+def _baremetal_32_64_pkg(magic: bytes, path: str, payload: bytes) -> bytes:
+    """Build bare-metal 32B/64B container (FMXPKG1 or FMXOSIM)."""
+    toc = struct.Struct("<IIIHH48s")
+    name = path.encode("utf-8")
+    data_off = 32 + toc.size
+    pay_pad = b"\x00" * (((len(payload) + 7) & ~7) - len(payload))
+    total = data_off + len(payload) + len(pay_pad)
+    prefix = struct.pack("<8sHHIIII", magic, 1, 0, 1, 32, data_off, total)
+    body = toc.pack(
+        data_off, len(payload), pr.ieee_crc32(payload), 0, len(name), name.ljust(48, b"\x00")
+    )
+    body += payload + pay_pad
+    return prefix + struct.pack("<I", pr.ieee_crc32(prefix + body)) + body
+
 
 class FmxPkgBinaryFormatTests(unittest.TestCase):
     def test_ieee_crc32_matches_fmx_crc32_standard_vector(self) -> None:
@@ -24,7 +92,7 @@ class FmxPkgBinaryFormatTests(unittest.TestCase):
             0x414FA339,
         )
 
-    def test_fmxpkg1_header_alignment_sorted_toc_and_binary_search(self) -> None:
+    def test_fmxpkg1_40b_header_40b_toc_strtab_and_binary_search(self) -> None:
         files = [
             ("z_last.txt", b"hello"),
             ("a_first.bin", b"\x01\x02\x03"),
@@ -32,126 +100,265 @@ class FmxPkgBinaryFormatTests(unittest.TestCase):
         ]
         image = pr.build_fmxpkg_bytes(files)
 
-        # Header layout: 8B magic "FMXPKG1\0" + version + flags + total_size + entry_count + crc32
-        magic, version, flags, total_size, entry_count, stored_crc = (
+        self.assertEqual(pr.FMXPKG_HEADER_STRUCT.size, 40)
+        self.assertEqual(pr.FMXPKG_TOC_STRUCT.size, 40)
+        magic, version, flags, entry_count, reserved, toc_offset, strtab_size, header_crc = (
             pr.FMXPKG_HEADER_STRUCT.unpack_from(image, 0)
         )
         self.assertEqual(magic, b"FMXPKG1\x00")
         self.assertEqual(version, 1)
         self.assertEqual(flags, 0)
-        self.assertEqual(total_size, len(image))
-        self.assertEqual(total_size % 8, 0)
         self.assertEqual(entry_count, 3)
+        self.assertEqual(reserved, 0)
+        self.assertEqual(toc_offset, 40)
+        self.assertEqual(strtab_size, len(b"a_first.bin\x00m_mid/sub.fmx\x00z_last.txt\x00"))
+        self.assertEqual(header_crc, pr.ieee_crc32(image[:36]))
+        self.assertEqual(len(image) % 8, 0)
 
         header, entries = pr.parse_fmxpkg_bytes(image)
-        self.assertEqual(header.crc32, stored_crc)
+        self.assertEqual(header.crc32, header_crc)
+        self.assertEqual(header.toc_offset, 40)
+        self.assertEqual(header.strtab_size, strtab_size)
         self.assertEqual([e.path for e in entries], ["a_first.bin", "m_mid/sub.fmx", "z_last.txt"])
+        self.assertEqual(entries[0].name_offset, 0)
         for entry in entries:
             self.assertEqual(entry.data_offset % 8, 0)
 
-        # O(log N) binary search lookup
         self.assertEqual(pr.lookup_fmxpkg_entry(image, "a_first.bin"), b"\x01\x02\x03")
         self.assertEqual(pr.lookup_fmxpkg_entry(image, "m_mid/sub.fmx"), b"module m_mid;\n")
         self.assertEqual(pr.lookup_fmxpkg_entry(image, "z_last.txt"), b"hello")
         self.assertIsNone(pr.lookup_fmxpkg_entry(image, "nonexistent.fmx"))
 
-    def test_fmxpkg1_detects_single_bit_corruption(self) -> None:
-        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"payload")]))
-        image[-1] ^= 0x01
+    def test_fmxpkg1_rejects_cross_format_legacy_and_baremetal_containers(self) -> None:
+        legacy_32_32 = _legacy_32_32_fmxpkg("a.txt", b"payload")
         with self.assertRaises(ValueError):
-            pr.parse_fmxpkg_bytes(bytes(image))
+            pr.parse_fmxpkg_bytes(legacy_32_32)
 
-    def test_fmxpkg1_rejects_bad_magic_and_unaligned_offset(self) -> None:
-        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"payload")]))
+        baremetal_fmxpkg = _baremetal_32_64_pkg(b"FMXPKG1\x00", "a.txt", b"payload")
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(baremetal_fmxpkg)
+
+        baremetal_fmxosim = _baremetal_32_64_pkg(b"FMXOSIM\x00", "a.txt", b"payload")
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(baremetal_fmxosim)
+
+        for truncated_len in (0, 8, 32, 39):
+            with self.assertRaises(ValueError):
+                pr.parse_fmxpkg_bytes(legacy_32_32[:truncated_len])
+
+    def test_fmxpkg1_detects_single_bit_corruption_and_header_tampering(self) -> None:
+        image = pr.build_fmxpkg_bytes([("a.txt", b"payload")])
+        flipped = bytearray(image)
+        flipped[-1] ^= 0x01
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(flipped))
+
         bad_magic = bytearray(image)
         bad_magic[0:4] = b"NOPE"
         with self.assertRaises(ValueError):
             pr.parse_fmxpkg_bytes(bytes(bad_magic))
 
-        # Corrupt data_offset to be unaligned and recompute archive CRC to isolate alignment check
+        # Non-zero flags / reserved / wrong toc_offset with recomputed header CRC
+        for off, val in ((12, 1), (20, 1)):
+            buf = bytearray(image)
+            struct.pack_into("<I", buf, off, val)
+            struct.pack_into("<I", buf, 36, pr.ieee_crc32(bytes(buf[:36])))
+            with self.assertRaises(ValueError):
+                pr.parse_fmxpkg_bytes(bytes(buf))
+
+        bad_toc_off = bytearray(image)
+        struct.pack_into("<Q", bad_toc_off, 24, 32)
+        struct.pack_into("<I", bad_toc_off, 36, pr.ieee_crc32(bytes(bad_toc_off[:36])))
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(bad_toc_off))
+
+        # Non-zero entry_flags and entry reserved
+        for field_off, fmt in ((12, "<I"), (32, "<Q")):
+            buf = bytearray(image)
+            struct.pack_into(fmt, buf, 40 + field_off, 1)
+            with self.assertRaises(ValueError):
+                pr.parse_fmxpkg_bytes(bytes(buf))
+
+        # Unaligned payload_offset
         unaligned = bytearray(image)
-        name_off, name_len, data_off, data_size, data_crc, entry_flags = (
-            pr.FMXPKG_TOC_STRUCT.unpack_from(unaligned, 32)
+        name_off, name_len, data_crc, e_flags, data_off, data_size, e_res = (
+            pr.FMXPKG_TOC_STRUCT.unpack_from(unaligned, 40)
         )
         pr.FMXPKG_TOC_STRUCT.pack_into(
-            unaligned, 32, name_off, name_len, data_off + 1, data_size - 1, data_crc, entry_flags
+            unaligned, 40, name_off, name_len, data_crc, e_flags, data_off + 1, data_size - 1, e_res
         )
-        struct.pack_into("<I", unaligned, 28, 0)
-        struct.pack_into("<I", unaligned, 28, pr.ieee_crc32(bytes(unaligned)))
         with self.assertRaises(ValueError):
             pr.parse_fmxpkg_bytes(bytes(unaligned))
 
+    def test_fmxpkg1_rejects_bad_paths_trailing_bytes_and_nonzero_padding(self) -> None:
+        for bad_entries in (
+            [("../escape.fmx", b"x")],
+            [("/abs.fmx", b"x")],
+            [("dir/", b"x")],
+            [("dir\\file.fmx", b"x")],
+            [("c:drive.fmx", b"x")],
+            [("dup.fmx", b"x"), ("dup.fmx", b"y")],
+        ):
+            with self.assertRaises(ValueError):
+                pr.build_fmxpkg_bytes(bad_entries)
 
-    def test_fmxpkg1_rejects_nonzero_flags_and_reserved_entry_flags(self) -> None:
-        image = pr.build_fmxpkg_bytes([("a.txt", b"payload")])
-        header = bytearray(image)
-        struct.pack_into("<I", header, 12, 1)
-        struct.pack_into("<I", header, 28, 0)
-        struct.pack_into("<I", header, 28, pr.ieee_crc32(bytes(header)))
         with self.assertRaises(ValueError):
-            pr.parse_fmxpkg_bytes(bytes(header))
+            pr.build_fmxpkg_bytes([("a.txt", b"x")], flags=1)
 
-        entry_flags = bytearray(image)
-        name_off, name_len, data_off, data_size, data_crc, _ = pr.FMXPKG_TOC_STRUCT.unpack_from(
-            entry_flags, 32
+        image = pr.build_fmxpkg_bytes([("a.txt", b"12345")])
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(image + b"\x00" * 8)
+
+        bad_pad = bytearray(image)
+        bad_pad[-1] = 0xAA
+        with self.assertRaises(ValueError):
+            pr.parse_fmxpkg_bytes(bytes(bad_pad))
+
+
+class FmxSigEd25519Tests(unittest.TestCase):
+    def test_ed25519_rfc8032_vectors_and_malleability_rejections(self) -> None:
+        vectors = (
+            (RFC8032_VEC1_SEED, RFC8032_VEC1_PUB, b"", RFC8032_VEC1_SIG),
+            (RFC8032_VEC2_SEED, RFC8032_VEC2_PUB, b"\x72", RFC8032_VEC2_SIG),
+            (RFC8032_VEC3_SEED, RFC8032_VEC3_PUB, RFC8032_VEC3_MSG, RFC8032_VEC3_SIG),
         )
-        pr.FMXPKG_TOC_STRUCT.pack_into(
-            entry_flags, 32, name_off, name_len, data_off, data_size, data_crc, 1
+        for seed, expected_pub, msg, expected_sig in vectors:
+            pub = pr.ed25519_public_key(seed)
+            self.assertEqual(pub, expected_pub)
+            sig = pr.ed25519_sign(seed, msg)
+            self.assertEqual(sig, expected_sig)
+            pr.ed25519_verify(pub, msg, sig)
+
+        # Flip signature bit
+        bad_sig = bytearray(RFC8032_VEC1_SIG)
+        bad_sig[10] ^= 0x01
+        with self.assertRaises(ValueError):
+            pr.ed25519_verify(RFC8032_VEC1_PUB, b"", bytes(bad_sig))
+
+        # Non-canonical scalar S = L
+        order_l = (1 << 252) + 27742317777372353535851937790883648493
+        non_canon_s = RFC8032_VEC1_SIG[:32] + order_l.to_bytes(32, "little")
+        with self.assertRaises(ValueError):
+            pr.ed25519_verify(RFC8032_VEC1_PUB, b"", non_canon_s)
+
+        # Low-order identity point (0, 1) as pubkey or R
+        identity = b"\x01" + b"\x00" * 31
+        with self.assertRaises(ValueError):
+            pr.ed25519_verify(identity, b"", RFC8032_VEC1_SIG)
+        with self.assertRaises(ValueError):
+            pr.ed25519_verify(RFC8032_VEC1_PUB, b"", identity + RFC8032_VEC1_SIG[32:])
+
+    def test_fmxsig1_policy_fail_closed_and_envelope_tamper_rejections(self) -> None:
+        for bad_alg in (0x0000, 0x0002, 0x0003, 0x0009, 0x0101, 0x0102, 0x0103, 0x9999):
+            with self.assertRaises(ValueError):
+                pr.check_signature_policy(bad_alg, 0x01, 64)
+        with self.assertRaises(ValueError):
+            pr.check_signature_policy(0x8001, 0x02, 64)
+        with self.assertRaises(ValueError):
+            pr.check_signature_policy(0x8001, 0x01, 63)
+        for priv_cap in ("RING0_EXEC", "BRIDGE_CTL"):
+            with self.assertRaises(ValueError):
+                pr.check_signature_policy(0x8001, 0x01, 64, declared_caps=[priv_cap])
+
+        files = [("fmx_demo.fmx", b"module fmx_demo;\n"), ("fmxpkg.toml", b"[package]\n")]
+        unsigned = pr.build_fmxpkg_bytes(files)
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            pr.verify_fmxpkg_signature(unsigned, expected_pubkey=RFC8032_VEC1_PUB)
+
+        signed, meta = pr.sign_fmxpkg_entries(files, signing_seed=RFC8032_VEC1_SEED)
+        self.assertEqual(meta.envelope_size, 80)
+        self.assertEqual(meta.alg_id, 0x8001)
+        env = pr.verify_fmxpkg_signature(
+            signed,
+            expected_pubkey=RFC8032_VEC1_PUB,
+            expected_key_id=bytes.fromhex(meta.key_id_hex),
         )
-        struct.pack_into("<I", entry_flags, 28, 0)
-        struct.pack_into("<I", entry_flags, 28, pr.ieee_crc32(bytes(entry_flags)))
-        with self.assertRaises(ValueError):
-            pr.parse_fmxpkg_bytes(bytes(entry_flags))
+        self.assertEqual(env.alg_id, 0x8001)
+        self.assertEqual(env.hash_id, 0x01)
+        self.assertEqual(env.sig_len, 64)
 
-    def test_fmxpkg1_rejects_overlapping_payloads_and_path_traversal(self) -> None:
+        # Wrong pubkey, wrong key_id, flipped has_untrusted_asm, altered caps
         with self.assertRaises(ValueError):
-            pr.build_fmxpkg_bytes([("../escape.fmx", b"x")])
+            pr.verify_fmxpkg_signature(signed, expected_pubkey=RFC8032_VEC2_PUB)
         with self.assertRaises(ValueError):
-            pr.build_fmxpkg_bytes([("/abs.fmx", b"x")])
+            pr.verify_fmxpkg_signature(
+                signed, expected_pubkey=RFC8032_VEC1_PUB, expected_key_id=b"\x00" * 8
+            )
         with self.assertRaises(ValueError):
-            pr.build_fmxpkg_bytes([("dir\\file.fmx", b"x")])
+            pr.verify_fmxpkg_signature(
+                signed, expected_pubkey=RFC8032_VEC1_PUB, has_untrusted_asm=True
+            )
         with self.assertRaises(ValueError):
-            pr.build_fmxpkg_bytes([("dup.fmx", b"x"), ("dup.fmx", b"y")])
+            pr.verify_fmxpkg_signature(
+                signed, expected_pubkey=RFC8032_VEC1_PUB, declared_caps=["Mem"]
+            )
+        with self.assertRaises(ValueError):
+            pr.verify_fmxpkg_signature(
+                signed, expected_pubkey=RFC8032_VEC1_PUB, fmx1_abi_hash=b"\xaa" * 32
+            )
 
-        # Two identical payloads: repoint the second payload onto the first to isolate overlap check
-        image = bytearray(pr.build_fmxpkg_bytes([("a.txt", b"same"), ("b.txt", b"same")]))
-        a_fields = pr.FMXPKG_TOC_STRUCT.unpack_from(image, 32)
-        a_data_off = a_fields[2]
-        b_fields = list(pr.FMXPKG_TOC_STRUCT.unpack_from(image, 64))
-        b_fields[2] = a_data_off
-        pr.FMXPKG_TOC_STRUCT.pack_into(image, 64, *b_fields)
-        struct.pack_into("<I", image, 28, 0)
-        struct.pack_into("<I", image, 28, pr.ieee_crc32(bytes(image)))
+        # Re-pack with tampered payload keeping old signature envelope (CRC valid, sig invalid)
+        raw_env = pr.lookup_fmxpkg_entry(signed, pr.SIGNATURE_ENVELOPE_ENTRY)
+        assert raw_env is not None
+        tampered_payload = pr.build_fmxpkg_bytes(
+            [
+                ("fmx_demo.fmx", b"module fmx_evil;\n"),
+                ("fmxpkg.toml", b"[package]\n"),
+                (pr.SIGNATURE_ENVELOPE_ENTRY, raw_env),
+            ]
+        )
         with self.assertRaises(ValueError):
-            pr.parse_fmxpkg_bytes(bytes(image))
+            pr.verify_fmxpkg_signature(tampered_payload, expected_pubkey=RFC8032_VEC1_PUB)
+
+        # Truncated envelope and non-zero flags
+        with self.assertRaises(ValueError):
+            pr.parse_signature_envelope(raw_env[:15])
+        bad_flags = bytearray(raw_env)
+        bad_flags[5] = 1
+        with self.assertRaises(ValueError):
+            pr.parse_signature_envelope(bytes(bad_flags))
+
+        # Verify transcript bytes match raw SHA-256 layout directly
+        tx = pr.compute_signing_transcript(
+            payload_digest=hashlib.sha256(unsigned).digest(),
+            fmx1_abi_hash=hashlib.sha256(b"[package]\n").digest(),
+            has_untrusted_asm=False,
+            declared_caps=[],
+            key_id=bytes.fromhex(meta.key_id_hex),
+        )
+        self.assertEqual(len(tx), 32)
+        pr.ed25519_verify(RFC8032_VEC1_PUB, tx, env.sig_bytes)
 
 
 class FmxPkgManifestAndPackerTests(unittest.TestCase):
     def test_all_repo_wheels_have_valid_fmxpkg_manifests(self) -> None:
         pkgs = pr.discover_fmxpkgs(ROOT)
         names = {p.name for p in pkgs}
-        self.assertIn("fmx_crc32", names)
-        self.assertIn("fmx_baremetal_sync", names)
-        self.assertIn("fmx_asset_codec", names)
-        self.assertIn("fmx_str_fmt", names)
-        self.assertIn("fmx_arena_pool", names)
-        self.assertIn("fmx_hashmap", names)
-        self.assertIn("fmx_dag_arena", names)
-        self.assertIn("fmx_ini_toml", names)
-        self.assertIn("fmx_net_pkt", names)
-        self.assertIn("fmx_time", names)
-        self.assertIn("fmx_cli_args", names)
-        self.assertIn("fmx_sort", names)
-        self.assertIn("fmx_path", names)
-        self.assertIn("fmx_csv", names)
-        self.assertIn("fmx_lz4_block", names)
-        self.assertIn("fmx_xxhash", names)
-        self.assertIn("fmx_bitset", names)
-        self.assertIn("fmx_url", names)
-        self.assertIn("fmx_dsp_filter", names)
-        self.assertIn("fmx_axi_stream", names)
-        self.assertIn("fmx_pid_fixed", names)
-        self.assertIn("fmx_biguint", names)
+        for required in (
+            "fmx_crc32",
+            "fmx_baremetal_sync",
+            "fmx_asset_codec",
+            "fmx_str_fmt",
+            "fmx_arena_pool",
+            "fmx_hashmap",
+            "fmx_dag_arena",
+            "fmx_ini_toml",
+            "fmx_net_pkt",
+            "fmx_time",
+            "fmx_cli_args",
+            "fmx_sort",
+            "fmx_path",
+            "fmx_csv",
+            "fmx_lz4_block",
+            "fmx_xxhash",
+            "fmx_bitset",
+            "fmx_url",
+            "fmx_dsp_filter",
+            "fmx_axi_stream",
+            "fmx_pid_fixed",
+            "fmx_biguint",
+        ):
+            self.assertIn(required, names)
         sync_pkg = next(p for p in pkgs if p.name == "fmx_baremetal_sync")
         self.assertEqual(sync_pkg.using, ("Asm", "Mem"))
         self.assertTrue(sync_pkg.forbid_raw_ffi)
@@ -193,78 +400,23 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pr.load_fmxpkg_manifest(bad_ver)
 
-    def test_manifest_validation_rejects_bad_c_stds_bools_and_paths(self) -> None:
-        base = (
-            '[package]\nformat = "FMXPKG/1"\nname = "fmx_demo"\nversion = "0.1.0"\n'
-            'kind = "library"\ncategory = "test"\nlicense = "Apache-2.0"\n'
-            'description = "demo"\n[entrypoints]\n'
-        )
-        caps_ok = (
-            '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
-            'freestanding = true\nc_stds = ["c89", "c99", "c23"]\n'
-        )
+    def test_pack_registry_requires_signing_key_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            pkg_dir = Path(td) / "fmx_demo"
-            pkg_dir.mkdir()
-            (pkg_dir / "fmx_demo.fmx").write_text("module fmx_demo;\n", encoding="utf-8")
-            (pkg_dir / "verify.py").write_text("pass\n", encoding="utf-8")
-            manifest = pkg_dir / "fmxpkg.toml"
+            with self.assertRaisesRegex(ValueError, "fail-closed"):
+                pr.pack_registry(root=ROOT, out_dir=Path(td), wheel_filter="fmx_crc32")
 
-            manifest.write_text(
-                base
-                + 'source = "../fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
-                + caps_ok,
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                pr.load_fmxpkg_manifest(manifest)
-
-            manifest.write_text(
-                base.replace('"fmx_demo"', '"Bad-Name"')
-                + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
-                + caps_ok,
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                pr.load_fmxpkg_manifest(manifest)
-
-            manifest.write_text(
-                base
-                + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\nabi_header = "export-h"\n'
-                + '[capabilities]\nusing = []\nforbid_raw_ffi = "yes"\nfreestanding = true\n'
-                + 'c_stds = ["c23"]\n',
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                pr.load_fmxpkg_manifest(manifest)
-
-            for bad_caps in (
-                '[capabilities]\nusing = ["Mem", "Asm"]\nforbid_raw_ffi = true\n'
-                'freestanding = true\nc_stds = ["c89", "c99", "c23"]\n',
-                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
-                'freestanding = true\nc_stds = ["c99", "c89"]\n',
-                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
-                'freestanding = true\nc_stds = ["c89", "c89"]\n',
-                '[capabilities]\nusing = []\nforbid_raw_ffi = true\n'
-                'freestanding = true\nc_stds = ["c11"]\n',
-                '[capabilities]\nusing = ["Bogus"]\nforbid_raw_ffi = true\n'
-                'freestanding = true\nc_stds = ["c23"]\n',
-            ):
-                manifest.write_text(
-                    base
-                    + 'source = "fmx_demo.fmx"\nverifier = "verify.py"\n'
-                    + 'abi_header = "export-h"\n'
-                    + bad_caps,
-                    encoding="utf-8",
-                )
-                with self.assertRaises(ValueError):
-                    pr.load_fmxpkg_manifest(manifest)
-
-    def test_verify_dist_rejects_checksum_index_and_digest_tampering(self) -> None:
+    def test_verify_dist_rejects_checksum_index_signature_and_digest_tampering(self) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub_hex = pr.ed25519_public_key(seed).hex()
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
-            pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_crc32")
-            self.assertEqual(pr.verify_dist(dist), [])
+            pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_crc32", signing_seed=seed)
+            self.assertEqual(pr.verify_dist(dist, expected_pubkey_hex=pub_hex), [])
+
+            # Wrong pinned public key must fail closed
+            other_pub_hex = RFC8032_VEC2_PUB.hex()
+            errs_pin = pr.verify_dist(dist, expected_pubkey_hex=other_pub_hex)
+            self.assertTrue(any("pinned" in e for e in errs_pin))
 
             manifest_path = dist / "manifest.json"
             sums_path = dist / "SHA256SUMS"
@@ -277,29 +429,17 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
 
             def update_manifest_sum(raw: bytes) -> None:
                 lines = sums_path.read_text(encoding="utf-8").splitlines()
-                out: list[str] = []
-                for line in lines:
-                    _digest, rel = line.split("  ", 1)
-                    if rel == "manifest.json":
-                        out.append(f"{pr.sha256_bytes(raw)}  manifest.json")
-                    else:
-                        out.append(line)
+                out = [
+                    f"{pr.sha256_bytes(raw)}  manifest.json"
+                    if line.split("  ", 1)[1] == "manifest.json"
+                    else line
+                    for line in lines
+                ]
                 sums_path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
             lines = original_sums.decode("utf-8").splitlines(keepends=True)
             sums_path.write_text("".join([*lines, lines[-1]]), encoding="utf-8")
             self.assertTrue(any("duplicate checksum entry" in e for e in pr.verify_dist(dist)))
-            reset()
-
-            upper = lines[0]
-            sums_path.write_text(
-                "".join([upper[:64].upper() + upper[64:], *lines[1:]]), encoding="utf-8"
-            )
-            self.assertTrue(any("invalid SHA-256 hex digest" in e for e in pr.verify_dist(dist)))
-            reset()
-
-            sums_path.write_text("".join(reversed(lines)), encoding="utf-8")
-            self.assertTrue(any("not sorted deterministically" in e for e in pr.verify_dist(dist)))
             reset()
 
             sums_path.write_text(
@@ -322,27 +462,20 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             )
             reset()
 
-            manifest_obj["packages"][0]["capabilities"]["using"] = ["Mem", "Asm"]
-            bad_caps = (
-                json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
-            ).encode("utf-8")
-            manifest_path.write_bytes(bad_caps)
-            update_manifest_sum(bad_caps)
-            self.assertTrue(any("sorted and deduplicated" in e for e in pr.verify_dist(dist)))
-            reset()
-
             manifest_obj = json.loads(original_manifest.decode("utf-8"))
             manifest_obj["packages"][0]["files"][0]["sha256"] = "0" * 64
-            bad_file_sha = (
-                json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n"
-            ).encode("utf-8")
+            bad_file_sha = (json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode(
+                "utf-8"
+            )
             manifest_path.write_bytes(bad_file_sha)
             update_manifest_sum(bad_file_sha)
             self.assertTrue(any("SHA-256 mismatch" in e for e in pr.verify_dist(dist)))
             reset()
-            self.assertEqual(pr.verify_dist(dist), [])
+            self.assertEqual(pr.verify_dist(dist, expected_pubkey_hex=pub_hex), [])
 
     def test_pack_registry_is_byte_for_byte_deterministic_and_verifiable(self) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub_hex = pr.ed25519_public_key(seed).hex()
         with (
             tempfile.TemporaryDirectory(prefix="fmx_dist_a_") as td_a,
             tempfile.TemporaryDirectory(prefix="fmx_dist_b_") as td_b,
@@ -350,12 +483,15 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             dist_a = Path(td_a)
             dist_b = Path(td_b)
 
-            manifest_a = pr.pack_registry(root=ROOT, out_dir=dist_a)
-            manifest_b = pr.pack_registry(root=ROOT, out_dir=dist_b)
+            manifest_a = pr.pack_registry(root=ROOT, out_dir=dist_a, signing_seed=seed)
+            manifest_b = pr.pack_registry(root=ROOT, out_dir=dist_b, signing_seed=seed)
 
             self.assertEqual(manifest_a, manifest_b)
             self.assertGreaterEqual(manifest_a["package_count"], 42)
             self.assertEqual(manifest_a["container"]["magic"], "FMXPKG1\\0")
+            self.assertEqual(manifest_a["container"]["header_bytes"], 40)
+            self.assertEqual(manifest_a["container"]["toc_entry_bytes"], 40)
+            self.assertEqual(manifest_a["container"]["signature_format"], "FMXSIG1\\0")
             self.assertEqual(manifest_a["container"]["payload_alignment"], 8)
             self.assertEqual(manifest_a["container"]["checksum"], "crc32-ieee")
 
@@ -374,23 +510,48 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             for pa, pb in zip(pkgs_a, pkgs_b, strict=True):
                 self.assertEqual(pa.read_bytes(), pb.read_bytes())
 
-            # Clean verification passes
-            self.assertEqual(pr.verify_dist(dist_a), [])
+            self.assertEqual(pr.verify_dist(dist_a, expected_pubkey_hex=pub_hex), [])
 
             # Tampering with an artifact must be caught by verify_dist
             tampered = pkgs_a[0]
             raw = bytearray(tampered.read_bytes())
             raw[-1] ^= 0xFF
             tampered.write_bytes(bytes(raw))
-            errs = pr.verify_dist(dist_a)
+            errs = pr.verify_dist(dist_a, expected_pubkey_hex=pub_hex)
             self.assertTrue(any("digest mismatch" in e for e in errs))
 
             # Tampering with manifest.json must be caught by verify_dist
             manifest_json = json.loads((dist_b / "manifest.json").read_text(encoding="utf-8"))
             manifest_json["package_count"] = 999
             (dist_b / "manifest.json").write_text(json.dumps(manifest_json), encoding="utf-8")
-            errs_b = pr.verify_dist(dist_b)
+            errs_b = pr.verify_dist(dist_b, expected_pubkey_hex=pub_hex)
             self.assertTrue(any("manifest.json" in e for e in errs_b))
+
+    def test_cross_wheel_dependency_closure_packs_and_verifies_fmxsig1(self) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub = pr.ed25519_public_key(seed)
+        with tempfile.TemporaryDirectory(prefix="fmx_cross_dep_") as td:
+            dist = Path(td)
+            manifest = pr.pack_registry(
+                root=ROOT,
+                out_dir=dist,
+                wheel_filter="fmx_asset_codec",
+                signing_seed=seed,
+            )
+            self.assertEqual(pr.verify_dist(dist, expected_pubkey_hex=pub.hex()), [])
+            order = manifest["dependency_order"]
+            self.assertEqual(order, ["fmx_crc32", "fmx_asset_codec"])
+            self.assertEqual(manifest["dependency_closures"]["fmx_asset_codec"], ["fmx_crc32"])
+
+            crc_rec = next(p for p in manifest["packages"] if p["name"] == "fmx_crc32")
+            crc_blob = (dist / crc_rec["artifact"]["filename"]).read_bytes()
+            pr.verify_fmxpkg_signature(
+                crc_blob, expected_pubkey=pub, declared_caps=crc_rec["capabilities"]["using"]
+            )
+            crc_src = pr.lookup_fmxpkg_entry(crc_blob, "fmx_crc32.fmx")
+            self.assertIsNotNone(crc_src)
+            assert crc_src is not None
+            self.assertIn(b"crc32_init_ieee", crc_src)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 module fmx_asset_codec;
 
-// Pure-Fermix arch-independent read-only FMXPKG1 asset bundle & FMXENC1 encoding/glyph table codec.
-// Designed for fermix-os#27 to decouple encodings, fonts, and locale assets from BOOTX64.EFI / ISO.
+// Pure-Fermix arch-independent read-only canonical 40B/40B FMXPKG1 asset bundle
+// & FMXENC1 encoding/glyph table codec (aligned with fermix-pkg & fermix-os#27).
 // Zero raw(FFI), zero extern "C", zero heap allocation, freestanding C89/C99/C23 LP64 & ILP32.
 
 pub type Codepoint = u32;
@@ -17,9 +17,12 @@ const ERR_NOT_FOUND: i64 = -6;
 const ERR_BOUNDS: i64 = -7;
 const ERR_UNSORTED: i64 = -8;
 const ERR_UTF8: i64 = -9;
+const ERR_RESERVED: i64 = -10;
+const ERR_BAD_NAME: i64 = -11;
 
-const FMXPKG_HEADER_SIZE: usize = 32;
-const FMXPKG_TOC_SIZE: usize = 32;
+const FMXPKG_HEADER_SIZE: usize = 40;
+const FMXPKG_TOC_SIZE: usize = 40;
+const FMXPKG_MAX_ENTRIES: u32 = 65536;
 const FMXENC_HEADER_SIZE: usize = 16;
 const FMXENC_ENTRY_SIZE: usize = 12;
 const UNICODE_REPLACEMENT: Codepoint = 0xFFFD;
@@ -29,19 +32,22 @@ pub frozen struct FmxPkgHeaderView {
     magic: [u8; 8],
     version: u32,
     flags: u32,
-    total_size: u64,
     entry_count: u32,
-    crc32: u32,
+    reserved: u32,
+    toc_offset: u64,
+    strtab_size: u32,
+    header_crc32: u32,
 }
 
 @packed
 pub frozen struct FmxPkgTocEntryView {
     name_offset: u32,
     name_len: u32,
-    data_offset: u64,
-    data_size: u64,
-    data_crc32: u32,
+    crc32: u32,
     entry_flags: u32,
+    payload_offset: u64,
+    payload_size: u64,
+    reserved: u64,
 }
 
 @packed
@@ -76,9 +82,9 @@ pub frozen struct GlyphView {
     flags: u8,
 }
 
-const PKG_HDR_TOTAL_OFF: usize = @offset_of(FmxPkgHeaderView, total_size);
-const PKG_HDR_CRC_OFF: usize = @offset_of.[FmxPkgHeaderView](crc32);
-const PKG_TOC_DATA_OFF: usize = @offset_of(FmxPkgTocEntryView, data_offset);
+const PKG_HDR_TOC_OFF: usize = @offset_of(FmxPkgHeaderView, toc_offset);
+const PKG_HDR_CRC_OFF: usize = @offset_of.[FmxPkgHeaderView](header_crc32);
+const PKG_TOC_DATA_OFF: usize = @offset_of(FmxPkgTocEntryView, payload_offset);
 const ENC_HDR_COUNT_OFF: usize = @offset_of(FmxEncHeaderView, entry_count);
 const ENC_ENT_ADV_OFF: usize = @offset_of.[FmxEncEntryView](advance_x);
 
@@ -102,6 +108,14 @@ fn read_u64_le(buf: [u8], off: usize) -> u64 {
     return lo | (hi << 32);
 }
 
+fn align8_u64(v: u64) -> u64 {
+    let rem: u64 = v & 7;
+    if rem == 0 {
+        return v;
+    }
+    return v + (8 - rem);
+}
+
 fn crc32_step(crc_in: u32, byte_val: u8) -> u32 {
     var c: u32 = crc_in ^ (byte_val as u32);
     var bit: u32 = 0;
@@ -123,20 +137,6 @@ export "C" fn asset_ieee_crc32(buf: [u8], off: u64, size: u64) -> u32 {
     var i: usize = 0;
     while i < count {
         crc = crc32_step(crc, buf[start + i]);
-        i += 1;
-    }
-    return crc ^ 0xFFFFFFFF;
-}
-
-fn pkg_image_crc32(buf: [u8]) -> u32 {
-    var crc: u32 = 0xFFFFFFFF;
-    var i: usize = 0;
-    while i < buf.len {
-        var b: u8 = buf[i];
-        if i >= 28 && i < 32 {
-            b = 0;
-        }
-        crc = crc32_step(crc, b);
         i += 1;
     }
     return crc ^ 0xFFFFFFFF;
@@ -168,6 +168,46 @@ fn check_enc_magic(buf: [u8]) -> i64 {
         return ERR_MAGIC;
     }
     return OK;
+}
+
+fn validate_entry_name_slice(buf: [u8], start: usize, name_n: usize) -> bool {
+    if name_n == 0 {
+        return false;
+    }
+    if buf[start] == 47 || buf[start + name_n - 1] == 47 {
+        return false;
+    }
+    var seg_start: usize = 0;
+    var i: usize = 0;
+    while i <= name_n {
+        var is_sep: bool = false;
+        if i == name_n {
+            is_sep = true;
+        } else {
+            let b: u8 = buf[start + i];
+            if b == 0 || b == 92 || b == 58 {
+                return false;
+            }
+            if b == 47 {
+                is_sep = true;
+            }
+        }
+        if is_sep {
+            let seg_len: usize = i - seg_start;
+            if seg_len == 0 {
+                return false;
+            }
+            if seg_len == 1 && buf[start + seg_start] == 46 {
+                return false;
+            }
+            if seg_len == 2 && buf[start + seg_start] == 46 && buf[start + seg_start + 1] == 46 {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    return true;
 }
 
 fn cmp_spans(buf: [u8], off_a: usize, len_a: usize, off_b: usize, len_b: usize) -> i32 {
@@ -223,12 +263,12 @@ fn cmp_span_with_slice(buf: [u8], off_a: usize, len_a: usize, key: [u8]) -> i32 
 }
 
 export "C" fn asset_codec_layout_check() -> i32 {
-    if @sizeof(FmxPkgHeaderView) != 32 { return 1; }
+    if @sizeof(FmxPkgHeaderView) != 40 { return 1; }
     if @alignof(FmxPkgHeaderView) != 1 { return 2; }
-    if PKG_HDR_TOTAL_OFF != 16 { return 3; }
-    if PKG_HDR_CRC_OFF != 28 { return 4; }
-    if @sizeof(FmxPkgTocEntryView) != 32 { return 5; }
-    if PKG_TOC_DATA_OFF != 8 { return 6; }
+    if PKG_HDR_TOC_OFF != 24 { return 3; }
+    if PKG_HDR_CRC_OFF != 36 { return 4; }
+    if @sizeof(FmxPkgTocEntryView) != 40 { return 5; }
+    if PKG_TOC_DATA_OFF != 16 { return 6; }
     if @sizeof(FmxEncHeaderView) != 16 { return 7; }
     if ENC_HDR_COUNT_OFF != 12 { return 8; }
     if @sizeof(FmxEncEntryView) != 12 { return 9; }
@@ -241,30 +281,59 @@ export "C" fn asset_pkg_validate(buf: [u8], inout out_entry_count: u32) -> i64 {
     if magic_rc != OK {
         return magic_rc;
     }
+    let total_size: u64 = buf.len as u64;
+    if (total_size & 7) != 0 {
+        return ERR_ALIGN;
+    }
     let version: u32 = read_u32_le(buf, 8);
     if version != 1 {
         return ERR_VERSION;
     }
-    let total_size: u64 = read_u64_le(buf, 16);
-    if total_size != (buf.len as u64) {
+    let flags: u32 = read_u32_le(buf, 12);
+    let entry_count: u32 = read_u32_le(buf, 16);
+    let reserved: u32 = read_u32_le(buf, 20);
+    let toc_offset: u64 = read_u64_le(buf, 24);
+    let strtab_size: u32 = read_u32_le(buf, 32);
+    let stored_crc: u32 = read_u32_le(buf, 36);
+
+    if flags != 0 || reserved != 0 {
+        return ERR_RESERVED;
+    }
+    if toc_offset != (FMXPKG_HEADER_SIZE as u64) {
         return ERR_BOUNDS;
     }
-    if (total_size & 7) != 0 {
-        return ERR_ALIGN;
-    }
-    let entry_count: u32 = read_u32_le(buf, 24);
-    let stored_crc: u32 = read_u32_le(buf, 28);
-    if pkg_image_crc32(buf) != stored_crc {
+    if asset_ieee_crc32(buf, 0, 36) != stored_crc {
         return ERR_CRC;
+    }
+    if entry_count > FMXPKG_MAX_ENTRIES {
+        return ERR_BOUNDS;
     }
 
     let toc_bytes: u64 = (entry_count as u64) * (FMXPKG_TOC_SIZE as u64);
-    let toc_end: u64 = (FMXPKG_HEADER_SIZE as u64) + toc_bytes;
-    if toc_end > total_size {
+    if toc_bytes > total_size - (FMXPKG_HEADER_SIZE as u64) {
         return ERR_BOUNDS;
     }
+    let strtab_off: u64 = (FMXPKG_HEADER_SIZE as u64) + toc_bytes;
+    let st_sz: u64 = strtab_size as u64;
+    if st_sz > total_size - strtab_off {
+        return ERR_BOUNDS;
+    }
+    let strtab_end: u64 = strtab_off + st_sz;
+    let data_off: u64 = align8_u64(strtab_end);
+    if data_off > total_size {
+        return ERR_BOUNDS;
+    }
+    var p: u64 = strtab_end;
+    while p < data_off {
+        if buf[p as usize] != 0 {
+            return ERR_RESERVED;
+        }
+        p += 1;
+    }
 
-    var prev_off: usize = 0;
+    var expected_name_off: u64 = 0;
+    var expected_payload_off: u64 = data_off;
+    var prev_abs_off: usize = 0;
     var prev_len: usize = 0;
     var has_prev: u32 = 0;
     var idx: u32 = 0;
@@ -272,33 +341,65 @@ export "C" fn asset_pkg_validate(buf: [u8], inout out_entry_count: u32) -> i64 {
         let off: usize = FMXPKG_HEADER_SIZE + (idx as usize) * FMXPKG_TOC_SIZE;
         let name_off: u64 = read_u32_le(buf, off) as u64;
         let name_len: u64 = read_u32_le(buf, off + 4) as u64;
-        let data_off: u64 = read_u64_le(buf, off + 8);
-        let data_size: u64 = read_u64_le(buf, off + 16);
-        let data_crc: u32 = read_u32_le(buf, off + 24);
+        let entry_crc: u32 = read_u32_le(buf, off + 8);
+        let entry_flags: u32 = read_u32_le(buf, off + 12);
+        let payload_off: u64 = read_u64_le(buf, off + 16);
+        let payload_size: u64 = read_u64_le(buf, off + 24);
+        let entry_reserved: u64 = read_u64_le(buf, off + 32);
 
-        if name_off < toc_end || name_off > total_size || name_len > total_size - name_off {
+        if entry_flags != 0 || entry_reserved != 0 {
+            return ERR_RESERVED;
+        }
+        if name_len == 0 || name_off != expected_name_off {
             return ERR_BOUNDS;
         }
-        if (data_off & 7) != 0 {
-            return ERR_ALIGN;
-        }
-        if data_off > total_size || data_size > total_size - data_off {
+        if name_len + 1 > st_sz - name_off {
             return ERR_BOUNDS;
         }
-
+        let abs_name_off: usize = (strtab_off + name_off) as usize;
+        if buf[abs_name_off + (name_len as usize)] != 0 {
+            return ERR_BOUNDS;
+        }
+        if !validate_entry_name_slice(buf, abs_name_off, name_len as usize) {
+            return ERR_BAD_NAME;
+        }
         if has_prev != 0 {
-            if cmp_spans(buf, name_off as usize, name_len as usize, prev_off, prev_len) <= 0 {
+            if cmp_spans(buf, abs_name_off, name_len as usize, prev_abs_off, prev_len) <= 0 {
                 return ERR_UNSORTED;
             }
         }
-        prev_off = name_off as usize;
+        prev_abs_off = abs_name_off;
         prev_len = name_len as usize;
         has_prev = 1;
+        expected_name_off = name_off + name_len + 1;
 
-        if asset_ieee_crc32(buf, data_off, data_size) != data_crc {
+        if (payload_off & 7) != 0 || payload_off != expected_payload_off {
+            return ERR_ALIGN;
+        }
+        if payload_off > total_size || payload_size > total_size - payload_off {
+            return ERR_BOUNDS;
+        }
+        let payload_end: u64 = payload_off + payload_size;
+        let aligned_end: u64 = align8_u64(payload_end);
+        if aligned_end > total_size {
+            return ERR_BOUNDS;
+        }
+        var zp: u64 = payload_end;
+        while zp < aligned_end {
+            if buf[zp as usize] != 0 {
+                return ERR_RESERVED;
+            }
+            zp += 1;
+        }
+        if asset_ieee_crc32(buf, payload_off, payload_size) != entry_crc {
             return ERR_CRC;
         }
+        expected_payload_off = aligned_end;
         idx += 1;
+    }
+
+    if expected_name_off != st_sz || expected_payload_off != total_size {
+        return ERR_BOUNDS;
     }
 
     out_entry_count = entry_count;
@@ -310,13 +411,32 @@ export "C" fn asset_pkg_lookup(buf: [u8], path: [u8], inout out_span: AssetSpan)
     if magic_rc != OK {
         return magic_rc;
     }
-    let total_size: u64 = read_u64_le(buf, 16);
-    if total_size != (buf.len as u64) || (total_size & 7) != 0 {
+    let total_size: u64 = buf.len as u64;
+    if (total_size & 7) != 0 {
+        return ERR_ALIGN;
+    }
+    let version: u32 = read_u32_le(buf, 8);
+    if version != 1 {
+        return ERR_VERSION;
+    }
+    let flags: u32 = read_u32_le(buf, 12);
+    let entry_count: u32 = read_u32_le(buf, 16);
+    let reserved: u32 = read_u32_le(buf, 20);
+    let toc_offset: u64 = read_u64_le(buf, 24);
+    let strtab_size: u32 = read_u32_le(buf, 32);
+    if flags != 0 || reserved != 0 {
+        return ERR_RESERVED;
+    }
+    if toc_offset != (FMXPKG_HEADER_SIZE as u64) || entry_count > FMXPKG_MAX_ENTRIES {
         return ERR_BOUNDS;
     }
-    let entry_count: u32 = read_u32_le(buf, 24);
-    let toc_end: u64 = (FMXPKG_HEADER_SIZE as u64) + (entry_count as u64) * (FMXPKG_TOC_SIZE as u64);
-    if toc_end > total_size {
+    let toc_bytes: u64 = (entry_count as u64) * (FMXPKG_TOC_SIZE as u64);
+    if toc_bytes > total_size - (FMXPKG_HEADER_SIZE as u64) {
+        return ERR_BOUNDS;
+    }
+    let strtab_off: u64 = (FMXPKG_HEADER_SIZE as u64) + toc_bytes;
+    let st_sz: u64 = strtab_size as u64;
+    if st_sz > total_size - strtab_off {
         return ERR_BOUNDS;
     }
     if entry_count == 0 {
@@ -330,24 +450,25 @@ export "C" fn asset_pkg_lookup(buf: [u8], path: [u8], inout out_span: AssetSpan)
         let off: usize = FMXPKG_HEADER_SIZE + (mid as usize) * FMXPKG_TOC_SIZE;
         let name_off: u64 = read_u32_le(buf, off) as u64;
         let name_len: u64 = read_u32_le(buf, off + 4) as u64;
-        if name_off < toc_end || name_off > total_size || name_len > total_size - name_off {
+        if name_off > st_sz || name_len > st_sz - name_off {
             return ERR_BOUNDS;
         }
-        let cmp: i32 = cmp_span_with_slice(buf, name_off as usize, name_len as usize, path);
+        let abs_name_off: usize = (strtab_off + name_off) as usize;
+        let cmp: i32 = cmp_span_with_slice(buf, abs_name_off, name_len as usize, path);
         if cmp == 0 {
-            let data_off: u64 = read_u64_le(buf, off + 8);
-            let data_size: u64 = read_u64_le(buf, off + 16);
-            if (data_off & 7) != 0 {
+            let payload_off: u64 = read_u64_le(buf, off + 16);
+            let payload_size: u64 = read_u64_le(buf, off + 24);
+            if (payload_off & 7) != 0 {
                 return ERR_ALIGN;
             }
-            if data_off > total_size || data_size > total_size - data_off {
+            if payload_off > total_size || payload_size > total_size - payload_off {
                 return ERR_BOUNDS;
             }
             out_span = AssetSpan.{
-                offset: data_off,
-                size: data_size,
-                crc32: read_u32_le(buf, off + 24),
-                flags: read_u32_le(buf, off + 28),
+                offset: payload_off,
+                size: payload_size,
+                crc32: read_u32_le(buf, off + 8),
+                flags: read_u32_le(buf, off + 12),
             };
             return OK;
         }

@@ -80,32 +80,42 @@ group = "coreutils"
 - The registry index records the runtime contract and explicitly sets
   `runtime.requires_rust = false`.
 
-## 3. Registry Index & Deterministic Packing
+## 3. Registry Index & Deterministic Signed Packing
 
-`python3 scripts/pack_registry.py` writes:
+`python3 scripts/pack_registry.py --signing-seed-hex <64-hex>` (or `--ephemeral-key`, or
+`FMXPKG_SIGNING_SEED_HEX`) writes:
 
-- `dist/packages/<name>-<version>.fmxpkg`: byte-for-byte deterministic `FMXPKG1` binary
-  containers (32-byte header, IEEE CRC-32, 8-byte-aligned payloads, pre-sorted `O(log N)` TOC).
+- `dist/packages/<name>-<version>.fmxpkg`: byte-for-byte deterministic canonical `FMXPKG1` binary
+  containers aligned with `fermix-pkg` (40-byte header `<8sIIIIQII`, 40-byte pre-sorted `O(log N)`
+  TOC `<IIIIQQQ`, external NUL-terminated UTF-8 string table, IEEE CRC-32, 8-byte-aligned zero-padded
+  payloads) embedding `meta/signature.fmxenv` (16-byte `<HHBBH8s` header + 64-byte RFC 8032 Ed25519
+  signature over the `FMXSIG1\0` SHA-256 transcript, `alg_id=0x8001`, `hash_id=0x01`).
 - `dist/manifest.json`: canonical JSON (`indent=2`, `sort_keys=True`, trailing newline) with:
-  - `format = "FMXPKG/1"`, `schema_version = 1`, `repository`, `container`, `toolchain`,
+  - `format = "FMXPKG/1"`, `schema_version = 1`, `repository`, `container`, `signing`, `toolchain`,
     `runtime`, and `os = {assets: [...], userspace: [...]}`;
   - `dependency_order` and `dependency_closures`;
   - sorted `packages[]` records containing `dependencies`, `dependency_closure`, `targets`,
-    optional `os`, `integrity = {algorithm: "sha256", artifact_sha256, content_sha256}`,
-    per-file `sha256` / `crc32` / `size_bytes`, and artifact metadata.
+    optional `os`, `signature`, `integrity = {algorithm: "sha256", artifact_sha256, content_sha256}`,
+    per-file `sha256` / `crc32` / `size_bytes`, and container artifact metadata.
 - `dist/SHA256SUMS`: sorted lowercase SHA-256 digests covering `manifest.json` and every
   package artifact.
 
 `content_sha256` is the SHA-256 of the canonical file-digest manifest
-(`"<file sha256>  <relative path>\n"` lines sorted by UTF-8 path). `verify_dist` verifies:
+(`"<file sha256>  <relative path>\n"` lines sorted by UTF-8 path). `verify_dist` fails closed on:
 
-- `SHA256SUMS` canonical ordering, coverage, path hygiene, and on-disk digests;
-- manifest canonical JSON, package ordering, SemVer versions, capabilities, targets/ABI
-  metadata, OS metadata, and integrity digests;
-- dependency existence, SemVer satisfaction, acyclicity, closures, and topological order;
-- byte-level `FMXPKG1` header/TOC/payload CRC-32 and SHA-256 cross-checks.
+- missing or malformed `meta/signature.fmxenv`, bad Ed25519 signatures, disallowed `alg_id` /
+  `hash_id`, `Ceiling(ev)` violations, or pinned `--pubkey-hex` mismatches;
+- legacy 32B/32B `FMXPKG1\0` and bare-metal 32B/64B `FMXPKG1\0` / `FMXOSIM\0` containers;
+- `SHA256SUMS` ordering, coverage, path hygiene, or digest tampering;
+- manifest canonical JSON, package ordering, SemVer versions, capabilities, targets/ABI/OS metadata,
+  dependency closure/acyclicity, and byte-level TOC/payload CRC-32 + SHA-256 mismatches.
 
-## 4. OS Userspace Packages & Asset Entries (First Batch)
+## 4. Cross-Wheel Dependencies, OS Userspace Packages & Assets
+
+Cross-wheel `[dependencies]` in `wheels/`:
+
+- `wheels/fmx_asset_codec` → depends on `fmx_crc32 = "^0.1.0"` (resolved, packed, `FMXSIG1`-verified,
+  extracted, and cross-checked in C23 ASan+UBSan)
 
 Userspace L1 packages (`kind = "userspace"`, `targets.runtime = "fermix_std"`):
 
@@ -128,9 +138,9 @@ Architecture-independent read-only assets (`kind = "asset"`, `targets.runtime = 
 python3 scripts/validate_fmxpkg.py
 python3 scripts/validate_fmxpkg.py --dist dist
 python3 scripts/pack_registry.py --validate
-python3 scripts/pack_registry.py
-python3 scripts/pack_registry.py --verify-dist
-python3 scripts/pack_registry.py --package fmx_os_desktop
+python3 scripts/pack_registry.py --ephemeral-key
+python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>
+python3 scripts/pack_registry.py --ephemeral-key --package fmx_os_desktop
 ```
 
 `validate_fmxpkg.py` checks manifest schema, pure-Fermix hygiene, absence of Rust/Cargo files,

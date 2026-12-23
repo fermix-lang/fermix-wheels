@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end C23 ASan+UBSan verifier for fmx_asset_codec (FMXPKG1 & FMXENC1)."""
+"""End-to-end C23 ASan+UBSan verifier for fmx_asset_codec (40B FMXPKG1, FMXSIG1, cross-dep)."""
 
 from __future__ import annotations
 
 import argparse
+import secrets
 import shlex
 import struct
 import subprocess
@@ -39,8 +40,43 @@ def build_fmxenc1_table(entries: list[tuple[int, bytes, int, int]]) -> bytes:
     return header + bytes(index) + bytes(payload)
 
 
+def build_legacy_32_32_fmxpkg(path: str, payload: bytes) -> bytes:
+    """Build a retired legacy 32B/32B FMXPKG1 container for cross-format rejection tests."""
+    hdr = struct.Struct("<8sIIQII")
+    toc = struct.Struct("<IIQQII")
+    name = path.encode("utf-8") + b"\x00"
+    strtab_start = hdr.size + toc.size
+    data_start = (strtab_start + len(name) + 7) & ~7
+    pad = b"\x00" * (data_start - strtab_start - len(name))
+    pay_pad = b"\x00" * (((len(payload) + 7) & ~7) - len(payload))
+    total = data_start + len(payload) + len(pay_pad)
+    image = bytearray()
+    image.extend(hdr.pack(b"FMXPKG1\x00", 1, 0, total, 1, 0))
+    image.extend(toc.pack(strtab_start, len(path), data_start, len(payload), pr.ieee_crc32(payload), 0))
+    image.extend(name + pad + payload + pay_pad)
+    struct.pack_into("<I", image, 28, pr.ieee_crc32(bytes(image)))
+    return bytes(image)
+
+
+def build_baremetal_32_64_pkg(magic: bytes, path: str, payload: bytes) -> bytes:
+    """Build a bare-metal 32B/64B container (FMXPKG1 or FMXOSIM) for rejection tests."""
+    toc = struct.Struct("<IIIHH48s")
+    name = path.encode("utf-8")
+    data_off = 32 + toc.size
+    pay_pad = b"\x00" * (((len(payload) + 7) & ~7) - len(payload))
+    total = data_off + len(payload) + len(pay_pad)
+    prefix = struct.pack("<8sHHIIII", magic, 1, 0, 1, 32, data_off, total)
+    body = toc.pack(
+        data_off, len(payload), pr.ieee_crc32(payload), 0, len(name), name.ljust(48, b"\x00")
+    )
+    body += payload + pay_pad
+    crc = pr.ieee_crc32(prefix + body)
+    return prefix + struct.pack("<I", crc) + body
+
+
 HOST_C_SOURCE = r"""
 #include <assert.h>
+#include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,10 +85,54 @@ HOST_C_SOURCE = r"""
 
 #include "fmx_asset_codec_lib.h"
 
-_Static_assert(sizeof(FmxPkgHeaderView) == 32, "FMXPKG1 header must be 32 bytes");
-_Static_assert(sizeof(FmxPkgTocEntryView) == 32, "FMXPKG1 TOC entry must be 32 bytes");
+_Static_assert(sizeof(FmxPkgHeaderView) == 40, "FMXPKG1 header must be 40 bytes");
+_Static_assert(sizeof(FmxPkgTocEntryView) == 40, "FMXPKG1 TOC entry must be 40 bytes");
 _Static_assert(sizeof(FmxEncHeaderView) == 16, "FMXENC1 header must be 16 bytes");
 _Static_assert(sizeof(FmxEncEntryView) == 12, "FMXENC1 entry must be 12 bytes");
+
+typedef uint64_t (*fn_u64_t)(void);
+typedef void (*fn_state_t)(void *);
+typedef void (*fn_update_t)(void *, int64_t);
+typedef int64_t (*fn_query_t)(void *);
+
+static void *must_sym(void *handle, const char *name) {
+    void *sym = dlsym(handle, name);
+    assert(sym != nullptr);
+    return sym;
+}
+
+static uint32_t crc32_via_dep(void *crc_handle, const uint8_t *buf, size_t len) {
+    fn_u64_t fn_size = nullptr;
+    fn_u64_t fn_align = nullptr;
+    fn_state_t fn_init = nullptr;
+    fn_update_t fn_upd = nullptr;
+    fn_query_t fn_fin = nullptr;
+    void *s_size = must_sym(crc_handle, "crc32_state_size");
+    void *s_align = must_sym(crc_handle, "crc32_state_align");
+    void *s_init = must_sym(crc_handle, "crc32_init_ieee");
+    void *s_upd = must_sym(crc_handle, "crc32_update_byte");
+    void *s_fin = must_sym(crc_handle, "crc32_finalize");
+    memcpy(&fn_size, &s_size, sizeof(fn_size));
+    memcpy(&fn_align, &s_align, sizeof(fn_align));
+    memcpy(&fn_init, &s_init, sizeof(fn_init));
+    memcpy(&fn_upd, &s_upd, sizeof(fn_upd));
+    memcpy(&fn_fin, &s_fin, sizeof(fn_fin));
+
+    size_t sz = (size_t)fn_size();
+    size_t al = (size_t)fn_align();
+    if (al < 8) al = 8;
+    size_t alloc_sz = ((sz + al - 1) / al) * al;
+    void *st = aligned_alloc(al, alloc_sz);
+    assert(st != nullptr);
+    memset(st, 0, alloc_sz);
+    fn_init(st);
+    for (size_t i = 0; i < len; i++) {
+        fn_upd(st, (int64_t)buf[i]);
+    }
+    uint32_t out = (uint32_t)fn_fin(st);
+    free(st);
+    return out;
+}
 
 static uint8_t *read_file_bytes(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -71,22 +151,37 @@ static uint8_t *read_file_bytes(const char *path, size_t *out_len) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 6);
     assert(asset_codec_layout_check() == 0);
 
-    // 1. IEEE 802.3 CRC-32 standard vector check
+    // 1. IEEE 802.3 CRC-32 standard vector cross-checked with resolved fmx_crc32 wheel
     const uint8_t *vec = (const uint8_t *)"123456789";
     assert(asset_ieee_crc32(vec, 9, 0, 9) == 0xCBF43926U);
+    void *crc_handle = dlopen(argv[2], RTLD_NOW);
+    assert(crc_handle != nullptr);
+    assert(crc32_via_dep(crc_handle, vec, 9) == 0xCBF43926U);
 
-    // 2. Load real FMXPKG1 container generated by scripts/pack_registry.py
+    // 2. Load real signed 40B/40B FMXPKG1 container generated by scripts/pack_registry.py
     size_t pkg_len = 0;
     uint8_t *pkg = read_file_bytes(argv[1], &pkg_len);
+    assert(asset_ieee_crc32(pkg, pkg_len, 0, pkg_len) == crc32_via_dep(crc_handle, pkg, pkg_len));
 
     uint32_t entry_count = 0;
     assert(asset_pkg_validate(pkg, pkg_len, &entry_count) == 0);
-    assert(entry_count == 3);
+    assert(entry_count == 4);
 
-    // 3. O(log N) binary-search lookup for existing & missing assets
+    // 3. O(log N) binary-search lookup including meta/signature.fmxenv (FMXSIG1 80B envelope)
+    const char *p_sig = "meta/signature.fmxenv";
+    AssetSpan sig_span = {0};
+    assert(asset_pkg_lookup(pkg, pkg_len, (const uint8_t *)p_sig, strlen(p_sig), &sig_span) == 0);
+    assert((sig_span.offset & 7U) == 0);
+    assert(sig_span.size == 80);
+    const uint8_t *env = pkg + sig_span.offset;
+    uint16_t alg_id = (uint16_t)env[0] | ((uint16_t)env[1] << 8);
+    uint16_t sig_len = (uint16_t)env[2] | ((uint16_t)env[3] << 8);
+    assert(alg_id == 0x8001U && sig_len == 64U && env[4] == 0x01U && env[5] == 0U);
+    assert(env[6] == 0U && env[7] == 0U);
+
     const char *p_enc = "encoding/glyphs.fmxenc";
     AssetSpan enc_span = {0};
     assert(asset_pkg_lookup(pkg, pkg_len, (const uint8_t *)p_enc, strlen(p_enc), &enc_span) == 0);
@@ -113,7 +208,6 @@ int main(int argc, char **argv) {
     assert(asset_enc_validate(enc_ptr, enc_len, &glyph_count) == 0);
     assert(glyph_count == 5);
 
-    // Lookup ASCII 'A', CJK '中', Emoji '😀', and missing -> U+FFFD fallback
     GlyphView gv = {0};
     assert(asset_enc_lookup(enc_ptr, enc_len, 0x41U, &gv) == 0);
     assert(gv.codepoint == 0x41U && gv.advance_x == 8 && gv.flags == 0 && gv.data_len == 4);
@@ -126,12 +220,10 @@ int main(int argc, char **argv) {
     assert(asset_enc_lookup(enc_ptr, enc_len, 0x1F600U, &gv) == 0);
     assert(gv.codepoint == 0x1F600U && gv.advance_x == 16 && gv.flags == 1 && gv.data_len == 4);
 
-    // Missing codepoint must resolve to U+FFFD fallback with status OK_FALLBACK (1)
     assert(asset_enc_lookup(enc_ptr, enc_len, 0x9999U, &gv) == 1);
     assert(gv.codepoint == 0xFFFDU && gv.flags == 2);
 
     // 5. Stream UTF-8 locale payload directly from FMXPKG1 into FMXENC1 glyph lookup
-    // Locale payload is "A中😀?" (UTF-8: 0x41, E4 B8 AD, F0 9F 98 80, 3F)
     const uint8_t *loc_ptr = pkg + loc_span.offset;
     size_t loc_len = (size_t)loc_span.size;
     uint64_t pos = 0;
@@ -150,7 +242,7 @@ int main(int argc, char **argv) {
     assert(pos == loc_len);
     assert(asset_utf8_next(loc_ptr, loc_len, pos, &cp, &next_pos) == -1);
 
-    // 6. Adversarial UTF-8 rejections (overlong 2-byte NUL, surrogate U+D800, >U+10FFFF, truncated)
+    // 6. Adversarial UTF-8 rejections
     const uint8_t bad_overlong[2] = { 0xC0, 0x80 };
     const uint8_t bad_surrogate[3] = { 0xED, 0xA0, 0x80 };
     const uint8_t bad_range[4] = { 0xF4, 0x90, 0x80, 0x80 };
@@ -160,7 +252,7 @@ int main(int argc, char **argv) {
     assert(asset_utf8_next(bad_range, 4, 0, &cp, &next_pos) == -9);
     assert(asset_utf8_next(bad_trunc, 2, 0, &cp, &next_pos) == -9);
 
-    // 7. Adversarial FMXPKG1 tamper rejection (single-bit flip & bad magic)
+    // 7. Adversarial tamper & cross-format rejections (32B/32B, 32B/64B FMXPKG1, FMXOSIM)
     uint8_t *tampered = (uint8_t *)malloc(pkg_len);
     assert(tampered != nullptr);
     memcpy(tampered, pkg, pkg_len);
@@ -171,11 +263,25 @@ int main(int argc, char **argv) {
     tampered[0] = 'X';
     assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -2);
 
+    memcpy(tampered, pkg, pkg_len);
+    tampered[12] = 1; // non-zero flags
+    assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -10);
+
+    assert(asset_pkg_validate(pkg, 39, &entry_count) == -1);
+
+    for (int i = 3; i <= 5; i++) {
+        size_t bad_len = 0;
+        uint8_t *bad_buf = read_file_bytes(argv[i], &bad_len);
+        assert(asset_pkg_validate(bad_buf, bad_len, &entry_count) < 0);
+        free(bad_buf);
+    }
+
+    dlclose(crc_handle);
     free(tampered);
     free(pkg);
     printf(
-        "[fmx_asset_codec] PASS: FMXPKG1 CRC-32 + O(log N) TOC + FMXENC1 glyph lookup + "
-        "UTF-8 streaming + tamper/adversarial gates"
+        "[fmx_asset_codec] PASS: 40B FMXPKG1 + FMXSIG1 + fmx_crc32 cross-wheel dep + "
+        "FMXENC1 + UTF-8 + cross-format rejection gates\n"
     );
     return 0;
 }
@@ -192,6 +298,66 @@ def run(cmd: list[str], cwd: Path) -> str:
     return res.stdout.strip()
 
 
+def _build_crc32_dep_so(
+    fermix1: Path,
+    runtime_dir: Path,
+    cc: list[str],
+    work: Path,
+    signing_seed: bytes,
+    pubkey_hex: str,
+) -> Path:
+    """Resolve, pack, verify FMXSIG1, extract, and compile the fmx_crc32 dependency."""
+    pkgs = pr.discover_fmxpkgs(REPO_ROOT)
+    resolution = pr.resolve_dependency_graph(pkgs)
+    assert "fmx_crc32" in resolution.closures["fmx_asset_codec"], (
+        "Expected fmx_crc32 in fmx_asset_codec dependency closure"
+    )
+    dist_dir = work / "dep_dist"
+    manifest = pr.pack_registry(
+        root=REPO_ROOT,
+        out_dir=dist_dir,
+        wheel_filter="fmx_asset_codec",
+        signing_seed=signing_seed,
+    )
+    errs = pr.verify_dist(dist_dir, expected_pubkey_hex=pubkey_hex)
+    assert not errs, f"Signed dependency dist verification failed: {errs}"
+    crc_pkg = next(p for p in manifest["packages"] if p["name"] == "fmx_crc32")
+    crc_archive = (dist_dir / crc_pkg["artifact"]["filename"]).read_bytes()
+    pr.verify_fmxpkg_signature(
+        crc_archive,
+        expected_pubkey=bytes.fromhex(pubkey_hex),
+        has_untrusted_asm=False,
+        declared_caps=crc_pkg["capabilities"]["using"],
+    )
+    crc_src_bytes = pr.lookup_fmxpkg_entry(crc_archive, "fmx_crc32.fmx")
+    assert crc_src_bytes is not None, "fmx_crc32.fmx missing from signed dependency archive"
+    crc_src = work / "fmx_crc32_dep.fmx"
+    crc_src.write_bytes(crc_src_bytes)
+    crc_prefix = work / "fmx_crc32_dep_lib"
+    crc_so = work / "libfmx_crc32_dep.so"
+    run([str(fermix1), "emit", "--lib", str(crc_src), str(crc_prefix)], cwd=work)
+    run(
+        [
+            *cc,
+            "-shared",
+            "-fPIC",
+            "-std=c23",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            str(crc_prefix.with_suffix(".c")),
+            f"-I{runtime_dir}",
+            "-o",
+            str(crc_so),
+        ],
+        cwd=work,
+    )
+    return crc_so
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify fmx_asset_codec wheel end-to-end.")
     parser.add_argument("--fermix1", type=Path, required=True)
@@ -200,6 +366,10 @@ def main() -> int:
     args = parser.parse_args()
 
     cc = shlex.split(args.cc)
+    signing_seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+    pubkey = pr.ed25519_public_key(signing_seed)
+    pubkey_hex = pubkey.hex()
+
     with tempfile.TemporaryDirectory(prefix="fmx_asset_codec_") as td:
         work = Path(td)
         diag = work / "fmx_asset_codec.diag"
@@ -219,7 +389,10 @@ def main() -> int:
             if token not in header_text:
                 raise RuntimeError(f"Missing expected header token `{token}`:\n{header_text}")
 
-        # Build a real FMXPKG1 bundle containing an FMXENC1 glyph table + UTF-8 locale payload
+        crc_so = _build_crc32_dep_so(
+            args.fermix1, args.runtime_dir, cc, work, signing_seed, pubkey_hex
+        )
+
         enc_blob = build_fmxenc1_table(
             [
                 (0x3F, b"\x11\x22\x33\x44", 8, 0),
@@ -229,15 +402,24 @@ def main() -> int:
                 (0x1F600, b"\xE1\xE2\xE3\xE4", 16, 1),
             ]
         )
-        pkg_bytes = pr.build_fmxpkg_bytes(
+        pkg_bytes, _meta = pr.sign_fmxpkg_entries(
             [
                 ("encoding/glyphs.fmxenc", enc_blob),
                 ("locale/zh_CN.txt", "A中😀?".encode()),
                 ("meta/bundle.txt", b"fermix-os-p2-asset-bundle\n"),
-            ]
+            ],
+            signing_seed=signing_seed,
         )
+        pr.verify_fmxpkg_signature(pkg_bytes, expected_pubkey=pubkey)
         pkg_path = work / "test_assets.fmxpkg"
         pkg_path.write_bytes(pkg_bytes)
+
+        bad_legacy = work / "legacy_32_32.fmxpkg"
+        bad_legacy.write_bytes(build_legacy_32_32_fmxpkg("a.txt", b"hello"))
+        bad_bm_pkg = work / "baremetal_32_64.fmxpkg"
+        bad_bm_pkg.write_bytes(build_baremetal_32_64_pkg(b"FMXPKG1\x00", "a.txt", b"hello"))
+        bad_bm_osim = work / "baremetal_32_64.fmxosim"
+        bad_bm_osim.write_bytes(build_baremetal_32_64_pkg(b"FMXOSIM\x00", "a.txt", b"hello"))
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
@@ -256,13 +438,24 @@ def main() -> int:
                 f"-I{args.runtime_dir}",
                 str(host_c),
                 str(emitted_c),
+                "-ldl",
                 "-o",
                 str(host_bin),
             ],
             cwd=work,
         )
 
-        out = run([str(host_bin), str(pkg_path)], cwd=work)
+        out = run(
+            [
+                str(host_bin),
+                str(pkg_path),
+                str(crc_so),
+                str(bad_legacy),
+                str(bad_bm_pkg),
+                str(bad_bm_osim),
+            ],
+            cwd=work,
+        )
         print(out)
     return 0
 
