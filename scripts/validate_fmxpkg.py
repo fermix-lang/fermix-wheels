@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -73,14 +74,16 @@ def validate_repository(root: Path = ROOT, *, check_pack: bool = False) -> list[
 
 
 def validate_pack_roundtrip(root: Path = ROOT) -> list[str]:
-    """Pack twice into temporary dirs, assert byte determinism, and verify hashes."""
+    """Pack twice with a fresh CSPRNG seed, assert determinism, and verify FMXSIG1."""
     errors: list[str] = []
+    seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+    expected_pubkey_hex = pr.ed25519_public_key(seed).hex()
     with tempfile.TemporaryDirectory(prefix="fmx_pkg_validate_") as td:
         dist_a = Path(td) / "a"
         dist_b = Path(td) / "b"
         try:
-            manifest_a = pr.pack_registry(root=root, out_dir=dist_a)
-            manifest_b = pr.pack_registry(root=root, out_dir=dist_b)
+            manifest_a = pr.pack_registry(root=root, out_dir=dist_a, signing_seed=seed)
+            manifest_b = pr.pack_registry(root=root, out_dir=dist_b, signing_seed=seed)
         except (OSError, ValueError) as exc:
             return [f"Deterministic packing failed: {exc}"]
         if manifest_a != manifest_b:
@@ -97,7 +100,7 @@ def validate_pack_roundtrip(root: Path = ROOT) -> list[str]:
         for path_a, path_b in zip(artifacts_a, artifacts_b, strict=False):
             if path_a.read_bytes() != path_b.read_bytes():
                 errors.append(f"Deterministic packing mismatch: `{path_a.name}` bytes differ")
-        errors.extend(pr.verify_dist(dist_a))
+        errors.extend(pr.verify_dist(dist_a, expected_pubkey_hex=expected_pubkey_hex))
     return errors
 
 

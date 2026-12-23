@@ -36,10 +36,20 @@ jobs:
       - name: Verify all pure-Fermix wheels
         run: python3 scripts/verify_wheels.py
 
-      - name: Pack deterministic FMXPKG1 containers, manifest.json & SHA256SUMS
+      - name: Pack deterministic signed FMXPKG1 containers, manifest.json & SHA256SUMS
+        env:
+          FMXPKG_SIGNING_SEED_HEX: ${{ secrets.FMXPKG_SIGNING_SEED_HEX }}
         run: |
           set -euo pipefail
-          python3 scripts/pack_registry.py
+          if [ -n "${FMXPKG_SIGNING_SEED_HEX}" ]; then
+            python3 scripts/pack_registry.py --signing-seed-hex "${FMXPKG_SIGNING_SEED_HEX}"
+          else
+            EPHEMERAL_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            echo "::add-mask::${EPHEMERAL_SEED}"
+            python3 scripts/pack_registry.py --signing-seed-hex "${EPHEMERAL_SEED}"
+          fi
+          PUBKEY_HEX="$(python3 -c 'import json; print(json.load(open("dist/manifest.json"))["signing"]["pubkey_hex"])')"
+          python3 scripts/pack_registry.py --verify-dist --pubkey-hex "${PUBKEY_HEX}"
           (
             cd dist
             cat SHA256SUMS

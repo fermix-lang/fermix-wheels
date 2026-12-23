@@ -42,7 +42,7 @@
 | [`wheels/fmx_chacha20_poly1305`](wheels/fmx_chacha20_poly1305/) | 密码学 / AEAD | 纯 Fermix 零堆裸机 RFC 8439 ChaCha20-Poly1305 认证加密（常时间 20 轮 ChaCha20 + $2^{26}$ 基 Poly1305 + 常时间标签校验） | `fermix check`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan（RFC 8439 §2.5.2 与 §2.8.2 官方向量 + 篡改拒绝） |
 | [`wheels/fmx_kv_handle`](wheels/fmx_kv_handle/) | Fermix ABI 1.0.0-beta.2 / 弹性句柄 | 标杆 `"FMX1"` 不透明句柄弹性 KV 存储（`resilient struct KvStore` 不透明前置声明 + `fermix_vwt_t` VWT + 可失败 `-> i64 ! KvErr` C ABI） | `fermix check`、`export-h` 零私有字段泄漏审计（`FERMIX_VWT_MAGIC`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、ASan+UBSan |
 | [`wheels/fmx_baremetal_sync`](wheels/fmx_baremetal_sync/) | 裸机 / 并发原语 | 纯 Fermix `@align(64)` 缓存行票据锁、`SeqCounter`、`@packed` 硬件描述符（`HwRingDesc`/`IdtGateDesc`）、`@offset_of`/`@alignof`、`raw(Mem)` 下 `static var`、受审计 `@asm`/`@global_asm`、`@interrupt`/`@naked` 处理函数、`E2` 栈闭包、`E4` 能力集别名与 `emit --lib` 原生 `FmxClosure` + 顶层 `type` 别名 | `fermix check`、`emit --lib` 头文件审计（`FmxClosure`/`FMX_PACKED`/`typedef`）、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`@global_asm` 符号与 256 项 IDT 向量边界 dogfood） |
-| [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | 资源包 / 编码表 | 纯 Fermix 架构无关 `FMXPKG1` 只读资源包校验器（`O(log N)` TOC + IEEE CRC-32）与 `FMXENC1` Unicode 字形/编码表查找 + 严格 UTF-8 步进器，直接服务 `fermix-os#27` | `fermix check`、`emit --lib` 头文件审计、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan 联合 `pack_registry.py` 真实 `FMXPKG1` 镜像验证 |
+| [`wheels/fmx_asset_codec`](wheels/fmx_asset_codec/) | 资源包 / 编码表 | 纯 Fermix 架构无关规范 40B/40B `FMXPKG1` + `FMXSIG1` 只读资源包校验器（`O(log N)` TOC + 外部 `strtab` + IEEE CRC-32，依赖 `fmx_crc32`）与 `FMXENC1` Unicode 字形/编码表查找 + 严格 UTF-8 步进器，直接服务 `fermix-os#27` | `fermix check`、`emit --lib` 头文件审计、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan 联合 `pack_registry.py` 签名 40B/40B `FMXPKG1` + `FMXSIG1` 镜像与解包 `fmx_crc32` 依赖验证 |
 | [`wheels/fmx_str_fmt`](wheels/fmx_str_fmt/) | 文本 / 格式化 | 零堆分配字节切片检索/裁剪工具及防溢出十进制与十六进制整数格式化/解析器（`fmt_u64_dec`、`fmt_i64_dec`、`fmt_u64_hex`、`parse_*`） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（`INT64_MIN`/`UINT64_MAX` 边界与溢出拦截） |
 | [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | 内存 / 分配器 | 零堆裸机对齐 `BumpArena`（支持作用域快照 `arena_mark`/`arena_restore`）与 64 槽世代 `SlabPool`（防双重释放与悬空句柄） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（对齐、OOM 与世代递增校验） |
 | [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | 集合 / 数据结构 | 零堆 64 槽开放定址哈希表 `HashMap64`（splitmix64 混合、墓碑复用与 FNV-1a 64 位字节切片散列） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（FNV-1a 向量、满表更新与墓碑压测） |
@@ -101,13 +101,13 @@
 # 以及两轮确定性打包与 SHA-256 往返校验
 python3 scripts/validate_fmxpkg.py
 
-# 生成字节级确定性的 FMXPKG1 容器、manifest.json 与 SHA256SUMS
-python3 scripts/pack_registry.py
-python3 scripts/pack_registry.py --verify-dist
+# 生成字节级确定性的签名 40B/40B FMXPKG1 + FMXSIG1 容器、manifest.json 与 SHA256SUMS
+python3 scripts/pack_registry.py --ephemeral-key
+python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>
 
 # 仅做清单/依赖校验，或连同依赖闭包一起打包指定软件包
 python3 scripts/pack_registry.py --validate
-python3 scripts/pack_registry.py --package fmx_os_desktop
+python3 scripts/pack_registry.py --ephemeral-key --package fmx_os_desktop
 ```
 
 `--verify-dist` 强制校验 `manifest.json` 的规范确定性排序、`SHA256SUMS` 的完整覆盖/排序/路径卫生、能力集/`c_stds`/SemVer/目标平台/ABI/OS 元数据、依赖闭包与无环性、完整性摘要，以及与 FMXPKG1 容器 TOC/载荷的字节级 SHA-256/CRC-32 交叉一致性。`scripts/pack_registry.py` 与 `scripts/validate_fmxpkg.py` 均仅使用 Python 标准库。

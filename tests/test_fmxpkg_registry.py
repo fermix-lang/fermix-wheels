@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 import tempfile
 import unittest
@@ -210,7 +211,7 @@ class ManifestSchemaTests(unittest.TestCase):
 
 
 class RepoRegistryIntegrationTests(unittest.TestCase):
-    def test_repo_contains_os_userspace_and_asset_packages(self) -> None:
+    def test_repo_contains_os_userspace_asset_and_cross_wheel_packages(self) -> None:
         packages = {p.name: p for p in pr.discover_fmxpkgs(ROOT)}
         self.assertIn("fmx_os_wc", packages)
         self.assertIn("fmx_os_desktop", packages)
@@ -219,24 +220,40 @@ class RepoRegistryIntegrationTests(unittest.TestCase):
         self.assertEqual(packages["fmx_os_desktop"].kind, "asset")
         self.assertEqual(packages["fmx_os_desktop"].os_component, "asset")
         self.assertEqual(packages["fmx_os_desktop"].targets.runtime, "none")
+        cross_wheel_deps = [
+            (pkg.name, dep.name)
+            for pkg in packages.values()
+            if pkg.directory.parent.name == "wheels"
+            for dep in pkg.dependencies
+            if packages[dep.name].directory.parent.name == "wheels"
+        ]
+        self.assertIn(("fmx_asset_codec", "fmx_crc32"), cross_wheel_deps)
         self.assertEqual(vf.validate_repository(ROOT), [])
 
     def test_pack_emits_os_metadata_dependencies_and_integrity(self) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub_hex = pr.ed25519_public_key(seed).hex()
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
-            manifest = pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_os_desktop")
+            manifest = pr.pack_registry(
+                root=ROOT,
+                out_dir=dist,
+                wheel_filter="fmx_os_desktop",
+                signing_seed=seed,
+            )
             names = [pkg["name"] for pkg in manifest["packages"]]
             self.assertEqual(
                 names,
                 [
                     "fmx_asset_codec",
+                    "fmx_crc32",
                     "fmx_os_desktop",
                     "fmx_os_encoding",
                     "fmx_os_fonts",
                     "fmx_os_locale",
                 ],
             )
-            self.assertEqual(pr.verify_dist(dist), [])
+            self.assertEqual(pr.verify_dist(dist, expected_pubkey_hex=pub_hex), [])
             self.assertEqual(
                 manifest["os"]["assets"],
                 [
@@ -252,6 +269,7 @@ class RepoRegistryIntegrationTests(unittest.TestCase):
                 desktop["dependency_closure"],
                 [
                     "fmx_asset_codec",
+                    "fmx_crc32",
                     "fmx_os_encoding",
                     "fmx_os_fonts",
                     "fmx_os_locale",
@@ -262,9 +280,16 @@ class RepoRegistryIntegrationTests(unittest.TestCase):
             self.assertEqual(desktop["targets"]["runtime"], "none")
 
     def test_verify_dist_rejects_dependency_target_and_integrity_tampering(self) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub_hex = pr.ed25519_public_key(seed).hex()
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
-            pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_os_desktop")
+            pr.pack_registry(
+                root=ROOT,
+                out_dir=dist,
+                wheel_filter="fmx_os_desktop",
+                signing_seed=seed,
+            )
             manifest_path = dist / "manifest.json"
             sums_path = dist / "SHA256SUMS"
             original_manifest = manifest_path.read_bytes()
@@ -329,7 +354,7 @@ class RepoRegistryIntegrationTests(unittest.TestCase):
             write_manifest(tampered)
             self.assertTrue(any("os.userspace" in e for e in pr.verify_dist(dist)))
             reset()
-            self.assertEqual(pr.verify_dist(dist), [])
+            self.assertEqual(pr.verify_dist(dist, expected_pubkey_hex=pub_hex), [])
 
     def test_validate_repository_rejects_rust_cargo_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -75,30 +75,40 @@ group = "coreutils"
   `"none"` 用于只读数据资产。
 - 注册表索引显式记录运行时契约与 `runtime.requires_rust = false`。
 
-## 3. 注册表索引与确定性打包
+## 3. 注册表索引与确定性签名打包
 
-运行 `python3 scripts/pack_registry.py` 生成：
+运行 `python3 scripts/pack_registry.py --signing-seed-hex <64-hex>`（或 `--ephemeral-key`、
+环境变量 `FMXPKG_SIGNING_SEED_HEX`）生成：
 
-- `dist/packages/<name>-<version>.fmxpkg`：字节级确定性的 `FMXPKG1` 二进制容器（32 字节头、
-  IEEE CRC-32、8 字节对齐载荷、预排序 `O(log N)` TOC）。
+- `dist/packages/<name>-<version>.fmxpkg`：与 `fermix-pkg` 逐字节对齐的确定性 `FMXPKG1` 二进制容器
+  （40 字节头 `<8sIIIIQII`、40 字节预排序 `O(log N)` TOC `<IIIIQQQ`、外部 NUL 结尾 UTF-8 字符串表、
+  IEEE CRC-32、8 字节对齐零填充载荷），并内嵌 `meta/signature.fmxenv`（16 字节 `<HHBBH8s` 信封头 +
+  64 字节 RFC 8032 Ed25519 签名，覆盖 `FMXSIG1\0` SHA-256 摘要，`alg_id=0x8001`、`hash_id=0x01`）。
 - `dist/manifest.json`：规范确定性 JSON（`indent=2`、`sort_keys=True`、末尾换行），包含：
-  - `format = "FMXPKG/1"`、`schema_version = 1`、`repository`、`container`、`toolchain`、
+  - `format = "FMXPKG/1"`、`schema_version = 1`、`repository`、`container`、`signing`、`toolchain`、
     `runtime` 与 `os = {assets: [...], userspace: [...]}`；
   - `dependency_order` 与 `dependency_closures`；
   - 排序后的 `packages[]` 记录，包含 `dependencies`、`dependency_closure`、`targets`、可选 `os`、
-    `integrity = {algorithm: "sha256", artifact_sha256, content_sha256}`、逐文件 `sha256` / `crc32` /
-    `size_bytes` 以及容器产物元数据。
+    `signature`、`integrity = {algorithm: "sha256", artifact_sha256, content_sha256}`、逐文件
+    `sha256` / `crc32` / `size_bytes` 以及容器产物元数据。
 - `dist/SHA256SUMS`：覆盖 `manifest.json` 与全部包产物的排序小写 SHA-256 摘要清单。
 
 `content_sha256` 是对规范化文件摘要清单（按 UTF-8 路径排序的 `"<file sha256>  <relative path>\n"`
-行拼接）计算的 SHA-256。`verify_dist` 会校验：
+行拼接）计算的 SHA-256。`verify_dist` 对以下情况 fail-closed：
 
-- `SHA256SUMS` 的规范排序、覆盖完整性、路径卫生与落盘摘要；
-- `manifest.json` 规范 JSON、包排序、SemVer 版本、能力集、目标平台/ABI 元数据、OS 元数据与完整性摘要；
-- 依赖存在性、SemVer 约束满足性、无环性、传递闭包与拓扑序；
-- `FMXPKG1` 头/TOC/载荷的字节级 CRC-32 与 SHA-256 交叉一致性。
+- 缺失或畸形 `meta/signature.fmxenv`、无效 Ed25519 签名、禁用/未知 `alg_id`/`hash_id`、
+  `Ceiling(ev)` 越权或 `--pubkey-hex` 公钥钉扎不匹配；
+- 旧版 32B/32B `FMXPKG1\0` 及裸机 32B/64B `FMXPKG1\0` / `FMXOSIM\0` 跨格式容器；
+- `SHA256SUMS` 排序、覆盖、路径卫生或落盘摘要篡改；
+- `manifest.json` 规范 JSON、包排序、SemVer 版本、能力集、目标平台/ABI/OS 元数据、
+  依赖闭包与无环性及 TOC/载荷字节级 CRC-32 + SHA-256 不一致。
 
-## 4. 首批 fermix-os 用户态软件包与资产条目
+## 4. 跨轮依赖、首批 fermix-os 用户态软件包与资产条目
+
+`wheels/` 跨轮 `[dependencies]`：
+
+- `wheels/fmx_asset_codec` → 依赖 `fmx_crc32 = "^0.1.0"`（解析、打包、`FMXSIG1` 验签、解包与 C23
+  ASan+UBSan 交叉校验闭环）
 
 L1 用户态软件包元数据（`kind = "userspace"`、`targets.runtime = "fermix_std"`）：
 
@@ -120,9 +130,9 @@ L1 用户态软件包元数据（`kind = "userspace"`、`targets.runtime = "ferm
 python3 scripts/validate_fmxpkg.py
 python3 scripts/validate_fmxpkg.py --dist dist
 python3 scripts/pack_registry.py --validate
-python3 scripts/pack_registry.py
-python3 scripts/pack_registry.py --verify-dist
-python3 scripts/pack_registry.py --package fmx_os_desktop
+python3 scripts/pack_registry.py --ephemeral-key
+python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>
+python3 scripts/pack_registry.py --ephemeral-key --package fmx_os_desktop
 ```
 
 `validate_fmxpkg.py` 会校验清单 schema、纯 Fermix 卫生边界、仓内不存在 Rust/Cargo 文件、

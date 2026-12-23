@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import fmxpkg_lib.container as container  # noqa: E402
 import fmxpkg_lib.manifest as manifest  # noqa: E402
 import fmxpkg_lib.semver as semver  # noqa: E402
+import fmxpkg_lib.signature as signature  # noqa: E402
 import fmxpkg_lib.verify as verify  # noqa: E402
 import pack_registry as facade  # noqa: E402
 
@@ -71,6 +72,14 @@ class PackRegistryModuleSplitTests(unittest.TestCase):
             "sha256_file",
             "collect_package_files",
             "compute_content_sha256",
+            "extract_fmxpkg_entries",
+            "FMXSIG_MAGIC",
+            "SIGNATURE_ENVELOPE_ENTRY",
+            "ed25519_public_key",
+            "ed25519_sign",
+            "ed25519_verify",
+            "sign_fmxpkg_entries",
+            "verify_fmxpkg_signature",
             "pack_registry",
             "verify_dist",
         ]
@@ -79,6 +88,7 @@ class PackRegistryModuleSplitTests(unittest.TestCase):
         self.assertIs(facade.SemVer, semver.SemVer)
         self.assertIs(facade.build_fmxpkg_bytes, container.build_fmxpkg_bytes)
         self.assertIs(facade.load_fmxpkg_manifest, manifest.load_fmxpkg_manifest)
+        self.assertIs(facade.verify_fmxpkg_signature, signature.verify_fmxpkg_signature)
         self.assertIs(facade.pack_registry, verify.pack_registry)
         self.assertIs(facade.verify_dist, verify.verify_dist)
 

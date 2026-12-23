@@ -1,10 +1,12 @@
-"""Registry packing, deterministic dist emission, and byte-level verification."""
+"""Registry packing, deterministic signed dist emission, and verification."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -15,12 +17,11 @@ from bootstrap_compiler import ROOT, load_toolchain_contract
 
 from .container import (
     FMXPKG_FORMAT_VERSION,
-    FMXPKG_HEADER_STRUCT,
+    FMXPKG_HEADER_SIZE,
     FMXPKG_PAYLOAD_ALIGNMENT,
-    FMXPKG_TOC_STRUCT,
+    FMXPKG_TOC_SIZE,
     HEX32_RE,
     SHA256_HEX_RE,
-    build_fmxpkg_bytes,
     collect_package_files,
     compute_content_sha256,
     ieee_crc32,
@@ -45,6 +46,42 @@ from .manifest import (
     validate_capability_flags,
 )
 from .semver import SEMVER_RE, normalize_version_constraint, version_satisfies
+from .signature import (
+    ALG_ID_EXT_ED25519_LOCAL,
+    ED25519_SEED_LEN,
+    FMXSIG_ENVELOPE_SIZE,
+    HASH_ID_SHA256,
+    KEY_ID_HEX_RE,
+    PUBKEY_HEX_RE,
+    SIGNATURE_ENVELOPE_ENTRY,
+    derive_key_id,
+    ed25519_public_key,
+    parse_pubkey_hex,
+    parse_seed_hex,
+    sign_fmxpkg_entries,
+    verify_fmxpkg_signature,
+)
+
+SIGNING_SEED_ENV = "FMXPKG_SIGNING_SEED_HEX"
+VERIFY_PUBKEY_ENV = "FMXPKG_VERIFY_PUBKEY_HEX"
+
+
+def _resolve_signing_seed(
+    signing_seed: bytes | None, *, ephemeral_key: bool
+) -> tuple[bytes, str]:
+    if signing_seed is not None:
+        if len(signing_seed) != ED25519_SEED_LEN:
+            raise ValueError(f"signing_seed must be {ED25519_SEED_LEN} bytes")
+        return signing_seed, "configured"
+    env_seed = os.environ.get(SIGNING_SEED_ENV, "").strip()
+    if env_seed:
+        return parse_seed_hex(env_seed), "configured"
+    if ephemeral_key:
+        return secrets.token_bytes(ED25519_SEED_LEN), "ephemeral"
+    raise ValueError(
+        "FMXPKG1 signing requires --signing-seed-hex, "
+        f"{SIGNING_SEED_ENV}, or explicit --ephemeral-key (fail-closed)"
+    )
 
 
 def _select_manifests(
@@ -67,10 +104,20 @@ def _select_manifests(
 
 
 def _build_package_record(
-    pkg: FmxPkgManifest, resolution: DependencyResolution, dest: Path
+    pkg: FmxPkgManifest,
+    resolution: DependencyResolution,
+    dest: Path,
+    *,
+    signing_seed: bytes,
 ) -> tuple[dict[str, Any], tuple[str, str]]:
     pkg_files = collect_package_files(pkg.directory)
-    archive_bytes = build_fmxpkg_bytes(pkg_files)
+    has_untrusted_asm = "Asm" in pkg.using
+    archive_bytes, sig_meta = sign_fmxpkg_entries(
+        pkg_files,
+        signing_seed=signing_seed,
+        has_untrusted_asm=has_untrusted_asm,
+        declared_caps=pkg.using,
+    )
     header, _ = parse_fmxpkg_bytes(archive_bytes)
 
     artifact_rel = f"packages/{pkg.name}-{pkg.version}.fmxpkg"
@@ -130,6 +177,16 @@ def _build_package_record(
         "license": pkg.license,
         "name": pkg.name,
         "root": pkg.directory.parent.name,
+        "signature": {
+            "alg_id": sig_meta.alg_id,
+            "envelope_entry": SIGNATURE_ENVELOPE_ENTRY,
+            "envelope_sha256": sig_meta.envelope_sha256,
+            "envelope_size": sig_meta.envelope_size,
+            "has_untrusted_asm": sig_meta.has_untrusted_asm,
+            "hash_id": sig_meta.hash_id,
+            "key_id": sig_meta.key_id_hex,
+            "pubkey_hex": sig_meta.pubkey_hex,
+        },
         "targets": {
             "abis": list(pkg.targets.abis),
             "arches": list(pkg.targets.arches),
@@ -151,16 +208,24 @@ def _build_manifest_obj(
     manifests: list[FmxPkgManifest],
     resolution: DependencyResolution,
     package_records: list[dict[str, Any]],
+    *,
+    pubkey_hex: str,
+    key_id_hex: str,
+    signer_mode: str,
 ) -> dict[str, Any]:
     return {
         "container": {
             "checksum": "crc32-ieee",
             "endianness": "little",
             "format": "FMXPKG1",
-            "header_bytes": FMXPKG_HEADER_STRUCT.size,
+            "header_bytes": FMXPKG_HEADER_SIZE,
             "magic": "FMXPKG1\\0",
             "payload_alignment": FMXPKG_PAYLOAD_ALIGNMENT,
-            "toc_entry_bytes": FMXPKG_TOC_STRUCT.size,
+            "signature_envelope": SIGNATURE_ENVELOPE_ENTRY,
+            "signature_format": "FMXSIG1\\0",
+            "signature_scheme": "ed25519+sha256",
+            "strtab": "external-nul-terminated",
+            "toc_entry_bytes": FMXPKG_TOC_SIZE,
             "toc_sorted": True,
             "version": FMXPKG_FORMAT_VERSION,
         },
@@ -184,6 +249,14 @@ def _build_manifest_obj(
             "requires_rust": False,
         },
         "schema_version": 1,
+        "signing": {
+            "alg_id": ALG_ID_EXT_ED25519_LOCAL,
+            "hash_id": HASH_ID_SHA256,
+            "key_id": key_id_hex,
+            "pubkey_hex": pubkey_hex,
+            "scheme": "FMXSIG1",
+            "signer_mode": signer_mode,
+        },
         "toolchain": {
             "bootstrap": contract.bootstrap,
             "ref": contract.ref,
@@ -196,8 +269,16 @@ def pack_registry(
     root: Path = ROOT,
     out_dir: Path | None = None,
     wheel_filter: str | None = None,
+    *,
+    signing_seed: bytes | None = None,
+    ephemeral_key: bool = False,
 ) -> dict[str, Any]:
-    """Pack packages into `out_dir/packages/*.fmxpkg` and emit `manifest.json` + `SHA256SUMS`."""
+    """Pack and FMXSIG1-sign packages into canonical 40B/40B FMXPKG1 artifacts."""
+    seed, signer_mode = _resolve_signing_seed(signing_seed, ephemeral_key=ephemeral_key)
+    pubkey = ed25519_public_key(seed)
+    pubkey_hex = pubkey.hex()
+    key_id_hex = derive_key_id(pubkey).hex()
+
     dest = out_dir if out_dir is not None else (root / "dist")
     packages_dir = dest / "packages"
     packages_dir.mkdir(parents=True, exist_ok=True)
@@ -211,14 +292,23 @@ def pack_registry(
     package_records: list[dict[str, Any]] = []
     checksum_entries: list[tuple[str, str]] = []
     for pkg in sorted(manifests, key=lambda m: m.name):
-        record, (artifact_rel, artifact_sha) = _build_package_record(pkg, resolution, dest)
+        record, (artifact_rel, artifact_sha) = _build_package_record(
+            pkg, resolution, dest, signing_seed=seed
+        )
         checksum_entries.append((artifact_rel, artifact_sha))
         package_records.append(record)
 
-    manifest_obj = _build_manifest_obj(contract, manifests, resolution, package_records)
+    manifest_obj = _build_manifest_obj(
+        contract,
+        manifests,
+        resolution,
+        package_records,
+        pubkey_hex=pubkey_hex,
+        key_id_hex=key_id_hex,
+        signer_mode=signer_mode,
+    )
     manifest_bytes = (json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    manifest_path = dest / "manifest.json"
-    manifest_path.write_bytes(manifest_bytes)
+    (dest / "manifest.json").write_bytes(manifest_bytes)
     checksum_entries.append(("manifest.json", sha256_bytes(manifest_bytes)))
 
     checksum_entries.sort(key=lambda item: item[0])
@@ -281,6 +371,49 @@ def _verify_sha256sums(dist_dir: Path, dist_resolved: Path) -> tuple[list[str], 
     return errors, sha_map
 
 
+def _validate_manifest_signing(
+    manifest: dict[str, Any],
+    errors: list[str],
+    *,
+    expected_pubkey_hex: str | None,
+) -> tuple[bytes | None, bytes | None]:
+    signing = manifest.get("signing")
+    if not isinstance(signing, dict):
+        errors.append("manifest.json: missing signing metadata object")
+        return None, None
+    if signing.get("scheme") != "FMXSIG1":
+        errors.append("manifest.json: signing.scheme must be 'FMXSIG1'")
+    if signing.get("alg_id") != ALG_ID_EXT_ED25519_LOCAL:
+        errors.append(f"manifest.json: signing.alg_id must be {ALG_ID_EXT_ED25519_LOCAL}")
+    if signing.get("hash_id") != HASH_ID_SHA256:
+        errors.append(f"manifest.json: signing.hash_id must be {HASH_ID_SHA256}")
+    if signing.get("signer_mode") not in ("configured", "ephemeral"):
+        errors.append("manifest.json: signing.signer_mode must be 'configured' or 'ephemeral'")
+    pubkey_hex = signing.get("pubkey_hex")
+    key_id_hex = signing.get("key_id")
+    if not isinstance(pubkey_hex, str) or not PUBKEY_HEX_RE.match(pubkey_hex):
+        errors.append("manifest.json: signing.pubkey_hex must be 64 lowercase hex chars")
+        return None, None
+    if not isinstance(key_id_hex, str) or not KEY_ID_HEX_RE.match(key_id_hex):
+        errors.append("manifest.json: signing.key_id must be 16 lowercase hex chars")
+        return None, None
+    pubkey = bytes.fromhex(pubkey_hex)
+    expected_kid = derive_key_id(pubkey).hex()
+    if key_id_hex != expected_kid:
+        errors.append(
+            f"manifest.json: signing.key_id {key_id_hex!r} != derived {expected_kid!r}"
+        )
+        return None, None
+    if expected_pubkey_hex is not None:
+        norm_expected = parse_pubkey_hex(expected_pubkey_hex).hex()
+        if pubkey_hex != norm_expected:
+            errors.append(
+                f"manifest.json: signing.pubkey_hex {pubkey_hex!r} != pinned {norm_expected!r}"
+            )
+            return None, None
+    return pubkey, bytes.fromhex(key_id_hex)
+
+
 def _validate_manifest_metadata(manifest: dict[str, Any], errors: list[str]) -> None:
     if manifest.get("format") != "FMXPKG/1":
         errors.append("manifest.json: format must be 'FMXPKG/1'")
@@ -310,10 +443,14 @@ def _validate_manifest_metadata(manifest: dict[str, Any], errors: list[str]) -> 
         "checksum": "crc32-ieee",
         "endianness": "little",
         "format": "FMXPKG1",
-        "header_bytes": FMXPKG_HEADER_STRUCT.size,
+        "header_bytes": FMXPKG_HEADER_SIZE,
         "magic": "FMXPKG1\\0",
         "payload_alignment": FMXPKG_PAYLOAD_ALIGNMENT,
-        "toc_entry_bytes": FMXPKG_TOC_STRUCT.size,
+        "signature_envelope": SIGNATURE_ENVELOPE_ENTRY,
+        "signature_format": "FMXSIG1\\0",
+        "signature_scheme": "ed25519+sha256",
+        "strtab": "external-nul-terminated",
+        "toc_entry_bytes": FMXPKG_TOC_SIZE,
         "toc_sorted": True,
         "version": FMXPKG_FORMAT_VERSION,
     }
@@ -486,12 +623,8 @@ def _validate_package_os(
             errors.append(f"{pkg_label}: os.component must match package kind")
         state.os_components[name] = str(comp)
     group = os_meta.get("group")
-    if not isinstance(group, str) or not _os_group_valid(group):
+    if not isinstance(group, str) or not OS_GROUP_RE.match(group):
         errors.append(f"{pkg_label}: invalid os.group {group!r}")
-
-
-def _os_group_valid(group: str) -> bool:
-    return bool(OS_GROUP_RE.match(group))
 
 
 def _validate_package_integrity(
@@ -534,11 +667,11 @@ def _validate_package_entrypoints(pkg: dict[str, Any], pkg_label: str, errors: l
 
 def _validate_package_capabilities(
     pkg: dict[str, Any], pkg_label: str, errors: list[str]
-) -> None:
+) -> tuple[str, ...]:
     caps = pkg.get("capabilities")
     if not isinstance(caps, dict):
         errors.append(f"{pkg_label}: missing capabilities object")
-        return
+        return ()
     try:
         using = normalize_using(caps.get("using"), pkg_label)
         c_stds = normalize_c_stds(caps.get("c_stds"), pkg_label)
@@ -549,8 +682,45 @@ def _validate_package_capabilities(
             c_stds=c_stds,
             context=pkg_label,
         )
+        return using
     except ValueError as exc:
         errors.append(str(exc))
+        return ()
+
+
+def _validate_package_signature_meta(
+    pkg: dict[str, Any],
+    pkg_label: str,
+    errors: list[str],
+    *,
+    pubkey: bytes | None,
+    key_id: bytes | None,
+    using: tuple[str, ...],
+) -> dict[str, Any] | None:
+    sig_meta = pkg.get("signature")
+    if not isinstance(sig_meta, dict):
+        errors.append(f"{pkg_label}: missing signature metadata object")
+        return None
+    if sig_meta.get("alg_id") != ALG_ID_EXT_ED25519_LOCAL:
+        errors.append(f"{pkg_label}: signature.alg_id must be {ALG_ID_EXT_ED25519_LOCAL}")
+    if sig_meta.get("hash_id") != HASH_ID_SHA256:
+        errors.append(f"{pkg_label}: signature.hash_id must be {HASH_ID_SHA256}")
+    if sig_meta.get("envelope_entry") != SIGNATURE_ENVELOPE_ENTRY:
+        errors.append(
+            f"{pkg_label}: signature.envelope_entry must be {SIGNATURE_ENVELOPE_ENTRY!r}"
+        )
+    if sig_meta.get("envelope_size") != FMXSIG_ENVELOPE_SIZE:
+        errors.append(f"{pkg_label}: signature.envelope_size must be {FMXSIG_ENVELOPE_SIZE}")
+    env_sha = sig_meta.get("envelope_sha256")
+    if not isinstance(env_sha, str) or not SHA256_HEX_RE.match(env_sha):
+        errors.append(f"{pkg_label}: signature.envelope_sha256 invalid")
+    if sig_meta.get("has_untrusted_asm") != ("Asm" in using):
+        errors.append(f"{pkg_label}: signature.has_untrusted_asm disagrees with capabilities")
+    if pubkey is not None and sig_meta.get("pubkey_hex") != pubkey.hex():
+        errors.append(f"{pkg_label}: signature.pubkey_hex disagrees with manifest signing key")
+    if key_id is not None and sig_meta.get("key_id") != key_id.hex():
+        errors.append(f"{pkg_label}: signature.key_id disagrees with manifest signing key")
+    return sig_meta
 
 
 def _validate_package_artifact(
@@ -627,6 +797,11 @@ def _validate_package_files(
         except ValueError as exc:
             errors.append(str(exc))
             continue
+        if fpath == SIGNATURE_ENVELOPE_ENTRY:
+            errors.append(
+                f"{pkg_label}: reserved entry `{SIGNATURE_ENVELOPE_ENTRY}` must not appear in files"
+            )
+            continue
         if fpath in seen_file_paths:
             errors.append(f"{pkg_label}: duplicate file entry `{fpath}`")
         seen_file_paths.add(fpath)
@@ -654,6 +829,10 @@ def _verify_artifact_against_manifest(
     artifact_size: Any,
     artifact_entries: Any,
     integrity: dict[str, Any] | None,
+    sig_meta: dict[str, Any] | None,
+    pubkey: bytes | None,
+    key_id: bytes | None,
+    using: tuple[str, ...],
     file_records: list[dict[str, Any]],
     dist_dir: Path,
     dist_resolved: Path,
@@ -682,13 +861,36 @@ def _verify_artifact_against_manifest(
         errors.append(f"manifest.json entry_count mismatch for `{rel}`")
     if f"{header.crc32:08x}" != artifact_crc:
         errors.append(f"manifest.json CRC-32 mismatch for `{rel}`")
-    if header.entry_count != len(file_records):
+
+    env_entry = next((e for e in entries if e.path == SIGNATURE_ENVELOPE_ENTRY), None)
+    if env_entry is None:
+        errors.append(f"Invalid FMXPKG1 container `{rel}`: missing {SIGNATURE_ENVELOPE_ENTRY}")
+    else:
+        env_bytes = raw_artifact[
+            env_entry.data_offset : env_entry.data_offset + env_entry.data_size
+        ]
+        if sig_meta is not None and sha256_bytes(env_bytes) != sig_meta.get("envelope_sha256"):
+            errors.append(f"manifest.json signature.envelope_sha256 mismatch for `{rel}`")
+        if pubkey is not None:
+            try:
+                verify_fmxpkg_signature(
+                    raw_artifact,
+                    expected_pubkey=pubkey,
+                    expected_key_id=key_id,
+                    has_untrusted_asm=("Asm" in using),
+                    declared_caps=using,
+                )
+            except ValueError as exc:
+                errors.append(f"FMXSIG1 verification failed for `{rel}`: {exc}")
+
+    non_sig_entries = [e for e in entries if e.path != SIGNATURE_ENVELOPE_ENTRY]
+    if len(non_sig_entries) != len(file_records):
         errors.append(f"manifest.json file count mismatch for `{rel}`")
     manifest_paths = [f["path"] for f in file_records if isinstance(f.get("path"), str)]
-    if [e.path for e in entries] != manifest_paths:
+    if [e.path for e in non_sig_entries] != manifest_paths:
         errors.append(f"manifest.json file list disagrees with FMXPKG1 TOC for `{rel}`")
     payload_pairs: list[tuple[str, bytes]] = []
-    for entry, frec in zip(entries, file_records, strict=False):
+    for entry, frec in zip(non_sig_entries, file_records, strict=False):
         payload = raw_artifact[entry.data_offset : entry.data_offset + entry.data_size]
         payload_pairs.append((entry.path, payload))
         if entry.data_size != frec.get("size_bytes"):
@@ -705,8 +907,8 @@ def _verify_artifact_against_manifest(
             errors.append(f"manifest.json integrity.artifact_sha256 mismatch for `{rel}`")
 
 
-def verify_dist(dist_dir: Path) -> list[str]:
-    """Verify SHA256SUMS, manifest.json, and all FMXPKG1 containers under `dist_dir`."""
+def verify_dist(dist_dir: Path, *, expected_pubkey_hex: str | None = None) -> list[str]:
+    """Verify SHA256SUMS, manifest.json, canonical 40B/40B FMXPKG1, and FMXSIG1 signatures."""
     errors: list[str] = []
     sha_path = dist_dir / "SHA256SUMS"
     manifest_path = dist_dir / "manifest.json"
@@ -734,6 +936,9 @@ def verify_dist(dist_dir: Path) -> list[str]:
             "(indent=2, sort_keys=True, trailing newline)"
         )
     _validate_manifest_metadata(manifest, errors)
+    pubkey, key_id = _validate_manifest_signing(
+        manifest, errors, expected_pubkey_hex=expected_pubkey_hex
+    )
 
     packages = manifest.get("packages")
     if not isinstance(packages, list):
@@ -751,7 +956,10 @@ def verify_dist(dist_dir: Path) -> list[str]:
         _validate_package_os(pkg, pkg_label, name, errors, state)
         integrity = _validate_package_integrity(pkg, pkg_label, errors)
         _validate_package_entrypoints(pkg, pkg_label, errors)
-        _validate_package_capabilities(pkg, pkg_label, errors)
+        using = _validate_package_capabilities(pkg, pkg_label, errors)
+        sig_meta = _validate_package_signature_meta(
+            pkg, pkg_label, errors, pubkey=pubkey, key_id=key_id, using=using
+        )
         artifact = _validate_package_artifact(
             pkg, pkg_label, name, version, errors, state, sha_map
         )
@@ -768,6 +976,10 @@ def verify_dist(dist_dir: Path) -> list[str]:
             artifact_size=artifact_size,
             artifact_entries=artifact_entries,
             integrity=integrity,
+            sig_meta=sig_meta,
+            pubkey=pubkey,
+            key_id=key_id,
+            using=using,
             file_records=file_records,
             dist_dir=dist_dir,
             dist_resolved=dist_resolved,
@@ -887,11 +1099,11 @@ def _validate_dist_dependency_graph(
             errors.append(f"manifest.json: package `{name}` dependency_closure mismatch")
 
 
-def main() -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Pack Fermix wheels into deterministic FMXPKG1 containers, "
-            "manifest.json, and SHA256SUMS."
+            "Pack Fermix wheels into canonical 40B/40B FMXPKG1 containers signed with "
+            "FMXSIG1 (Ed25519 + SHA-256), manifest.json, and SHA256SUMS."
         )
     )
     parser.add_argument(
@@ -909,6 +1121,23 @@ def main() -> int:
         help="Pack a package (plus its dependency closure) by name.",
     )
     parser.add_argument(
+        "--signing-seed-hex",
+        type=str,
+        default=None,
+        help=f"64-hex Ed25519 signing seed (or set {SIGNING_SEED_ENV}).",
+    )
+    parser.add_argument(
+        "--ephemeral-key",
+        action="store_true",
+        help="Generate a fresh ephemeral CSPRNG Ed25519 key for local/nightly packing.",
+    )
+    parser.add_argument(
+        "--pubkey-hex",
+        type=str,
+        default=None,
+        help=f"Pin expected 64-hex Ed25519 public key for --verify-dist (or {VERIFY_PUBKEY_ENV}).",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="Run scripts/verify_wheels.py before packing.",
@@ -923,8 +1152,11 @@ def main() -> int:
         action="store_true",
         help="Validate manifests, dependency closure/cycles, and hashes without packing.",
     )
-    args = parser.parse_args()
+    return parser
 
+
+def main() -> int:
+    args = _build_arg_parser().parse_args()
     if args.validate:
         from validate_fmxpkg import validate_repository
 
@@ -937,7 +1169,8 @@ def main() -> int:
         return 0
 
     if args.verify_dist:
-        errors = verify_dist(args.out_dir)
+        pinned_pub = args.pubkey_hex or os.environ.get(VERIFY_PUBKEY_ENV, "").strip() or None
+        errors = verify_dist(args.out_dir, expected_pubkey_hex=pinned_pub)
         if errors:
             for err in errors:
                 print(f"[pack] FAIL: {err}", file=sys.stderr)
@@ -951,16 +1184,25 @@ def main() -> int:
             cmd.extend(["--wheel", args.wheel])
         subprocess.run(cmd, cwd=str(ROOT), check=True)
 
-    manifest = pack_registry(root=ROOT, out_dir=args.out_dir, wheel_filter=args.wheel)
-    errors = verify_dist(args.out_dir)
+    seed = parse_seed_hex(args.signing_seed_hex) if args.signing_seed_hex else None
+    manifest = pack_registry(
+        root=ROOT,
+        out_dir=args.out_dir,
+        wheel_filter=args.wheel,
+        signing_seed=seed,
+        ephemeral_key=args.ephemeral_key,
+    )
+    signing = manifest["signing"]
+    errors = verify_dist(args.out_dir, expected_pubkey_hex=signing["pubkey_hex"])
     if errors:
         for err in errors:
             print(f"[pack] FAIL: {err}", file=sys.stderr)
         return 1
 
     print(
-        f"[pack] packed {manifest['package_count']} FMXPKG1 package(s) into {args.out_dir} "
-        "(manifest.json + SHA256SUMS verified)"
+        f"[pack] packed {manifest['package_count']} signed FMXPKG1 package(s) into {args.out_dir} "
+        f"(key_id={signing['key_id']}, pubkey={signing['pubkey_hex']}, "
+        f"mode={signing['signer_mode']})"
     )
     return 0
 

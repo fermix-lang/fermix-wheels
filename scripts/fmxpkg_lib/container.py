@@ -1,4 +1,29 @@
-"""Byte-level FMXPKG1 binary container encoding, parsing, and hashing helpers."""
+"""Canonical 40B/40B FMXPKG1 binary container codec matching `fermix-pkg`.
+
+Format SSOT: `fermix/docs/specs/FMXLIB_AND_MANIFEST_RFC.md` and
+`fermix/tools/fermix-pkg/{fmxlib.py,fermix_pkg_core.fmx}`.
+
+All multi-byte integers are little-endian unsigned integers:
+  - Header (40 bytes, offset 0, `<8sIIIIQII`):
+      [0..8)   magic        : 8B  b"FMXPKG1\\x00"
+      [8..12)  version      : u32 (1)
+      [12..16) flags        : u32 (0)
+      [16..20) entry_count  : u32 (0..=65536)
+      [20..24) reserved     : u32 (0)
+      [24..32) toc_offset   : u64 (40)
+      [32..36) strtab_size  : u32 (unpadded NUL-terminated UTF-8 string table bytes)
+      [36..40) header_crc32 : u32 (IEEE 802.3 CRC-32 over header bytes [0..36))
+  - Pre-sorted TOC (entry_count * 40 bytes, offset 40, `<IIIIQQQ`):
+      [0..4)   name_offset    : u32 (offset relative to start of string table)
+      [4..8)   name_len       : u32 (UTF-8 byte length excluding trailing NUL)
+      [8..12)  data_crc32     : u32 (IEEE 802.3 CRC-32 of unpadded payload bytes)
+      [12..16) entry_flags    : u32 (0)
+      [16..24) data_offset    : u64 (absolute payload offset, 8-byte aligned)
+      [24..32) data_size      : u64 (exact unpadded payload length)
+      [32..40) reserved       : u64 (0)
+  - External UTF-8 NUL-terminated string table, zero-padded to 8-byte boundary
+  - Contiguous 8-byte-aligned payload region, each payload zero-padded to 8-byte boundary
+"""
 
 from __future__ import annotations
 
@@ -13,8 +38,11 @@ from pathlib import Path
 FMXPKG_MAGIC = b"FMXPKG1\x00"
 FMXPKG_FORMAT_VERSION = 1
 FMXPKG_PAYLOAD_ALIGNMENT = 8
-FMXPKG_HEADER_STRUCT = struct.Struct("<8sIIQII")
-FMXPKG_TOC_STRUCT = struct.Struct("<IIQQII")
+FMXPKG_MAX_ENTRIES = 65536
+FMXPKG_HEADER_STRUCT = struct.Struct("<8sIIIIQII")
+FMXPKG_HEADER_SIZE = FMXPKG_HEADER_STRUCT.size  # 40 bytes
+FMXPKG_TOC_STRUCT = struct.Struct("<IIIIQQQ")
+FMXPKG_TOC_SIZE = FMXPKG_TOC_STRUCT.size  # 40 bytes
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -28,6 +56,8 @@ class FmxPkgTocEntry:
     data_size: int
     data_crc32: int
     entry_flags: int
+    name_offset: int = 0
+    name_len: int = 0
 
 
 @dataclass(frozen=True)
@@ -37,6 +67,8 @@ class FmxPkgHeader:
     total_size: int
     entry_count: int
     crc32: int
+    toc_offset: int = FMXPKG_HEADER_SIZE
+    strtab_size: int = 0
 
 
 def _align_up(value: int, alignment: int = FMXPKG_PAYLOAD_ALIGNMENT) -> int:
@@ -44,8 +76,13 @@ def _align_up(value: int, alignment: int = FMXPKG_PAYLOAD_ALIGNMENT) -> int:
     return value if rem == 0 else value + (alignment - rem)
 
 
+def _zero_pad(size: int, alignment: int = FMXPKG_PAYLOAD_ALIGNMENT) -> bytes:
+    rem = size % alignment
+    return b"" if rem == 0 else b"\x00" * (alignment - rem)
+
+
 def ieee_crc32(data: bytes) -> int:
-    """Compute standard IEEE 802.3 CRC-32 compatible with `fmx_crc32`."""
+    """Compute standard IEEE 802.3 CRC-32 compatible with `fmx_crc32` and `fermix-pkg`."""
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
@@ -58,9 +95,11 @@ def sha256_file(path: Path) -> str:
 
 
 def validate_relative_posix_path(raw_path: str, context: str) -> str:
-    """Reject absolute, backslash, empty-component, and traversal paths."""
+    """Reject absolute, backslash, colon, NUL, empty-component, and traversal paths."""
     if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
         raise ValueError(f"{context}: invalid relative POSIX path {raw_path!r}")
+    if raw_path.endswith("/"):
+        raise ValueError(f"{context}: path must not end with '/': {raw_path!r}")
     if ":" in raw_path:
         raise ValueError(f"{context}: path must not contain drive prefixes: {raw_path!r}")
     parts = raw_path.split("/")
@@ -92,194 +131,266 @@ def collect_package_files(pkg_dir: Path) -> list[tuple[str, bytes]]:
     return entries
 
 
-def build_fmxpkg_bytes(files: list[tuple[str, bytes]], flags: int = 0) -> bytes:
-    """Build a deterministic, 8-byte-aligned FMXPKG1 binary container."""
-    if not isinstance(flags, int) or isinstance(flags, bool) or not (0 <= flags <= 0xFFFFFFFF):
-        raise ValueError(f"FMXPKG1 flags must be an unsigned 32-bit integer, got {flags!r}")
-    sorted_files = sorted(files, key=lambda item: item[0].encode("utf-8"))
-    seen_paths: set[str] = set()
-    for rel_path, _ in sorted_files:
-        validate_relative_posix_path(rel_path, "FMXPKG entry")
-        if rel_path in seen_paths:
-            raise ValueError(f"Duplicate package entry path: {rel_path!r}")
-        seen_paths.add(rel_path)
+def build_fmxpkg_bytes(files: Sequence[tuple[str, bytes]], flags: int = 0) -> bytes:
+    """Build a canonical deterministic 40B-header / 40B-TOC FMXPKG1 container."""
+    if not isinstance(flags, int) or isinstance(flags, bool) or flags != 0:
+        raise ValueError(f"FMXPKG1 v1 requires flags == 0, got {flags!r}")
 
-    entry_count = len(sorted_files)
-    toc_start = FMXPKG_HEADER_STRUCT.size
-    strtab_start = toc_start + entry_count * FMXPKG_TOC_STRUCT.size
+    sorted_files = sorted(files, key=lambda item: item[0].encode("utf-8"))
+    if len(sorted_files) > FMXPKG_MAX_ENTRIES:
+        raise ValueError(f"FMXPKG1 entry count {len(sorted_files)} exceeds {FMXPKG_MAX_ENTRIES}")
+
+    seen_paths: set[bytes] = set()
+    encoded_items: list[tuple[bytes, bytes]] = []
+    for rel_path, content in sorted_files:
+        validate_relative_posix_path(rel_path, "FMXPKG entry")
+        name_bytes = rel_path.encode("utf-8")
+        if name_bytes in seen_paths:
+            raise ValueError(f"Duplicate package entry path: {rel_path!r}")
+        if not isinstance(content, (bytes, bytearray, memoryview)):
+            raise ValueError(f"Payload for {rel_path!r} must be bytes-like")
+        seen_paths.add(name_bytes)
+        encoded_items.append((name_bytes, bytes(content)))
+
+    entry_count = len(encoded_items)
+    toc_offset = FMXPKG_HEADER_SIZE
+    toc_size = entry_count * FMXPKG_TOC_SIZE
 
     strtab = bytearray()
     name_spans: list[tuple[int, int]] = []
-    for rel_path, _ in sorted_files:
-        encoded = rel_path.encode("utf-8")
-        name_spans.append((strtab_start + len(strtab), len(encoded)))
-        strtab.extend(encoded)
+    for name_bytes, _ in encoded_items:
+        name_spans.append((len(strtab), len(name_bytes)))
+        strtab.extend(name_bytes)
         strtab.append(0)
 
-    payload_region_start = _align_up(strtab_start + len(strtab))
-    strtab_pad = payload_region_start - (strtab_start + len(strtab))
+    strtab_size = len(strtab)
+    strtab_pad = _zero_pad(toc_offset + toc_size + strtab_size)
+    data_start = toc_offset + toc_size + strtab_size + len(strtab_pad)
+    if data_start % FMXPKG_PAYLOAD_ALIGNMENT != 0:
+        raise AssertionError("internal error: data_start must be 8-byte aligned")
 
     toc_bytes = bytearray()
     payload_bytes = bytearray()
-    cursor = payload_region_start
-    for (rel_path, content), (name_off, name_len) in zip(sorted_files, name_spans, strict=True):
-        assert cursor % FMXPKG_PAYLOAD_ALIGNMENT == 0, f"Unaligned payload offset for {rel_path}"
-        data_off = cursor
+    cursor = data_start
+    for (_name_bytes, content), (name_off, name_len) in zip(encoded_items, name_spans, strict=True):
         data_size = len(content)
         data_crc = ieee_crc32(content)
         toc_bytes.extend(
-            FMXPKG_TOC_STRUCT.pack(name_off, name_len, data_off, data_size, data_crc, 0)
+            FMXPKG_TOC_STRUCT.pack(name_off, name_len, data_crc, 0, cursor, data_size, 0)
         )
+        pad = _zero_pad(data_size)
         payload_bytes.extend(content)
-        next_cursor = _align_up(cursor + data_size)
-        pad_len = next_cursor - (cursor + data_size)
-        if pad_len:
-            payload_bytes.extend(b"\x00" * pad_len)
-        cursor = next_cursor
+        payload_bytes.extend(pad)
+        cursor += data_size + len(pad)
 
-    total_size = cursor
-    header_zero_crc = FMXPKG_HEADER_STRUCT.pack(
+    header_wo_crc = FMXPKG_HEADER_STRUCT.pack(
         FMXPKG_MAGIC,
         FMXPKG_FORMAT_VERSION,
-        flags,
-        total_size,
+        0,
         entry_count,
         0,
+        toc_offset,
+        strtab_size,
+        0,
+    )[:36]
+    header_crc = ieee_crc32(header_wo_crc)
+    header = header_wo_crc + struct.pack("<I", header_crc)
+    return header + bytes(toc_bytes) + bytes(strtab) + strtab_pad + bytes(payload_bytes)
+
+
+def _parse_header(data: bytes) -> FmxPkgHeader:
+    if len(data) < FMXPKG_HEADER_SIZE:
+        raise ValueError(
+            f"FMXPKG1 image shorter than {FMXPKG_HEADER_SIZE}-byte canonical header: "
+            f"{len(data)} bytes"
+        )
+    if len(data) % FMXPKG_PAYLOAD_ALIGNMENT != 0:
+        raise ValueError(f"FMXPKG1 total_size is not 8-byte aligned: {len(data)}")
+
+    (
+        magic,
+        version,
+        flags,
+        entry_count,
+        reserved,
+        toc_offset,
+        strtab_size,
+        header_crc,
+    ) = FMXPKG_HEADER_STRUCT.unpack_from(data, 0)
+
+    if magic != FMXPKG_MAGIC:
+        raise ValueError(f"Invalid FMXPKG magic: expected {FMXPKG_MAGIC!r}, got {magic!r}")
+    if version != FMXPKG_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported FMXPKG version: {version} "
+            "(legacy 32B/32B or bare-metal 32B/64B containers are rejected)"
+        )
+    if flags != 0:
+        raise ValueError(f"Unsupported non-zero FMXPKG flags: 0x{flags:08x}")
+    if reserved != 0:
+        raise ValueError(f"Non-zero reserved FMXPKG header field: 0x{reserved:08x}")
+    if toc_offset != FMXPKG_HEADER_SIZE:
+        raise ValueError(
+            f"Invalid FMXPKG toc_offset {toc_offset} (expected canonical {FMXPKG_HEADER_SIZE})"
+        )
+    if entry_count > FMXPKG_MAX_ENTRIES:
+        raise ValueError(f"FMXPKG entry_count {entry_count} exceeds max {FMXPKG_MAX_ENTRIES}")
+
+    computed_crc = ieee_crc32(data[:36])
+    if computed_crc != header_crc:
+        raise ValueError(
+            f"FMXPKG header CRC-32 mismatch: expected 0x{computed_crc:08x}, "
+            f"got 0x{header_crc:08x}"
+        )
+
+    return FmxPkgHeader(
+        version=version,
+        flags=flags,
+        total_size=len(data),
+        entry_count=entry_count,
+        crc32=header_crc,
+        toc_offset=toc_offset,
+        strtab_size=strtab_size,
     )
-    image = bytearray()
-    image.extend(header_zero_crc)
-    image.extend(toc_bytes)
-    image.extend(strtab)
-    if strtab_pad:
-        image.extend(b"\x00" * strtab_pad)
-    image.extend(payload_bytes)
 
-    if len(image) != total_size:
-        raise AssertionError(f"FMXPKG1 size mismatch: {len(image)} != {total_size}")
 
-    archive_crc = ieee_crc32(bytes(image))
-    struct.pack_into("<I", image, 28, archive_crc)
-    return bytes(image)
+def _parse_single_toc_entry(
+    data: bytes,
+    strtab: bytes,
+    idx: int,
+    *,
+    toc_offset: int,
+    strtab_size: int,
+    expected_name_off: int,
+    expected_payload_off: int,
+    prev_name_bytes: bytes | None,
+) -> tuple[FmxPkgTocEntry, bytes, int, int]:
+    off = toc_offset + idx * FMXPKG_TOC_SIZE
+    (
+        name_off,
+        name_len,
+        data_crc,
+        entry_flags,
+        data_off,
+        data_size,
+        entry_reserved,
+    ) = FMXPKG_TOC_STRUCT.unpack_from(data, off)
+
+    if entry_flags != 0:
+        raise ValueError(f"TOC entry {idx}: non-zero entry_flags 0x{entry_flags:08x}")
+    if entry_reserved != 0:
+        raise ValueError(f"TOC entry {idx}: non-zero reserved field 0x{entry_reserved:016x}")
+    if name_len == 0:
+        raise ValueError(f"TOC entry {idx}: empty entry name")
+    if name_off != expected_name_off:
+        raise ValueError(
+            f"TOC entry {idx}: name_offset {name_off} != expected {expected_name_off} "
+            "(strtab gaps or overlaps forbidden)"
+        )
+    if name_off + name_len + 1 > strtab_size:
+        raise ValueError(f"TOC entry {idx}: name slice exceeds string table bounds")
+    if strtab[name_off + name_len] != 0:
+        raise ValueError(f"TOC entry {idx}: name is not NUL-terminated")
+
+    name_bytes = strtab[name_off : name_off + name_len]
+    try:
+        decoded_path = name_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"TOC entry {idx}: invalid UTF-8 name: {exc}") from exc
+    validate_relative_posix_path(decoded_path, f"FMXPKG TOC entry {idx}")
+
+    if prev_name_bytes is not None and name_bytes <= prev_name_bytes:
+        raise ValueError(f"FMXPKG TOC entries are not strictly sorted at entry {idx}")
+
+    if data_off % FMXPKG_PAYLOAD_ALIGNMENT != 0:
+        raise ValueError(f"TOC entry {idx}: payload offset {data_off} is not 8-byte aligned")
+    if data_off != expected_payload_off:
+        raise ValueError(
+            f"TOC entry {idx}: payload offset {data_off} != expected {expected_payload_off}"
+        )
+    payload_end = data_off + data_size
+    aligned_end = _align_up(payload_end)
+    if aligned_end > len(data):
+        raise ValueError(f"TOC entry {idx}: payload span exceeds archive bounds")
+    if any(b != 0 for b in data[payload_end:aligned_end]):
+        raise ValueError(f"TOC entry {idx}: non-zero alignment padding byte")
+
+    payload = data[data_off:payload_end]
+    actual_crc = ieee_crc32(payload)
+    if actual_crc != data_crc:
+        raise ValueError(
+            f"TOC entry {idx} ({decoded_path!r}): payload CRC-32 mismatch "
+            f"(expected 0x{data_crc:08x}, got 0x{actual_crc:08x})"
+        )
+
+    entry = FmxPkgTocEntry(
+        path=decoded_path,
+        data_offset=data_off,
+        data_size=data_size,
+        data_crc32=data_crc,
+        entry_flags=entry_flags,
+        name_offset=name_off,
+        name_len=name_len,
+    )
+    return entry, name_bytes, name_off + name_len + 1, aligned_end
 
 
 def parse_fmxpkg_bytes(data: bytes) -> tuple[FmxPkgHeader, list[FmxPkgTocEntry]]:
-    """Validate and parse an FMXPKG1 binary container."""
-    if len(data) < FMXPKG_HEADER_STRUCT.size:
-        raise ValueError("FMXPKG1 image shorter than 32-byte header")
+    """Strictly validate and parse a canonical 40B/40B FMXPKG1 container."""
+    header = _parse_header(data)
+    strtab_off = header.toc_offset + header.entry_count * FMXPKG_TOC_SIZE
+    strtab_end = strtab_off + header.strtab_size
+    data_start = _align_up(strtab_end)
+    if data_start > len(data):
+        raise ValueError("FMXPKG1 truncated inside TOC or string table")
+    if any(b != 0 for b in data[strtab_end:data_start]):
+        raise ValueError("FMXPKG1 non-zero padding byte after string table")
 
-    magic, version, flags, total_size, entry_count, stored_crc = FMXPKG_HEADER_STRUCT.unpack_from(
-        data, 0
-    )
-    if magic != FMXPKG_MAGIC:
-        raise ValueError(f"Invalid FMXPKG magic: {magic!r}")
-    if version != FMXPKG_FORMAT_VERSION:
-        raise ValueError(f"Unsupported FMXPKG version: {version}")
-    if flags != 0:
-        raise ValueError(f"Unsupported non-zero FMXPKG flags: {flags}")
-    if total_size != len(data):
-        raise ValueError(f"FMXPKG total_size mismatch: header={total_size}, actual={len(data)}")
-    if total_size % FMXPKG_PAYLOAD_ALIGNMENT != 0:
-        raise ValueError(f"FMXPKG total_size is not 8-byte aligned: {total_size}")
-
-    zeroed = data[:28] + b"\x00\x00\x00\x00" + data[32:]
-    computed_crc = ieee_crc32(zeroed)
-    if computed_crc != stored_crc:
-        raise ValueError(
-            f"FMXPKG CRC-32 mismatch: header=0x{stored_crc:08x}, computed=0x{computed_crc:08x}"
-        )
-
-    toc_end = FMXPKG_HEADER_STRUCT.size + entry_count * FMXPKG_TOC_STRUCT.size
-    if toc_end > total_size:
-        raise ValueError("FMXPKG TOC extends past end of image")
-
+    strtab = data[strtab_off:strtab_end]
     entries: list[FmxPkgTocEntry] = []
-    prev_path_bytes: bytes | None = None
-    name_spans_end = toc_end
-    payload_spans: list[tuple[int, int, int]] = []
-    for idx in range(entry_count):
-        off = FMXPKG_HEADER_STRUCT.size + idx * FMXPKG_TOC_STRUCT.size
-        name_off, name_len, data_off, data_size, data_crc, entry_flags = (
-            FMXPKG_TOC_STRUCT.unpack_from(data, off)
+    prev_name_bytes: bytes | None = None
+    expected_name_off = 0
+    expected_payload_off = data_start
+
+    for idx in range(header.entry_count):
+        entry, prev_name_bytes, expected_name_off, expected_payload_off = _parse_single_toc_entry(
+            data,
+            strtab,
+            idx,
+            toc_offset=header.toc_offset,
+            strtab_size=header.strtab_size,
+            expected_name_off=expected_name_off,
+            expected_payload_off=expected_payload_off,
+            prev_name_bytes=prev_name_bytes,
         )
-        if name_len == 0:
-            raise ValueError(f"TOC entry {idx}: empty entry name")
-        if name_off < toc_end or name_off + name_len >= total_size:
-            raise ValueError(f"TOC entry {idx}: name span out of bounds")
-        if data_off % FMXPKG_PAYLOAD_ALIGNMENT != 0:
-            raise ValueError(f"TOC entry {idx}: payload offset {data_off} is not 8-byte aligned")
-        if data_off < toc_end:
-            raise ValueError(f"TOC entry {idx}: payload overlaps header/TOC")
-        if data_off + data_size > total_size:
-            raise ValueError(f"TOC entry {idx}: payload span out of bounds")
-        if entry_flags != 0:
-            raise ValueError(f"TOC entry {idx}: reserved entry_flags must be 0")
+        entries.append(entry)
 
-        raw_name = data[name_off : name_off + name_len]
-        if data[name_off + name_len] != 0:
-            raise ValueError(f"TOC entry {idx}: name is not NUL-terminated")
-        if b"\x00" in raw_name:
-            raise ValueError(f"TOC entry {idx}: name contains embedded NUL byte")
-        if prev_path_bytes is not None and raw_name <= prev_path_bytes:
-            raise ValueError("FMXPKG TOC entries are not strictly sorted in ascending order")
-        prev_path_bytes = raw_name
-        name_spans_end = max(name_spans_end, name_off + name_len + 1)
-
-        try:
-            decoded_path = raw_name.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"TOC entry {idx}: invalid UTF-8 name: {exc}") from exc
-        validate_relative_posix_path(decoded_path, f"FMXPKG TOC entry {idx}")
-
-        payload = data[data_off : data_off + data_size]
-        if ieee_crc32(payload) != data_crc:
-            raise ValueError(f"TOC entry {idx}: payload CRC-32 mismatch")
-
-        payload_spans.append((data_off, data_off + data_size, idx))
-        entries.append(
-            FmxPkgTocEntry(
-                path=decoded_path,
-                data_offset=data_off,
-                data_size=data_size,
-                data_crc32=data_crc,
-                entry_flags=entry_flags,
-            )
+    if expected_name_off != header.strtab_size:
+        raise ValueError(
+            f"FMXPKG1 string table has {header.strtab_size - expected_name_off} trailing bytes"
         )
-
-    for data_off, _data_end, idx in payload_spans:
-        if data_off < name_spans_end:
-            raise ValueError(f"TOC entry {idx}: payload overlaps string table region")
-    sorted_spans = sorted(payload_spans, key=lambda item: (item[0], item[1]))
-    for (_prev_off, prev_end, prev_idx), (cur_off, _cur_end, cur_idx) in zip(
-        sorted_spans, sorted_spans[1:], strict=False
-    ):
-        if cur_off < prev_end:
-            raise ValueError(
-                f"TOC entries {prev_idx} and {cur_idx} have overlapping payload spans"
-            )
-
-    return (
-        FmxPkgHeader(
-            version=version,
-            flags=flags,
-            total_size=total_size,
-            entry_count=entry_count,
-            crc32=stored_crc,
-        ),
-        entries,
-    )
+    if expected_payload_off != len(data):
+        raise ValueError(
+            f"FMXPKG1 unexpected trailing bytes: expected EOF at {expected_payload_off}, "
+            f"got {len(data)}"
+        )
+    return header, entries
 
 
 def lookup_fmxpkg_entry(data: bytes, target_path: str) -> bytes | None:
-    """O(log N) binary-search lookup inside a validated FMXPKG1 binary container."""
+    """O(log N) binary-search lookup inside a validated canonical FMXPKG1 container."""
     header, _ = parse_fmxpkg_bytes(data)
+    strtab_off = header.toc_offset + header.entry_count * FMXPKG_TOC_SIZE
     target = target_path.encode("utf-8")
     lo = 0
     hi = header.entry_count - 1
     while lo <= hi:
         mid = (lo + hi) // 2
-        off = FMXPKG_HEADER_STRUCT.size + mid * FMXPKG_TOC_STRUCT.size
-        name_off, name_len, data_off, data_size, _, _ = FMXPKG_TOC_STRUCT.unpack_from(data, off)
-        mid_name = data[name_off : name_off + name_len]
+        off = header.toc_offset + mid * FMXPKG_TOC_SIZE
+        name_off, name_len, _crc, _flags, data_off, data_size, _res = FMXPKG_TOC_STRUCT.unpack_from(
+            data, off
+        )
+        mid_name = data[strtab_off + name_off : strtab_off + name_off + name_len]
         if mid_name == target:
             return data[data_off : data_off + data_size]
         if mid_name < target:
@@ -289,12 +400,21 @@ def lookup_fmxpkg_entry(data: bytes, target_path: str) -> bytes | None:
     return None
 
 
+def extract_fmxpkg_entries(data: bytes) -> list[tuple[str, bytes]]:
+    """Return validated `(rel_path, payload_bytes)` pairs in canonical TOC order."""
+    _header, entries = parse_fmxpkg_bytes(data)
+    return [(e.path, data[e.data_offset : e.data_offset + e.data_size]) for e in entries]
+
+
 __all__ = [
     "EXCLUDED_PACK_NAMES",
     "FMXPKG_FORMAT_VERSION",
+    "FMXPKG_HEADER_SIZE",
     "FMXPKG_HEADER_STRUCT",
     "FMXPKG_MAGIC",
+    "FMXPKG_MAX_ENTRIES",
     "FMXPKG_PAYLOAD_ALIGNMENT",
+    "FMXPKG_TOC_SIZE",
     "FMXPKG_TOC_STRUCT",
     "HEX32_RE",
     "SHA256_HEX_RE",
@@ -304,6 +424,7 @@ __all__ = [
     "build_fmxpkg_bytes",
     "collect_package_files",
     "compute_content_sha256",
+    "extract_fmxpkg_entries",
     "ieee_crc32",
     "lookup_fmxpkg_entry",
     "parse_fmxpkg_bytes",
