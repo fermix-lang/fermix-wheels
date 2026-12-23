@@ -145,27 +145,141 @@ fn eq_ci_transfer_encoding(inout req: HttpRequest, start: i64, len: i64) -> bool
         && b14 == 105 && b15 == 110 && b16 == 103;
 }
 
-fn contains_ci_chunked(inout req: HttpRequest, start: i64, len: i64) -> bool {
-    // Case-insensitive search for "chunked" (7 bytes)
-    if len < 7 {
+fn eq_ci_chunked(inout req: HttpRequest, start: i64, len: i64) -> bool {
+    // "chunked" (7 bytes)
+    if len != 7 {
         return false;
     }
-    var i: i64 = 0;
-    let limit: i64 = len - 7;
-    while i <= limit {
-        let p: i64 = start + i;
-        if to_lower_ascii(byte_at(inout req, p)) == 99
-            && to_lower_ascii(byte_at(inout req, p + 1)) == 104
-            && to_lower_ascii(byte_at(inout req, p + 2)) == 117
-            && to_lower_ascii(byte_at(inout req, p + 3)) == 110
-            && to_lower_ascii(byte_at(inout req, p + 4)) == 107
-            && to_lower_ascii(byte_at(inout req, p + 5)) == 101
-            && to_lower_ascii(byte_at(inout req, p + 6)) == 100 {
-            return true;
-        }
-        i = i + 1;
+    return to_lower_ascii(byte_at(inout req, start)) == 99
+        && to_lower_ascii(byte_at(inout req, start + 1)) == 104
+        && to_lower_ascii(byte_at(inout req, start + 2)) == 117
+        && to_lower_ascii(byte_at(inout req, start + 3)) == 110
+        && to_lower_ascii(byte_at(inout req, start + 4)) == 107
+        && to_lower_ascii(byte_at(inout req, start + 5)) == 101
+        && to_lower_ascii(byte_at(inout req, start + 6)) == 100;
+}
+
+fn eq_ci_known_non_chunked_te(inout req: HttpRequest, start: i64, len: i64) -> bool {
+    // "gzip" (4 bytes)
+    if len == 4 {
+        return to_lower_ascii(byte_at(inout req, start)) == 103
+            && to_lower_ascii(byte_at(inout req, start + 1)) == 122
+            && to_lower_ascii(byte_at(inout req, start + 2)) == 105
+            && to_lower_ascii(byte_at(inout req, start + 3)) == 112;
+    }
+    // "x-gzip" (6 bytes)
+    if len == 6 {
+        return to_lower_ascii(byte_at(inout req, start)) == 120
+            && byte_at(inout req, start + 1) == 45
+            && to_lower_ascii(byte_at(inout req, start + 2)) == 103
+            && to_lower_ascii(byte_at(inout req, start + 3)) == 122
+            && to_lower_ascii(byte_at(inout req, start + 4)) == 105
+            && to_lower_ascii(byte_at(inout req, start + 5)) == 112;
+    }
+    // "deflate" (7 bytes)
+    if len == 7 {
+        return to_lower_ascii(byte_at(inout req, start)) == 100
+            && to_lower_ascii(byte_at(inout req, start + 1)) == 101
+            && to_lower_ascii(byte_at(inout req, start + 2)) == 102
+            && to_lower_ascii(byte_at(inout req, start + 3)) == 108
+            && to_lower_ascii(byte_at(inout req, start + 4)) == 97
+            && to_lower_ascii(byte_at(inout req, start + 5)) == 116
+            && to_lower_ascii(byte_at(inout req, start + 6)) == 101;
+    }
+    // "compress" (8 bytes)
+    if len == 8 {
+        return to_lower_ascii(byte_at(inout req, start)) == 99
+            && to_lower_ascii(byte_at(inout req, start + 1)) == 111
+            && to_lower_ascii(byte_at(inout req, start + 2)) == 109
+            && to_lower_ascii(byte_at(inout req, start + 3)) == 112
+            && to_lower_ascii(byte_at(inout req, start + 4)) == 114
+            && to_lower_ascii(byte_at(inout req, start + 5)) == 101
+            && to_lower_ascii(byte_at(inout req, start + 6)) == 115
+            && to_lower_ascii(byte_at(inout req, start + 7)) == 115;
+    }
+    // "x-compress" (10 bytes)
+    if len == 10 {
+        return to_lower_ascii(byte_at(inout req, start)) == 120
+            && byte_at(inout req, start + 1) == 45
+            && to_lower_ascii(byte_at(inout req, start + 2)) == 99
+            && to_lower_ascii(byte_at(inout req, start + 3)) == 111
+            && to_lower_ascii(byte_at(inout req, start + 4)) == 109
+            && to_lower_ascii(byte_at(inout req, start + 5)) == 112
+            && to_lower_ascii(byte_at(inout req, start + 6)) == 114
+            && to_lower_ascii(byte_at(inout req, start + 7)) == 101
+            && to_lower_ascii(byte_at(inout req, start + 8)) == 115
+            && to_lower_ascii(byte_at(inout req, start + 9)) == 115;
     }
     return false;
+}
+
+fn parse_transfer_encoding_val(
+    inout req: HttpRequest,
+    start: i64,
+    end: i64,
+    already_chunked: bool
+) -> bool ! HttpErr {
+    // RFC 9112 §6.3: parse comma-separated OWS-trimmed transfer-coding tokens.
+    // Reject empty values/elements, non-tchar bytes, and unknown codings fail-closed.
+    // `chunked` may appear at most once and only as the final transfer-coding.
+    if start >= end {
+        fail HttpErr.MalformedHeader(start);
+    }
+    var seen_chunked: bool = already_chunked;
+    var pos: i64 = start;
+    var has_more: bool = true;
+
+    while has_more {
+        var comma: i64 = pos;
+        while comma < end && byte_at(inout req, comma) != 44 {
+            comma = comma + 1;
+        }
+
+        var tok_start: i64 = pos;
+        var tok_end: i64 = comma;
+        while tok_start < tok_end && is_ows(byte_at(inout req, tok_start)) {
+            tok_start = tok_start + 1;
+        }
+        while tok_end > tok_start && is_ows(byte_at(inout req, tok_end - 1)) {
+            tok_end = tok_end - 1;
+        }
+
+        let tok_len: i64 = tok_end - tok_start;
+        if tok_len <= 0 {
+            fail HttpErr.MalformedHeader(pos);
+        }
+
+        var ti: i64 = tok_start;
+        while ti < tok_end {
+            if !is_tchar(byte_at(inout req, ti)) {
+                fail HttpErr.MalformedHeader(ti);
+            }
+            ti = ti + 1;
+        }
+
+        if eq_ci_chunked(inout req, tok_start, tok_len) {
+            if seen_chunked {
+                fail HttpErr.RequestSmuggling;
+            }
+            seen_chunked = true;
+        } else {
+            if eq_ci_known_non_chunked_te(inout req, tok_start, tok_len) {
+                if seen_chunked {
+                    fail HttpErr.RequestSmuggling;
+                }
+            } else {
+                fail HttpErr.MalformedHeader(tok_start);
+            }
+        }
+
+        if comma >= end {
+            has_more = false;
+        } else {
+            pos = comma + 1;
+        }
+    }
+
+    return seen_chunked;
 }
 
 fn find_line_crlf(inout req: HttpRequest, total_len: i64, start: i64, max_line: i64) -> i64 ! HttpErr {
@@ -336,7 +450,8 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
     var header_count: i64 = 0;
     var has_content_length: bool = false;
     var content_length: i64 = 0;
-    var is_chunked: bool = false;
+    var has_transfer_encoding: bool = false;
+    var te_is_chunked: bool = false;
     var done_headers: bool = false;
 
     while !done_headers {
@@ -388,11 +503,18 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
                 content_length = parsed_cl;
             }
             if eq_ci_transfer_encoding(inout req, pos, name_len) {
-                if contains_ci_chunked(inout req, val_start, val_len) {
-                    is_chunked = true;
+                has_transfer_encoding = true;
+                if has_content_length {
+                    fail HttpErr.RequestSmuggling;
                 }
+                te_is_chunked = parse_transfer_encoding_val(
+                    inout req,
+                    val_start,
+                    val_end,
+                    te_is_chunked
+                )?;
             }
-            if has_content_length && is_chunked {
+            if has_content_length && has_transfer_encoding {
                 fail HttpErr.RequestSmuggling;
             }
 
@@ -432,7 +554,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
         body_start: b_start,
         body_len: body_len,
         has_content_length: has_content_length,
-        is_chunked: is_chunked,
+        is_chunked: te_is_chunked,
     };
 }
 
