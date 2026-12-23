@@ -242,7 +242,8 @@ int main(void) {
     }
 
     const char *te_valid_3 =
-        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \t gzip \t , \t deflate \t , \t CHUNKED \t \r\n\r\n";
+        "POST /upload HTTP/1.1\r\nHost: a\r\n"
+        "Transfer-Encoding: \t gzip \t , \t deflate \t , \t CHUNKED \t \r\n\r\n";
     {
         HttpRequest *req = alloc_req(te_valid_3, strlen(te_valid_3));
         auto res = http_parse_request(req);
@@ -271,7 +272,8 @@ int main(void) {
     }
 
     const char *te_valid_6 =
-        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: x-gzip, x-compress, compress, chunked\r\n\r\n";
+        "POST /upload HTTP/1.1\r\nHost: a\r\n"
+        "Transfer-Encoding: x-gzip, x-compress, compress, chunked\r\n\r\n";
     {
         HttpRequest *req = alloc_req(te_valid_6, strlen(te_valid_6));
         auto res = http_parse_request(req);
@@ -293,7 +295,9 @@ int main(void) {
     const char *te_adv_3 =
         "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n"
         "Transfer-Encoding: notchunked\r\n\r\nhello";
-    expect_err("smuggling-cl-te-notchunked", te_adv_3, strlen(te_adv_3), HttpErr_Tag_RequestSmuggling);
+    expect_err(
+        "smuggling-cl-te-notchunked", te_adv_3, strlen(te_adv_3), HttpErr_Tag_RequestSmuggling
+    );
 
     const char *te_adv_4 =
         "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: notchunked\r\n\r\n";
@@ -326,12 +330,16 @@ int main(void) {
     const char *te_adv_11 =
         "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
         "Transfer-Encoding: gzip\r\n\r\n";
-    expect_err("te-multiline-chunked-not-final", te_adv_11, strlen(te_adv_11), HttpErr_Tag_RequestSmuggling);
+    expect_err(
+        "te-multiline-chunked-not-final", te_adv_11, strlen(te_adv_11), HttpErr_Tag_RequestSmuggling
+    );
 
     const char *te_adv_12 =
         "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
         "Transfer-Encoding: CHUNKED\r\n\r\n";
-    expect_err("te-multiline-duplicate-chunked", te_adv_12, strlen(te_adv_12), HttpErr_Tag_RequestSmuggling);
+    expect_err(
+        "te-multiline-duplicate-chunked", te_adv_12, strlen(te_adv_12), HttpErr_Tag_RequestSmuggling
+    );
 
     const char *te_adv_13 =
         "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n";
