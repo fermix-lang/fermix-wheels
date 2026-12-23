@@ -52,7 +52,9 @@ def build_legacy_32_32_fmxpkg(path: str, payload: bytes) -> bytes:
     total = data_start + len(payload) + len(pay_pad)
     image = bytearray()
     image.extend(hdr.pack(b"FMXPKG1\x00", 1, 0, total, 1, 0))
-    image.extend(toc.pack(strtab_start, len(path), data_start, len(payload), pr.ieee_crc32(payload), 0))
+    image.extend(
+        toc.pack(strtab_start, len(path), data_start, len(payload), pr.ieee_crc32(payload), 0)
+    )
     image.extend(name + pad + payload + pay_pad)
     struct.pack_into("<I", image, 28, pr.ieee_crc32(bytes(image)))
     return bytes(image)

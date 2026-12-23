@@ -866,7 +866,9 @@ def _verify_artifact_against_manifest(
     if env_entry is None:
         errors.append(f"Invalid FMXPKG1 container `{rel}`: missing {SIGNATURE_ENVELOPE_ENTRY}")
     else:
-        env_bytes = raw_artifact[env_entry.data_offset : env_entry.data_offset + env_entry.data_size]
+        env_bytes = raw_artifact[
+            env_entry.data_offset : env_entry.data_offset + env_entry.data_size
+        ]
         if sig_meta is not None and sha256_bytes(env_bytes) != sig_meta.get("envelope_sha256"):
             errors.append(f"manifest.json signature.envelope_sha256 mismatch for `{rel}`")
         if pubkey is not None:
