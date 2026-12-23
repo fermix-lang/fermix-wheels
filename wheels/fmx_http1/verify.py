@@ -221,8 +221,157 @@ int main(void) {
     // 18. Empty input
     expect_err("empty-input", "", 0, HttpErr_Tag_EmptyInput);
 
+    // --- RFC 9112 §6.3 Transfer-Encoding & CL+TE Smuggling Regressions ---
+    // Valid TE cases (checking is_chunked and has_content_length explicitly)
+    const char *te_valid_1 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_1, strlen(te_valid_1));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && res.u.ok.is_chunked);
+        free(req);
+    }
+
+    const char *te_valid_2 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_2, strlen(te_valid_2));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && res.u.ok.is_chunked);
+        free(req);
+    }
+
+    const char *te_valid_3 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\n"
+        "Transfer-Encoding: \t gzip \t , \t deflate \t , \t CHUNKED \t \r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_3, strlen(te_valid_3));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && res.u.ok.is_chunked);
+        free(req);
+    }
+
+    const char *te_valid_4 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_4, strlen(te_valid_4));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && res.u.ok.is_chunked);
+        assert(res.u.ok.header_count == 3);
+        free(req);
+    }
+
+    const char *te_valid_5 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_5, strlen(te_valid_5));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && !res.u.ok.is_chunked);
+        free(req);
+    }
+
+    const char *te_valid_6 =
+        "POST /upload HTTP/1.1\r\nHost: a\r\n"
+        "Transfer-Encoding: x-gzip, x-compress, compress, chunked\r\n\r\n";
+    {
+        HttpRequest *req = alloc_req(te_valid_6, strlen(te_valid_6));
+        auto res = http_parse_request(req);
+        assert(res.is_ok && !res.u.ok.has_content_length && res.u.ok.is_chunked);
+        free(req);
+    }
+
+    // Adversarial CL+TE and TE parsing smuggling vectors
+    const char *te_adv_1 =
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n"
+        "Transfer-Encoding: gzip\r\n\r\nhello";
+    expect_err("smuggling-cl-te-gzip", te_adv_1, strlen(te_adv_1), HttpErr_Tag_RequestSmuggling);
+
+    const char *te_adv_2 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n"
+        "Content-Length: 5\r\n\r\nhello";
+    expect_err("smuggling-te-gzip-cl", te_adv_2, strlen(te_adv_2), HttpErr_Tag_RequestSmuggling);
+
+    const char *te_adv_3 =
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n"
+        "Transfer-Encoding: notchunked\r\n\r\nhello";
+    expect_err(
+        "smuggling-cl-te-notchunked", te_adv_3, strlen(te_adv_3), HttpErr_Tag_RequestSmuggling
+    );
+
+    const char *te_adv_4 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: notchunked\r\n\r\n";
+    expect_err("te-notchunked", te_adv_4, strlen(te_adv_4), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_5 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n";
+    expect_err("te-xchunked", te_adv_5, strlen(te_adv_5), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_6 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunkedx\r\n\r\n";
+    expect_err("te-chunkedx", te_adv_6, strlen(te_adv_6), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_7 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: x-chunked-ext\r\n\r\n";
+    expect_err("te-x-chunked-ext", te_adv_7, strlen(te_adv_7), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_8 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n";
+    expect_err("te-unknown-identity", te_adv_8, strlen(te_adv_8), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_9 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n";
+    expect_err("te-chunked-not-final", te_adv_9, strlen(te_adv_9), HttpErr_Tag_RequestSmuggling);
+
+    const char *te_adv_10 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n";
+    expect_err("te-duplicate-chunked", te_adv_10, strlen(te_adv_10), HttpErr_Tag_RequestSmuggling);
+
+    const char *te_adv_11 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+        "Transfer-Encoding: gzip\r\n\r\n";
+    expect_err(
+        "te-multiline-chunked-not-final", te_adv_11, strlen(te_adv_11), HttpErr_Tag_RequestSmuggling
+    );
+
+    const char *te_adv_12 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+        "Transfer-Encoding: CHUNKED\r\n\r\n";
+    expect_err(
+        "te-multiline-duplicate-chunked", te_adv_12, strlen(te_adv_12), HttpErr_Tag_RequestSmuggling
+    );
+
+    const char *te_adv_13 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n";
+    expect_err("te-empty-value", te_adv_13, strlen(te_adv_13), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_14 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , chunked\r\n\r\n";
+    expect_err("te-empty-leading", te_adv_14, strlen(te_adv_14), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_15 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, \r\n\r\n";
+    expect_err("te-empty-trailing", te_adv_15, strlen(te_adv_15), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_16 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, , chunked\r\n\r\n";
+    expect_err("te-empty-middle", te_adv_16, strlen(te_adv_16), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_17 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunk ed\r\n\r\n";
+    expect_err("te-internal-space", te_adv_17, strlen(te_adv_17), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_18 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n";
+    expect_err("te-param-injection", te_adv_18, strlen(te_adv_18), HttpErr_Tag_MalformedHeader);
+
+    const char *te_adv_19 =
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n"
+        " chunked\r\n\r\n";
+    expect_err("te-obs-fold", te_adv_19, strlen(te_adv_19), HttpErr_Tag_MalformedHeader);
+
     printf(
-        "fmx_http1 C23 ASan+UBSan PASS (valid=5, adversarial=24, state_size=%zuB)\n",
+        "fmx_http1 C23 ASan+UBSan PASS (valid=11, adversarial=43, state_size=%zuB)\n",
         sizeof(HttpRequest)
     );
     return 0;
