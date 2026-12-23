@@ -4886,7 +4886,7 @@ export "C" fn l4k_parse_olean_header(in buf: [u8]) -> OleanHeader {
             h.err_code = ERR_OLEAN_MISALIGNED;
             return h;
         }
-        if module_offset < (header_size as u64) || module_offset >= (total as u64) {
+        if module_offset < (header_size as u64) || module_offset > (total as u64) - 8 {
             h.err_code = ERR_OLEAN_OOB_PTR;
             return h;
         }
@@ -4906,7 +4906,7 @@ export "C" fn l4k_parse_olean_header(in buf: [u8]) -> OleanHeader {
 
     let root_off: u64 = root_ptr - base_addr;
     h.root_offset = root_off;
-    if root_off < (header_size as u64) || root_off + 8 > (total as u64) {
+    if root_off < (header_size as u64) || root_off > (total as u64) - 8 {
         h.err_code = ERR_OLEAN_OOB_PTR;
         return h;
     }
@@ -4920,6 +4920,44 @@ export "C" fn l4k_parse_olean_header(in buf: [u8]) -> OleanHeader {
     return h;
 }
 
+// M3 bounded-prefix read-only .olean structural validator budgets:
+// - OLEAN_VISITED_CAP = 512 (u32[512] = 2048 B), OLEAN_MAX_NODES = 256 (load <= 0.50 < 0.75)
+// - OLEAN_STACK_CAP   = 256 (u32[256] = 1024 B), total static frame ~3 KB
+// - Sentinel encoding stores (offset + 1) in visited[] so offset 0 never collides with empty slot 0.
+const OLEAN_VISITED_CAP: usize = 512;
+const OLEAN_VISITED_MASK: usize = 511;
+const OLEAN_MAX_NODES: usize = 256;
+const OLEAN_STACK_CAP: usize = 256;
+
+@no_recursion
+fn olean_check_ptr(
+    fptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_off: u32,
+    inout is_heap: u8
+) -> u32 {
+    if fptr == 0 || (fptr & 1) == 1 {
+        is_heap = 0;
+        out_off = 0;
+        return ERR_OK;
+    }
+    if (fptr & 7) != 0 {
+        return ERR_OLEAN_MISALIGNED;
+    }
+    if fptr < base_addr {
+        return ERR_OLEAN_OOB_PTR;
+    }
+    let foff: u64 = fptr - base_addr;
+    if foff < header_size || foff > total - 8 {
+        return ERR_OLEAN_OOB_PTR;
+    }
+    is_heap = 1;
+    out_off = foff as u32;
+    return ERR_OK;
+}
+
 @no_recursion
 export "C" fn l4k_validate_olean_readonly(in buf: [u8]) -> u32 {
     let h: OleanHeader = l4k_parse_olean_header(in buf);
@@ -4928,51 +4966,237 @@ export "C" fn l4k_validate_olean_readonly(in buf: [u8]) -> u32 {
     }
 
     let total: u64 = buf.len as u64;
+    let max_u32_size: u64 = 4294967295;
+    if total > max_u32_size {
+        return ERR_OLEAN_OOB_PTR;
+    }
+
     var header_size: u64 = 96;
     if h.version == 4 {
         header_size = 104;
+    }
+    if total < header_size {
+        return ERR_OLEAN_TRUNCATED;
     }
 
     // Compact-region root object invariants (Lean.ModuleData, ctor 0, rc == 0)
     if h.root_rc != 0 || h.root_tag != 0 {
         return ERR_OLEAN_CORRUPT_OBJ;
     }
-    let cs_sz: u64 = h.root_cs_sz as u64;
-    if cs_sz < 8 || (cs_sz & 7) != 0 {
+    let root_cs_sz: u64 = h.root_cs_sz as u64;
+    if root_cs_sz < 8 || (root_cs_sz & 7) != 0 {
         return ERR_OLEAN_CORRUPT_OBJ;
     }
-    if h.root_offset + cs_sz > total {
+    if root_cs_sz > total - h.root_offset {
         return ERR_OLEAN_CORRUPT_OBJ;
     }
-    let num_objs: u64 = h.root_other as u64;
-    if 8 + num_objs * 8 > cs_sz {
+    let root_num_objs: u64 = h.root_other as u64;
+    if 8 + root_num_objs * 8 > root_cs_sz {
         return ERR_OLEAN_CORRUPT_OBJ;
     }
 
-    // Validate all object pointer fields inside the root compact object
-    let ro: usize = h.root_offset as usize;
-    var i: u64 = 0;
-    while i < num_objs {
-        let fptr: u64 = olean_read_u64_le(in buf, ro + 8 + ((i * 8) as usize));
-        if (fptr & 1) == 0 && fptr != 0 {
-            if (fptr & 7) != 0 {
-                return ERR_OLEAN_MISALIGNED;
+    // Bounded iterative DFS worklist + open-addressing visited set (zero heap, zero recursion)
+    var visited: [u32; 512] = @zeroed();
+    var stack: [u32; 256] = @zeroed();
+    var visited_count: usize = 0;
+    var sp: usize = 0;
+
+    // Seed worklist with root object
+    stack[sp] = h.root_offset as u32;
+    sp = sp + 1;
+
+    // For v4 .olean, also validate and seed the module_offset pointer slot
+    if h.version == 4 {
+        let mod_ptr: u64 = olean_read_u64_le(in buf, h.module_offset as usize);
+        var mod_off: u32 = 0;
+        var mod_is_heap: u8 = 0;
+        let mrc: u32 = olean_check_ptr(
+            mod_ptr, h.base_addr, header_size, total, inout mod_off, inout mod_is_heap
+        );
+        if mrc != ERR_OK {
+            return mrc;
+        }
+        if mod_is_heap == 1 {
+            stack[sp] = mod_off;
+            sp = sp + 1;
+        }
+    }
+
+    while sp > 0 {
+        sp = sp - 1;
+        let cur_u32: u32 = stack[sp];
+        let sentinel: u32 = cur_u32 + 1;
+
+        // Probe visited table with hard probe bound <= OLEAN_VISITED_CAP
+        var slot: usize = (((cur_u32 >> 3) ^ (cur_u32 >> 12)) as usize) & OLEAN_VISITED_MASK;
+        var probes: usize = 0;
+        var already_seen: u8 = 0;
+        var inserted: u8 = 0;
+        while probes < OLEAN_VISITED_CAP {
+            let entry: u32 = visited[slot];
+            if entry == sentinel {
+                already_seen = 1;
+                break;
             }
-            if fptr < h.base_addr {
-                return ERR_OLEAN_OOB_PTR;
+            if entry == 0 {
+                if visited_count >= OLEAN_MAX_NODES {
+                    // M3 bounded-prefix pre-flight budget reached cleanly with 0 violations
+                    return ERR_OK;
+                }
+                visited[slot] = sentinel;
+                visited_count = visited_count + 1;
+                inserted = 1;
+                break;
             }
-            let foff: u64 = fptr - h.base_addr;
-            if foff < header_size || foff + 8 > total {
-                return ERR_OLEAN_OOB_PTR;
-            }
-            let fo: usize = foff as usize;
-            let crc: u32 = olean_read_u32_le(in buf, fo);
-            let ctag: u8 = buf[fo + 7];
-            if crc != 0 || ctag > 249 {
+            slot = (slot + 1) & OLEAN_VISITED_MASK;
+            probes = probes + 1;
+        }
+        if already_seen == 1 {
+            continue;
+        }
+        if inserted == 0 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+
+        let off: u64 = cur_u32 as u64;
+        if off < header_size || off > total - 8 {
+            return ERR_OLEAN_OOB_PTR;
+        }
+        let o: usize = off as usize;
+        let rc: u32 = olean_read_u32_le(in buf, o);
+        let cs_sz: u64 = olean_read_u16_le(in buf, o + 4) as u64;
+        let other: u8 = buf[o + 6];
+        let tag: u8 = buf[o + 7];
+
+        if rc != 0 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+
+        if tag <= 243 {
+            // Lean constructor object
+            if cs_sz < 8 || (cs_sz & 7) != 0 {
                 return ERR_OLEAN_CORRUPT_OBJ;
             }
+            if cs_sz > total - off {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let num_objs: u64 = other as u64;
+            if 8 + num_objs * 8 > cs_sz {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            var i: u64 = 0;
+            while i < num_objs {
+                let fptr: u64 = olean_read_u64_le(in buf, o + 8 + ((i * 8) as usize));
+                var coff: u32 = 0;
+                var is_heap: u8 = 0;
+                let prc: u32 = olean_check_ptr(
+                    fptr, h.base_addr, header_size, total, inout coff, inout is_heap
+                );
+                if prc != ERR_OK {
+                    return prc;
+                }
+                if is_heap == 1 && sp < OLEAN_STACK_CAP {
+                    stack[sp] = coff;
+                    sp = sp + 1;
+                }
+                i = i + 1;
+            }
+        } else if tag == 246 || tag == 247 {
+            // LeanArray (246) / LeanStructArray (247): 24 B header
+            if total - off < 24 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let m_size: u64 = olean_read_u64_le(in buf, o + 8);
+            let m_cap: u64 = olean_read_u64_le(in buf, o + 16);
+            if m_size > m_cap {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let avail_elems: u64 = (total - off - 24) / 8;
+            if m_cap > avail_elems {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            var i: u64 = 0;
+            while i < m_size {
+                let fptr: u64 = olean_read_u64_le(in buf, o + 24 + ((i * 8) as usize));
+                var coff: u32 = 0;
+                var is_heap: u8 = 0;
+                let prc: u32 = olean_check_ptr(
+                    fptr, h.base_addr, header_size, total, inout coff, inout is_heap
+                );
+                if prc != ERR_OK {
+                    return prc;
+                }
+                if is_heap == 1 && sp < OLEAN_STACK_CAP {
+                    stack[sp] = coff;
+                    sp = sp + 1;
+                }
+                i = i + 1;
+            }
+        } else if tag == 248 {
+            // LeanScalarArray (248): 24 B header, elem_sz in lower 7 bits of m_other
+            if total - off < 24 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let elem_sz: u64 = (other & 127) as u64;
+            if elem_sz == 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let m_size: u64 = olean_read_u64_le(in buf, o + 8);
+            let m_cap: u64 = olean_read_u64_le(in buf, o + 16);
+            if m_size > m_cap {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let avail_elems: u64 = (total - off - 24) / elem_sz;
+            if m_cap > avail_elems {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+        } else if tag == 249 {
+            // LeanString (249): 32 B header, NUL-terminated (m_size >= 1)
+            if total - off < 32 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            let m_size: u64 = olean_read_u64_le(in buf, o + 8);
+            let m_cap: u64 = olean_read_u64_le(in buf, o + 16);
+            if m_size < 1 || m_size > m_cap {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            if m_cap > total - off - 32 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            if buf[o + 32 + ((m_size - 1) as usize)] != 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+        } else if tag == 250 {
+            // LeanMPZ (250): verified on Lean v4.36.0 & v4.37.0 (m_cs_sz >= 32)
+            if cs_sz < 32 || cs_sz > total - off {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+        } else if tag == 251 {
+            // LeanThunk (251): 24 B header with m_value and m_closure pointer slots
+            if total - off < 24 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            var slot_i: usize = 0;
+            while slot_i < 2 {
+                let fptr: u64 = olean_read_u64_le(in buf, o + 8 + slot_i * 8);
+                var coff: u32 = 0;
+                var is_heap: u8 = 0;
+                let prc: u32 = olean_check_ptr(
+                    fptr, h.base_addr, header_size, total, inout coff, inout is_heap
+                );
+                if prc != ERR_OK {
+                    return prc;
+                }
+                if is_heap == 1 && sp < OLEAN_STACK_CAP {
+                    stack[sp] = coff;
+                    sp = sp + 1;
+                }
+                slot_i = slot_i + 1;
+            }
+        } else {
+            // Reject LeanPromise (244), LeanClosure (245), and >= 252 (Task/Ref/External/Reserved)
+            return ERR_OLEAN_CORRUPT_OBJ;
         }
-        i = i + 1;
     }
 
     return ERR_OK;

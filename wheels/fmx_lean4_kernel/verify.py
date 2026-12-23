@@ -819,15 +819,17 @@ int main(int argc, char **argv) {
     assert(oh_v2.file_size == sizeof(base_v2));
     assert(l4k_validate_olean_readonly(base_v2, sizeof(base_v2)) == E_OK);
 
-    /* Synthetic valid v4 .olean buffer (128 bytes) for adversarial mutation */
-    uint8_t base_v4[128];
+    /* Synthetic valid v4 .olean buffer (136 bytes) for adversarial mutation.
+     * PR #69 audit: base_v4 aligned with real Lean v4.37.0 .olean layout where
+     * *(u64*)(buf + module_offset) holds a base_addr-relative object pointer. */
+    uint8_t base_v4[136];
     memset(base_v4, 0, sizeof(base_v4));
     memcpy(base_v4, "olean", 5);
     base_v4[5] = 4u; /* version 4 */
     base_v4[6] = 1u; /* flags */
     memcpy(base_v4 + 7, "4.37.0", 6);
     memset(base_v4 + 40, 'a', 40); /* valid 40-char hex githash */
-    uint64_t mod_off = 104ULL;
+    uint64_t mod_off = 128ULL;
     uint64_t rptr = baddr + 104ULL;
     uint64_t cptr = baddr + 120ULL;
     memcpy(base_v4 + 80, &baddr, 8);
@@ -840,10 +842,12 @@ int main(int argc, char **argv) {
     memcpy(base_v4 + 112, &cptr, 8);
     /* Child object at offset 120: rc=0, cs_sz=8, other=0, tag=0 */
     memcpy(base_v4 + 120 + 4, &c_cs, 2);
+    /* Module pointer slot at offset 128: points to valid child object at 120 */
+    memcpy(base_v4 + 128, &cptr, 8);
     assert(l4k_validate_olean_readonly(base_v4, sizeof(base_v4)) == E_OK);
 
     uint32_t olean_neg = 0u;
-    uint8_t mut[128];
+    uint8_t mut[136];
 
     /* 1. Truncated < 96 */
     assert(l4k_validate_olean_readonly(base_v4, 64u) == E_OL_TRUNC); olean_neg++;
@@ -890,7 +894,7 @@ int main(int argc, char **argv) {
     assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
     /* 14. OOB root_ptr */
     memcpy(mut, base_v4, sizeof(mut));
-    { uint64_t bad = baddr + 128ULL; memcpy(mut + 96, &bad, 8); }
+    { uint64_t bad = baddr + sizeof(base_v4); memcpy(mut + 96, &bad, 8); }
     assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
     /* 15. Corrupt root rc != 0 */
     memcpy(mut, base_v4, sizeof(mut));
@@ -938,10 +942,121 @@ int main(int argc, char **argv) {
     memcpy(mut, base_v4, sizeof(mut));
     mut[104 + 6] = 2u;
     assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
-    /* 27. child object ctag > 249 */
+    /* 27. child object invalid tag (252 = LeanTask, rejected in compact .olean).
+     * PR #69 audit: re-targeted from 250 -> 252 because Lean v4.36.0 & v4.37.0
+     * define LeanMPZ = 250 (2 real tag=250 objects verified in Init/Prelude.olean). */
     memcpy(mut, base_v4, sizeof(mut));
-    mut[120 + 7] = 250u;
+    mut[120 + 7] = 252u;
     assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_CORRUPT); olean_neg++;
+
+    /* Positive multi-hop synthetic v4 fixture covering ctor -> LeanArray -> LeanString,
+     * LeanScalarArray, LeanMPZ (tag=250, m_cs_sz=40), and LeanThunk (tag=251) + cycle */
+    uint8_t multi_v4[336];
+    memset(multi_v4, 0, sizeof(multi_v4));
+    memcpy(multi_v4, "olean", 5);
+    multi_v4[5] = 4u;
+    multi_v4[6] = 1u;
+    memcpy(multi_v4 + 7, "4.37.0", 6);
+    memset(multi_v4 + 40, 'c', 40);
+    {
+        uint64_t m_off = 328ULL;
+        uint64_t m_rptr = baddr + 104ULL;
+        uint64_t p_arr = baddr + 144ULL;
+        uint64_t p_sarr = baddr + 184ULL;
+        uint64_t p_mpz = baddr + 216ULL;
+        uint64_t p_thunk = baddr + 256ULL;
+        uint64_t p_str = baddr + 280ULL;
+        memcpy(multi_v4 + 80, &baddr, 8);
+        memcpy(multi_v4 + 88, &m_off, 8);
+        memcpy(multi_v4 + 96, &m_rptr, 8);
+        /* Root ctor at 104 (cs_sz=40, other=4): arr, sarr, mpz, thunk */
+        uint16_t m_rcs = 40u;
+        memcpy(multi_v4 + 104 + 4, &m_rcs, 2);
+        multi_v4[104 + 6] = 4u;
+        multi_v4[104 + 7] = 0u;
+        memcpy(multi_v4 + 112, &p_arr, 8);
+        memcpy(multi_v4 + 120, &p_sarr, 8);
+        memcpy(multi_v4 + 128, &p_mpz, 8);
+        memcpy(multi_v4 + 136, &p_thunk, 8);
+        /* LeanArray (246) at 144 (24 + 2*8 = 40 B): [p_str, tagged_scalar(3)] */
+        uint16_t arr_cs = 1u;
+        uint64_t arr_sz = 2ULL;
+        uint64_t tagged = 3ULL;
+        memcpy(multi_v4 + 144 + 4, &arr_cs, 2);
+        multi_v4[144 + 7] = 246u;
+        memcpy(multi_v4 + 152, &arr_sz, 8);
+        memcpy(multi_v4 + 160, &arr_sz, 8);
+        memcpy(multi_v4 + 168, &p_str, 8);
+        memcpy(multi_v4 + 176, &tagged, 8);
+        /* LeanScalarArray (248) at 184 (24 + 8 = 32 B): elem_sz=1, size=4, cap=8 */
+        uint64_t sarr_sz = 4ULL, sarr_cap = 8ULL;
+        memcpy(multi_v4 + 184 + 4, &arr_cs, 2);
+        multi_v4[184 + 6] = 1u;
+        multi_v4[184 + 7] = 248u;
+        memcpy(multi_v4 + 192, &sarr_sz, 8);
+        memcpy(multi_v4 + 200, &sarr_cap, 8);
+        /* LeanMPZ (250) at 216 (cs_sz=40 B) */
+        uint16_t mpz_cs = 40u;
+        memcpy(multi_v4 + 216 + 4, &mpz_cs, 2);
+        multi_v4[216 + 7] = 250u;
+        /* LeanThunk (251) at 256 (24 B): m_value=m_rptr (cycle), m_closure=0 */
+        memcpy(multi_v4 + 256 + 4, &arr_cs, 2);
+        multi_v4[256 + 7] = 251u;
+        memcpy(multi_v4 + 264, &m_rptr, 8);
+        /* LeanString (249) at 280 (32 + 8 = 40 B): "hi\0", m_size=3, m_cap=8 */
+        uint64_t str_sz = 3ULL, str_cap = 8ULL, str_len = 2ULL;
+        memcpy(multi_v4 + 280 + 4, &arr_cs, 2);
+        multi_v4[280 + 7] = 249u;
+        memcpy(multi_v4 + 288, &str_sz, 8);
+        memcpy(multi_v4 + 296, &str_cap, 8);
+        memcpy(multi_v4 + 304, &str_len, 8);
+        multi_v4[312] = 'h';
+        multi_v4[313] = 'i';
+        multi_v4[314] = 0u;
+        /* Module pointer slot at 328 -> p_arr */
+        memcpy(multi_v4 + 328, &p_arr, 8);
+    }
+    assert(l4k_validate_olean_readonly(multi_v4, sizeof(multi_v4)) == E_OK);
+
+    uint8_t mmut[336];
+    /* 28. v4 aligned module_offset (128) + 8 > total (132) -> E_OL_OOB */
+    assert(l4k_validate_olean_readonly(base_v4, 132u) == E_OL_OOB); olean_neg++;
+    /* 29. v4 module_offset points to OOB module pointer */
+    memcpy(mut, base_v4, sizeof(mut));
+    { uint64_t bad = baddr + 512ULL; memcpy(mut + 128, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mut, sizeof(mut)) == E_OL_OOB); olean_neg++;
+    /* 30. Multi-hop 2nd-level OOB pointer inside LeanArray */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint64_t bad = baddr + 1024ULL; memcpy(mmut + 168, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_OOB); olean_neg++;
+    /* 31. LeanArray integer-overflow m_capacity (0x2000000000000001ULL) */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint64_t bad = 0x2000000000000001ULL; memcpy(mmut + 160, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
+    /* 32. LeanScalarArray elem_sz == 0 (m_other & 0x7F == 0) */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    mmut[184 + 6] = 0x80u;
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
+    /* 33. LeanScalarArray m_size > m_capacity */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint64_t bad = 16ULL; memcpy(mmut + 192, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
+    /* 34. LeanString m_size == 0 (missing NUL terminator) */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint64_t bad = 0ULL; memcpy(mmut + 288, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
+    /* 35. LeanMPZ (tag=250) truncated cs_sz < 32 */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint16_t bad = 16u; memcpy(mmut + 216 + 4, &bad, 2); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
+    /* 36. LeanThunk (tag=251) misaligned m_closure pointer */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    { uint64_t bad = baddr + 106ULL; memcpy(mmut + 272, &bad, 8); }
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_ALIGN); olean_neg++;
+    /* 37. LeanString missing NUL byte at offset + 32 + m_size - 1 */
+    memcpy(mmut, multi_v4, sizeof(mmut));
+    mmut[314] = '!';
+    assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
 
     printf(
         "[fmx_lean4_kernel] PASS: M0(13 decls,7 ax)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
