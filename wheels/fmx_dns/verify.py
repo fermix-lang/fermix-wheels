@@ -92,7 +92,25 @@ int main(void) {
     assert(dns_parse_rr(pkt, sizeof(poc_rr), 12).err == DnsError_TruncatedRr);
     free(pkt);
 
-    printf("[fmx_dns] PASS: valid A-record response + 5 adversarial compression/OOB PoCs\n");
+    /* Pointer into 12-byte DNS header (RFC 1035 §4.1.4) */
+    const uint8_t poc_hdr[] = { 0,0,0,0,0,1,0,0,0,0,0,0, 0xC0, 0x00, 0x00, 0x01 };
+    pkt = heap_copy(poc_hdr, sizeof(poc_hdr));
+    assert(dns_skip_name(pkt, sizeof(poc_hdr), 12).err == DnsError_InvalidPointer);
+    free(pkt);
+
+    /* Forward compression pointer to valid root terminator */
+    const uint8_t poc_fwd[] = { 0,0,0,0,0,1,0,0,0,0,0,0, 0xC0, 0x0E, 0x00 };
+    pkt = heap_copy(poc_fwd, sizeof(poc_fwd));
+    assert(dns_skip_name(pkt, sizeof(poc_fwd), 12).err == DnsError_CompressionLoop);
+    free(pkt);
+
+    /* Label-bridged compression cycle (12 -> label 'a' -> 14 -> 12) */
+    const uint8_t poc_bridge[] = { 0,0,0,0,0,1,0,0,0,0,0,0, 0x01, 'a', 0xC0, 0x0C };
+    pkt = heap_copy(poc_bridge, sizeof(poc_bridge));
+    assert(dns_skip_name(pkt, sizeof(poc_bridge), 12).err == DnsError_CompressionLoop);
+    free(pkt);
+
+    printf("[fmx_dns] PASS: valid A-record response + 8 adversarial compression/OOB PoCs\n");
     return 0;
 }
 """

@@ -114,6 +114,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
     }
 
     var pos: u32 = start_offset;
+    var max_target: u32 = start_offset;
     var jumped: u8 = 0;
     var jumps: u8 = 0;
     var next_offset: u32 = start_offset;
@@ -153,14 +154,15 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
 
             let lo: u8 = pkt[pos + 1];
             let target: u32 = ((@bf_get.[u8](len_byte, 0, 6) as u32) << 8) | (lo as u32);
-            if target >= total_len {
+            if target < 12 || target >= total_len {
                 res.err = DnsError.InvalidPointer;
                 return res;
             }
-            if target == pos {
+            if target >= max_target {
                 res.err = DnsError.CompressionLoop;
                 return res;
             }
+            max_target = target;
 
             if jumped == 0 {
                 next_offset = ptr_end;
