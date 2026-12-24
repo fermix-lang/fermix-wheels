@@ -2,6 +2,9 @@
 
 # Fermix 真实系统基建轮子库（`fermix-lang/fermix-wheels`）
 
+> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
 [![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25446058.svg)](https://doi.org/10.5281/zenodo.25446058)
@@ -14,7 +17,7 @@
 2. **站在真实外部用户视角压测**：轮子业务源码不能依赖编译器内部实现，更严禁在业务代码中夹带 `raw(FFI)` / `using(FFI)` / `extern "C"` 或手写内存释放绕过安全模型。
 3. **反向驱动编译器闭环**：造轮子暴露出的任何前端、类型/区间证明、代码生成或 ABI 缺陷，严禁静默绕过，必须提炼最小 `.fmx` 复现提交回 `fermix-lang/fermix` 修复，随后推进本仓 `TOOLCHAIN.toml` 锁定版本完成闭环验证。
 
-## 轮子目录（61 个轮子）
+## 轮子目录（62 个轮子）
 
 | 轮子 | 类别 | 核心特性 | 端到端验证门禁 |
 | --- | --- | --- | --- |
@@ -47,7 +50,7 @@
 | [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | 内存 / 分配器 | 零堆裸机对齐 `BumpArena`（支持作用域快照 `arena_mark`/`arena_restore`）与 64 槽世代 `SlabPool`（防双重释放与悬空句柄） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（对齐、OOM 与世代递增校验） |
 | [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | 集合 / 数据结构 | 零堆 64 槽开放定址哈希表 `HashMap64`（splitmix64 混合、墓碑复用与 FNV-1a 64 位字节切片散列） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（FNV-1a 向量、满表更新与墓碑压测） |
 | [`wheels/fmx_dag_arena`](wheels/fmx_dag_arena/) | 集合 / 形式化 IR | 零堆 Hash-Consing Arena DAG，带类型 `NodeId` 句柄（`intern` 去重、O(1) 句柄相等与开放定址冲突探测）、显式 `WorkStack` 迭代后序遍历与双向 `PairCache` `(NodeId, NodeId) -> bool` 记忆化缓存，非法句柄与容量耗尽均以类型化 `DagErr` fail-closed 拒绝 | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（去重、强制哈希冲突、12,000 深度无递归遍历、非法句柄/容量耗尽拒绝与 PairCache 命中/未命中不变量） |
-| [`wheels/fmx_lean4_kernel`](wheels/fmx_lean4_kernel/) | 形式化 / 验证 | 纯 Fermix 裸机 Lean 4 M0 类型检查内核，含 Hash-Consing 扁平 Arena（32 位 `NameId`/`LevelId`/`ExprId`/`DeclId` 句柄）、宇宙层级 `max`/`imax` 归一化、de Bruijn `instantiate`/`abstract`、WHNF（beta/zeta/delta）、带 `Prop` 证明无关性的 `is_def_eq`、内置 `lean4export` 扁平流解析器与严格 fail-closed 错误码（零 C++ 回退） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror -Wsign-compare`、C23 ASan+UBSan（多态 `id`/`const`/`compose`、`let`/zeta、beta/delta、宇宙归一化、`Prop` 证明无关性、9 类 fail-closed 对抗向量） |
+| [`wheels/fmx_lean4_kernel`](wheels/fmx_lean4_kernel/) | 形式化 / 验证 | 纯 Fermix 裸机 Lean 4 M0–M4 类型检查内核，含 Hash-Consing 扁平 Arena（32 位 `NameId`/`LevelId`/`ExprId`/`DeclId` 句柄）、宇宙层级 `max`/`imax` 归一化、de Bruijn `instantiate`/`abstract`、WHNF（beta/zeta/delta）、带 `Prop` 证明无关性的 `is_def_eq`、内置 `lean4export` 扁平流解析器、归纳类型/递归子/商类型检查、带稳定 C 导出 ABI 的只读 `.olean` 解析/校验/静态 Arena 解码器与严格 fail-closed 错误码（零 C++ 回退） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror -Wsign-compare`、C23 ASan+UBSan（M0–M4：多态 `id`/`const`/`compose`、`let`/zeta、beta/delta、宇宙归一化、`Prop` 证明无关性、归纳/商/递归子、`.olean` 校验与解码、fail-closed 对抗向量） |
 | [`wheels/fmx_ini_toml`](wheels/fmx_ini_toml/) | 配置 / 解析器 | 零堆分配 INI 与 TOML 子集配置解析器（`[section]`、`key = value`、`#`/`;` 注释、引号转义、零拷贝 `IniSpan` 与 `bool`/`i64` 解码） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（段键检索 + 6 类畸形语法拦截） |
 | [`wheels/fmx_net_pkt`](wheels/fmx_net_pkt/) | 网络 / 解析器 | 零堆裸机 Ethernet II、ARP、IPv4、UDP 与 TCP 报文头解析器及 RFC 1071 反码校验和（`net_inet_checksum`、`net_parse_*`） | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（RFC 1071 向量 + 协议头长度/版本/IHL 边界校验） |
 | [`wheels/fmx_time`](wheels/fmx_time/) | 时间 / 日历 | 零堆 Howard Hinnant UTC 公历与 Unix 时间戳互转（覆盖 1970–9999 闰年与 Y2038 安全 `i64`）及 RFC 3339（`YYYY-MM-DDTHH:MM:SSZ`）格式化/解析 | `fermix check`、`emit --lib`、裸机 C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`、C23 ASan+UBSan（1970/2000/Y2038/9999 往返 + 非闰年 2 月 29 日拦截） |
@@ -87,7 +90,7 @@
 
 | 根目录 | 内容 |
 | --- | --- |
-| `wheels/` | 61 个纯 Fermix 系统库 / 编译器压测轮子 |
+| `wheels/` | 62 个纯 Fermix 系统库 / 编译器压测轮子 |
 | `userspace/` | 首批 `fermix-os` L1 静态 ELF64 用户态软件包（`fmx_os_wc`、`fmx_os_grep`、`fmx_os_hexdump`、`fmx_os_sha256sum`、`fmx_os_tar`、`fmx_os_base64`、`fmx_os_crc32`） |
 | `assets/` | 架构无关的只读 OS 资产包（`fmx_os_fonts`、`fmx_os_encoding`、`fmx_os_locale`、`fmx_os_desktop`） |
 
