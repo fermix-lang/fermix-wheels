@@ -119,6 +119,8 @@ from fmxpkg_lib.signature import (
     verify_fmxpkg_signature,
 )
 from fmxpkg_lib.verify import (
+    SIGNING_SEED_ENV,
+    VERIFY_PUBKEY_ENV,
     _validate_dist_dependency_graph,
     main,
     pack_registry,
@@ -152,12 +154,14 @@ __all__ = [
     "SEMVER_RE",
     "SHA256_HEX_RE",
     "SIGNATURE_ENVELOPE_ENTRY",
+    "SIGNING_SEED_ENV",
     "TARGET_TOKEN_RE",
     "VALID_CAPABILITIES",
     "VALID_C_STDS",
     "VALID_KINDS",
     "VALID_OS_COMPONENTS",
     "VALID_RUNTIMES",
+    "VERIFY_PUBKEY_ENV",
     "DependencyResolution",
     "FmxPkgDependency",
     "FmxPkgHeader",

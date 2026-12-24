@@ -405,7 +405,11 @@ def _validate_manifest_signing(
         )
         return None, None
     if expected_pubkey_hex is not None:
-        norm_expected = parse_pubkey_hex(expected_pubkey_hex).hex()
+        try:
+            norm_expected = parse_pubkey_hex(expected_pubkey_hex).hex()
+        except ValueError as exc:
+            errors.append(f"invalid expected_pubkey_hex: {exc}")
+            return None, None
         if pubkey_hex != norm_expected:
             errors.append(
                 f"manifest.json: signing.pubkey_hex {pubkey_hex!r} != pinned {norm_expected!r}"
@@ -1169,7 +1173,11 @@ def main() -> int:
         return 0
 
     if args.verify_dist:
-        pinned_pub = args.pubkey_hex or os.environ.get(VERIFY_PUBKEY_ENV, "").strip() or None
+        pinned_pub = (
+            args.pubkey_hex
+            if args.pubkey_hex is not None
+            else (os.environ.get(VERIFY_PUBKEY_ENV, "").strip() or None)
+        )
         errors = verify_dist(args.out_dir, expected_pubkey_hex=pinned_pub)
         if errors:
             for err in errors:

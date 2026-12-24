@@ -11,7 +11,7 @@ zero external Python packages, zero Rust/Cargo, and fully compatible with the pu
 
 | Root | Purpose | Packages |
 | --- | --- | --- |
-| `wheels/` | Pure-Fermix systems libraries / dogfooding wheels | 60 wheels, each with `wheel.toml` + `fmxpkg.toml` |
+| `wheels/` | Pure-Fermix systems libraries / dogfooding wheels | 62 wheels, each with `wheel.toml` + `fmxpkg.toml` |
 | `userspace/` | `fermix-os` L1 static ELF64 userspace software source | First batch of L1 commands |
 | `assets/` | Architecture-independent read-only `fermix-os` asset bundles | First batch of font / encoding / locale / desktop bundles |
 
@@ -136,7 +136,7 @@ Architecture-independent read-only assets (`kind = "asset"`, `targets.runtime = 
 
 ```bash
 python3 scripts/validate_fmxpkg.py
-python3 scripts/validate_fmxpkg.py --dist dist
+python3 scripts/validate_fmxpkg.py --dist dist --pubkey-hex <64-hex>
 python3 scripts/pack_registry.py --validate
 python3 scripts/pack_registry.py --ephemeral-key
 python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>

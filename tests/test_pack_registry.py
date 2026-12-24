@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import pack_registry as pr  # noqa: E402
+import validate_fmxpkg as vf  # noqa: E402
 
 # RFC 8032 Section 7.1 official test vectors
 RFC8032_VEC1_SEED = bytes.fromhex(
@@ -331,6 +332,29 @@ class FmxSigEd25519Tests(unittest.TestCase):
         self.assertEqual(len(tx), 32)
         pr.ed25519_verify(RFC8032_VEC1_PUB, tx, env.sig_bytes)
 
+    def test_verify_fmxpkg_signature_rejects_cross_format_and_truncated_containers(self) -> None:
+        legacy_32_32 = _legacy_32_32_fmxpkg("a.txt", b"payload")
+        baremetal_fmxpkg = _baremetal_32_64_pkg(b"FMXPKG1\x00", "a.txt", b"payload")
+        baremetal_fmxosim = _baremetal_32_64_pkg(b"FMXOSIM\x00", "a.txt", b"payload")
+        signed, _meta = pr.sign_fmxpkg_entries(
+            [("a.txt", b"payload"), ("b.txt", b"more-data")],
+            signing_seed=RFC8032_VEC1_SEED,
+        )
+        for bad_blob in (
+            legacy_32_32,
+            baremetal_fmxpkg,
+            baremetal_fmxosim,
+            signed[:0],
+            signed[:8],
+            signed[:32],
+            signed[:39],
+            signed[:40],
+            signed[:80],
+            signed[:-8],
+        ):
+            with self.assertRaises(ValueError):
+                pr.verify_fmxpkg_signature(bad_blob, expected_pubkey=RFC8032_VEC1_PUB)
+
 
 class FmxPkgManifestAndPackerTests(unittest.TestCase):
     def test_all_repo_wheels_have_valid_fmxpkg_manifests(self) -> None:
@@ -556,6 +580,139 @@ class FmxPkgManifestAndPackerTests(unittest.TestCase):
             self.assertIsNotNone(crc_src)
             assert crc_src is not None
             self.assertIn(b"crc32_init_ieee", crc_src)
+
+            asset_rec = next(p for p in manifest["packages"] if p["name"] == "fmx_asset_codec")
+            self.assertEqual(
+                asset_rec["dependencies"],
+                [{"constraint": "^0.1.0", "name": "fmx_crc32", "optional": False}],
+            )
+            self.assertEqual(asset_rec["dependency_closure"], ["fmx_crc32"])
+            asset_blob = (dist / asset_rec["artifact"]["filename"]).read_bytes()
+            pr.verify_fmxpkg_signature(
+                asset_blob, expected_pubkey=pub, declared_caps=asset_rec["capabilities"]["using"]
+            )
+
+            # validate_fmxpkg.py --dist --pubkey-hex pins trusted key and fails closed on mismatch
+            self.assertEqual(
+                vf.main(["--no-pack-check", "--dist", str(dist), "--pubkey-hex", pub.hex()]),
+                0,
+            )
+            self.assertEqual(
+                vf.main(
+                    [
+                        "--no-pack-check",
+                        "--dist",
+                        str(dist),
+                        "--pubkey-hex",
+                        RFC8032_VEC2_PUB.hex(),
+                    ]
+                ),
+                1,
+            )
+            self.assertEqual(
+                vf.main(["--no-pack-check", "--dist", str(dist), "--pubkey-hex", ""]),
+                1,
+            )
+
+    def test_verify_dist_rejects_unsigned_corrupted_sig_wrong_keyid_and_legacy_artifacts(
+        self,
+    ) -> None:
+        seed = secrets.token_bytes(pr.ED25519_SEED_LEN)
+        pub_hex = pr.ed25519_public_key(seed).hex()
+        with tempfile.TemporaryDirectory(prefix="fmx_dist_neg_") as td:
+            dist = Path(td)
+            pr.pack_registry(root=ROOT, out_dir=dist, wheel_filter="fmx_crc32", signing_seed=seed)
+
+            # Malformed expected_pubkey_hex returns validation errors instead of crashing
+            bad_pub_errs = pr.verify_dist(dist, expected_pubkey_hex="not-hex")
+            self.assertTrue(any("invalid expected_pubkey_hex" in e for e in bad_pub_errs))
+            empty_pub_errs = pr.verify_dist(dist, expected_pubkey_hex="")
+            self.assertTrue(any("invalid expected_pubkey_hex" in e for e in empty_pub_errs))
+
+            manifest_path = dist / "manifest.json"
+            sums_path = dist / "SHA256SUMS"
+            orig_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pkg_rel: str = orig_manifest["packages"][0]["artifact"]["filename"]
+            pkg_path = dist / pkg_rel
+            orig_pkg = pkg_path.read_bytes()
+            orig_entries = pr.extract_fmxpkg_entries(orig_pkg)
+            unsigned_entries = [
+                (p, b) for p, b in orig_entries if p != pr.SIGNATURE_ENVELOPE_ENTRY
+            ]
+
+            def rewrite_dist(new_artifact: bytes, *, env_sha: str | None = None) -> None:
+                pkg_path.write_bytes(new_artifact)
+                obj = json.loads(json.dumps(orig_manifest))
+                rec = obj["packages"][0]
+                art_sha = pr.sha256_bytes(new_artifact)
+                rec["artifact"]["sha256"] = art_sha
+                rec["artifact"]["size_bytes"] = len(new_artifact)
+                rec["integrity"]["artifact_sha256"] = art_sha
+                if len(new_artifact) >= 40:
+                    try:
+                        hdr, ents = pr.parse_fmxpkg_bytes(new_artifact)
+                        rec["artifact"]["crc32"] = f"{hdr.crc32:08x}"
+                        rec["artifact"]["entry_count"] = hdr.entry_count
+                        env_ent = next(
+                            (e for e in ents if e.path == pr.SIGNATURE_ENVELOPE_ENTRY), None
+                        )
+                        if env_ent is not None and env_sha is None:
+                            eb = new_artifact[
+                                env_ent.data_offset : env_ent.data_offset + env_ent.data_size
+                            ]
+                            rec["signature"]["envelope_sha256"] = pr.sha256_bytes(eb)
+                    except ValueError:
+                        pass
+                if env_sha is not None:
+                    rec["signature"]["envelope_sha256"] = env_sha
+                mraw = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                manifest_path.write_bytes(mraw)
+                entries = sorted(
+                    [(pkg_rel, art_sha), ("manifest.json", pr.sha256_bytes(mraw))],
+                    key=lambda item: item[0],
+                )
+                sums_path.write_bytes(
+                    "".join(f"{d}  {r}\n" for r, d in entries).encode("utf-8")
+                )
+
+            # 1. Missing meta/signature.fmxenv (unsigned canonical 40B/40B)
+            rewrite_dist(pr.build_fmxpkg_bytes(unsigned_entries))
+            errs_unsigned = pr.verify_dist(dist, expected_pubkey_hex=pub_hex)
+            self.assertTrue(
+                any(f"missing {pr.SIGNATURE_ENVELOPE_ENTRY}" in e for e in errs_unsigned)
+            )
+
+            # 2. Single-bit Ed25519 signature corruption (CRCs, envelope_sha256, SHA256SUMS updated)
+            raw_env = pr.lookup_fmxpkg_entry(orig_pkg, pr.SIGNATURE_ENVELOPE_ENTRY)
+            assert raw_env is not None
+            bad_env = bytearray(raw_env)
+            bad_env[-1] ^= 0x01
+            corrupted_pkg = pr.build_fmxpkg_bytes(
+                [*unsigned_entries, (pr.SIGNATURE_ENVELOPE_ENTRY, bytes(bad_env))]
+            )
+            rewrite_dist(corrupted_pkg)
+            errs_sig = pr.verify_dist(dist, expected_pubkey_hex=pub_hex)
+            self.assertTrue(any("FMXSIG1 verification failed" in e for e in errs_sig))
+
+            # 3. Valid signature under mismatched key_id inside envelope
+            wrong_kid_pkg, _ = pr.sign_fmxpkg_entries(
+                unsigned_entries,
+                signing_seed=seed,
+                key_id=b"\xde\xad\xbe\xef\x01\x02\x03\x04",
+            )
+            rewrite_dist(wrong_kid_pkg)
+            errs_kid = pr.verify_dist(dist, expected_pubkey_hex=pub_hex)
+            self.assertTrue(any("key_id mismatch" in e for e in errs_kid))
+
+            # 4. Cross-format containers swapped in with valid SHA256SUMS
+            for bad_container in (
+                _legacy_32_32_fmxpkg("fmx_crc32.fmx", b"payload"),
+                _baremetal_32_64_pkg(b"FMXPKG1\x00", "fmx_crc32.fmx", b"payload"),
+                _baremetal_32_64_pkg(b"FMXOSIM\x00", "fmx_crc32.fmx", b"payload"),
+            ):
+                rewrite_dist(bad_container)
+                errs_fmt = pr.verify_dist(dist, expected_pubkey_hex=pub_hex)
+                self.assertTrue(any("Invalid FMXPKG1 container" in e for e in errs_fmt))
 
 
 if __name__ == "__main__":
