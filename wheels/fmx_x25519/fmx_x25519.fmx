@@ -1,9 +1,17 @@
 module fmx_x25519;
 
 // Pure-Fermix zero-alloc freestanding Curve25519 / X25519 scalar multiplication.
-// Constant-time Montgomery ladder with radix-2^16 field limbs (TweetNaCl-style
-// 16-limb i64 representation, LP64 and ILP32 safe) and constant-time conditional
-// swap. Rejects all-zero (low-order subgroup) shared secrets.
+// Source-level branchless Montgomery ladder with radix-2^16 field limbs
+// (TweetNaCl-style 16-limb i64 representation, LP64 and ILP32 safe) and
+// source-level branchless conditional swap. Rejects all-zero (low-order
+// subgroup) shared secrets.
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 pub enum X25519Error {
     Ok,

@@ -4,4 +4,4 @@ category = "crypto"
 entry = "fmx_aes_gcm.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
-description = "Pure-Fermix zero-alloc freestanding AES-128/256-GCM AEAD with NIST SP 800-38D vectors and tamper rejection"
+description = "Pure-Fermix zero-alloc freestanding AES-128/256-GCM AEAD with NIST SP 800-38D vectors and tamper rejection (not assembly side-channel audited)"

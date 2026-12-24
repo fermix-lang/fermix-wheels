@@ -5,7 +5,7 @@ version = "0.1.0"
 kind = "library"
 category = "crypto"
 license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
-description = "Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signatures with strict canonical and low-order point rejection"
+description = "Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signatures with strict canonical and low-order point rejection (not assembly side-channel audited)"
 
 [entrypoints]
 source = "fmx_ed25519.fmx"

@@ -5,7 +5,7 @@ version = "0.1.0"
 kind = "library"
 category = "crypto"
 license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
-description = "Pure-Fermix zero-alloc freestanding RFC 5869 HKDF-SHA256 extract/expand with length validation"
+description = "Pure-Fermix zero-alloc freestanding RFC 5869 HKDF-SHA256 extract/expand with length validation (not assembly side-channel audited)"
 
 [entrypoints]
 source = "fmx_hkdf.fmx"

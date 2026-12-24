@@ -3,6 +3,13 @@ module fmx_blake3;
 // Pure-Fermix zero-alloc freestanding BLAKE3 cryptographic hash and XOF.
 // Supports hash, keyed_hash, derive_key, 1024-byte chunk Merkle tree reduction,
 // arbitrary streaming updates (including 1-byte chunks), and extended output.
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 const B3_CHUNK_START: u32 = 1;
 const B3_CHUNK_END: u32 = 2;

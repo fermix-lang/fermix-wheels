@@ -4,4 +4,4 @@ category = "crypto"
 entry = "fmx_x25519.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
-description = "Pure-Fermix zero-alloc freestanding constant-time Curve25519/X25519 key agreement with weak-key rejection"
+description = "Pure-Fermix zero-alloc freestanding source-level branchless Curve25519/X25519 key agreement with weak-key rejection (unverified at assembly level)"

@@ -3,10 +3,12 @@ module fmx_ed25519;
 // Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 signature generation and
 // verification (SHA-512 + Edwards25519).
 //
-// Implementation status: reference / prototype grade. Arithmetic is written in
-// portable constant-shape limbs with clear semantics, but this wheel does NOT
-// claim assembly-level side-channel / fault-injection audit. It is intended for
-// FMXPKG integrity checks, tests and bring-up, not as a hardened HSM primitive.
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 // Rejects non-canonical scalar/point encodings and low-order (small subgroup)
 // public keys and R commitments.
 

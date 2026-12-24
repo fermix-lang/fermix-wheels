@@ -4,4 +4,4 @@ category = "crypto"
 entry = "fmx_ed25519.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
-description = "Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signatures with strict canonical and low-order point rejection"
+description = "Pure-Fermix zero-alloc freestanding RFC 8032 Ed25519 reference/prototype signatures with strict canonical and low-order point rejection (not assembly side-channel audited)"
