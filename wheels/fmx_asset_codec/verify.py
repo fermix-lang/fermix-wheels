@@ -225,6 +225,15 @@ int main(int argc, char **argv) {
     assert(asset_enc_lookup(enc_ptr, enc_len, 0x9999U, &gv) == 1);
     assert(gv.codepoint == 0xFFFDU && gv.flags == 2);
 
+    // 4b. Unsupported FMXENC version (offset 8..9 = 2) must return ERR_VERSION (-3)
+    uint8_t *bad_enc = (uint8_t *)malloc(enc_len);
+    assert(bad_enc != nullptr);
+    memcpy(bad_enc, enc_ptr, enc_len);
+    bad_enc[8] = 2;
+    bad_enc[9] = 0;
+    assert(asset_enc_lookup(bad_enc, enc_len, 0x41U, &gv) == -3);
+    free(bad_enc);
+
     // 5. Stream UTF-8 locale payload directly from FMXPKG1 into FMXENC1 glyph lookup
     const uint8_t *loc_ptr = pkg + loc_span.offset;
     size_t loc_len = (size_t)loc_span.size;
