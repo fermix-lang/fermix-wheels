@@ -135,19 +135,26 @@ fn parse_signed_i64(inout p: RespParser, start: i64, end: i64, is_length: bool) 
             fail ParseErr.InvalidInteger(idx);
         }
         let digit: i64 = ch - 48;
-        if acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7) {
-            if is_length {
-                fail ParseErr.InvalidLength(idx);
+        if neg {
+            if acc < -922337203685477580 || (acc == -922337203685477580 && digit > 8) {
+                if is_length {
+                    fail ParseErr.InvalidLength(idx);
+                }
+                fail ParseErr.InvalidInteger(idx);
             }
-            fail ParseErr.InvalidInteger(idx);
+            acc = acc * 10 - digit;
+        } else {
+            if acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7) {
+                if is_length {
+                    fail ParseErr.InvalidLength(idx);
+                }
+                fail ParseErr.InvalidInteger(idx);
+            }
+            acc = acc * 10 + digit;
         }
-        acc = acc * 10 + digit;
         idx = idx + 1;
     }
 
-    if neg {
-        return 0 - acc;
-    }
     return acc;
 }
 
