@@ -241,6 +241,10 @@ export "C" fn ini_get_value(src: [u8], section: [u8], key: [u8], inout out_span:
                 if sec_e <= sec_s {
                     return INI_ERR_BAD_SECTION;
                 }
+                let after: usize = skip_hspace(src, close_idx + 1, line_end);
+                if after < line_end && src[after] != 35 && src[after] != 59 {
+                    return INI_ERR_BAD_SECTION;
+                }
                 cur_sec_start = sec_s;
                 cur_sec_len = sec_e - sec_s;
             } else {
