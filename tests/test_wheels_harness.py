@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,24 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import bootstrap_compiler as bc  # noqa: E402
 import verify_governance as gov  # noqa: E402
 import verify_wheels as vw  # noqa: E402
+
+
+def _write_fake_executable(path: Path, python_body: str) -> Path:
+    """Create a cross-platform fake CLI executable backed by the active Python."""
+    if os.name == "nt":
+        py_script = path.with_name(f"{path.name}.py")
+        py_script.write_text(python_body, encoding="utf-8")
+        shim = path.with_name(f"{path.name}.cmd")
+        exe = sys.executable.replace("%", "%%")
+        lines = ["@echo off"]
+        if not exe.isascii():
+            lines.append("chcp 65001 >nul")
+        lines.append(f'"{exe}" "%~dp0{py_script.name}" %*')
+        shim.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+        return shim
+    path.write_text(f"#!/usr/bin/env python3\n{python_body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 class WheelsHarnessTests(unittest.TestCase):
@@ -140,9 +159,10 @@ class WheelsHarnessTests(unittest.TestCase):
     def test_rustc_version_detection_and_bindgen_gating(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            fake_rustc = root / "fake-rustc"
-            fake_rustc.write_text("#!/bin/sh\necho 'rustc 1.81.9 (deadbeef)'\n", encoding="utf-8")
-            fake_rustc.chmod(0o755)
+            fake_rustc = _write_fake_executable(
+                root / "fake-rustc",
+                "print('rustc 1.81.9 (deadbeef)')\n",
+            )
             self.assertEqual(vw.detect_rustc_version(str(fake_rustc)), (1, 81, 9))
 
             wheel = vw.WheelManifest(
@@ -165,27 +185,24 @@ class WheelsHarnessTests(unittest.TestCase):
                 "skipped (rustc 1.81.9 < 1.82)",
             )
 
-            fake_rustc.write_text(
-                "#!/usr/bin/env python3\n"
+            fake_rustc = _write_fake_executable(
+                root / "fake-rustc",
                 "import sys\n"
+                "from pathlib import Path\n"
                 "if '--version' in sys.argv:\n"
                 "    print('rustc 1.92.0 (test)')\n"
                 "    raise SystemExit(0)\n"
                 "out = sys.argv[sys.argv.index('-o') + 1]\n"
                 "assert '--crate-type' in sys.argv and '--emit=metadata' in sys.argv\n"
-                "open(out, 'wb').write(b'rmeta')\n",
-                encoding="utf-8",
+                "Path(out).write_bytes(b'rmeta')\n",
             )
-            fake_rustc.chmod(0o755)
-            fake_fermix = root / "fermix1"
-            fake_fermix.write_text(
-                "#!/usr/bin/env python3\n"
+            fake_fermix = _write_fake_executable(
+                root / "fermix1",
                 "import sys\n"
+                "from pathlib import Path\n"
                 "out = sys.argv[sys.argv.index('-o') + 1]\n"
-                "open(out, 'w', encoding='utf-8').write('pub fn demo() {}\\n')\n",
-                encoding="utf-8",
+                "Path(out).write_text('pub fn demo() {}\\n', encoding='utf-8')\n",
             )
-            fake_fermix.chmod(0o755)
             (wheel.entry).write_text("module fmx_demo;\n", encoding="utf-8")
             tc2 = bc.BootstrappedToolchain(
                 fermix1=fake_fermix,
