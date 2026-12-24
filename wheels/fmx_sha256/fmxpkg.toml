@@ -5,7 +5,7 @@ version = "0.1.0"
 kind = "library"
 category = "crypto"
 license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
-description = "Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine"
+description = "Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine (not assembly side-channel audited)"
 
 [entrypoints]
 source = "fmx_sha256.fmx"

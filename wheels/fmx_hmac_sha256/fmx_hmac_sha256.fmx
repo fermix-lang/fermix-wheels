@@ -2,7 +2,14 @@ module fmx_hmac_sha256;
 
 // Pure-Fermix RFC 2104 / RFC 4231 HMAC-SHA256 streaming engine.
 // Zero raw(FFI), zero libc, zero heap allocation, arbitrary-length streaming keys & messages,
-// and constant-time tag comparison.
+// and source-level branchless tag comparison.
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 pub frozen struct HmacSha256Tag {
     h0: i64,

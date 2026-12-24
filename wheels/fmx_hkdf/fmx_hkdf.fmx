@@ -2,6 +2,13 @@ module fmx_hkdf;
 
 // Pure-Fermix zero-alloc freestanding RFC 5869 HKDF-SHA256 (Extract + Expand).
 // Zero raw(FFI), zero extern "C", zero heap allocation; all buffers caller-owned.
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 pub enum HkdfError {
     Ok,

@@ -2,7 +2,14 @@ module fmx_aes_gcm;
 
 // Pure-Fermix zero-alloc freestanding AES-128/AES-256-GCM AEAD (NIST SP 800-38D).
 // Supports 16/32-byte keys, 96-bit and arbitrary-length nonces, AAD, strict
-// 16-byte tag verification with constant-time comparison (GHASH + CTR).
+// 16-byte tag verification with source-level branchless comparison (GHASH + CTR).
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 pub enum AesGcmError {
     Ok,

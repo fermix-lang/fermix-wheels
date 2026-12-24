@@ -1,9 +1,16 @@
 module fmx_chacha20_poly1305;
 
 // Pure-Fermix zero-alloc freestanding C89/C99/C23 RFC 8439 ChaCha20-Poly1305 AEAD.
-// - Constant-time ChaCha20 stream cipher (20 rounds)
-// - Constant-time radix-2^26 Poly1305 MAC (u64 limbs, zero u128, LP64 & ILP32 safe)
-// - Constant-time tag verification in AEAD open (zero raw(FFI), zero extern "C", @no_recursion)
+// - Source-level branchless ChaCha20 stream cipher (20 rounds)
+// - Source-level branchless radix-2^26 Poly1305 MAC (u64 limbs, zero u128, LP64 & ILP32 safe)
+// - Source-level branchless tag verification in AEAD open (zero raw(FFI), zero extern "C", @no_recursion)
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
 
 pub enum AeadError {
     Ok,

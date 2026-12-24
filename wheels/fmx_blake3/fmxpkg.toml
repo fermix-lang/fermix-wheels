@@ -5,7 +5,7 @@ version = "0.1.0"
 kind = "library"
 category = "crypto"
 license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
-description = "Pure-Fermix zero-alloc freestanding BLAKE3 hash, keyed hash, derive-key and streaming XOF"
+description = "Pure-Fermix zero-alloc freestanding BLAKE3 hash, keyed hash, derive-key and streaming XOF (not assembly side-channel audited)"
 
 [entrypoints]
 source = "fmx_blake3.fmx"

@@ -4,4 +4,4 @@ category = "crypto"
 entry = "fmx_sha256.fmx"
 verifier = "verify.py"
 forbid_raw_ffi = true
-description = "Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine"
+description = "Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine (not assembly side-channel audited)"

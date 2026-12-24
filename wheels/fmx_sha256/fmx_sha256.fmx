@@ -1,5 +1,14 @@
 module fmx_sha256;
 
+// Pure-Fermix FIPS 180-4 SHA-256 streaming cryptographic hash engine.
+//
+// Security status: source-level branchless / constant-time-oriented implementation
+// passing RFC/official test vectors, NOT audited at assembly level for
+// side-channel or fault-injection resistance (the C23 backend plus GCC/Clang
+// -O2/-O3 may introduce secret-dependent branches or cache timing). Intended for
+// FMXPKG integrity checks, tests, and bring-up; not recommended for high-threat
+// production cryptography without an independent assembly-level audit.
+
 pub frozen struct Sha256Digest {
     h0: i64,
     h1: i64,
