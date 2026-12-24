@@ -47,7 +47,8 @@ fn ring_write_masked(inout ring: VarintRing, masked_idx: i64, byte: u8)
 
 @flatten
 fn ring_is_sane(in ring: VarintRing) -> bool {
-    return ring.len <= CAP_U64 && ring.head < CAP_U64 && ring.tail < CAP_U64;
+    return ring.len <= CAP_U64 && ring.head < CAP_U64 && ring.tail < CAP_U64
+        && ((ring.head + ring.len) & MASK_U64) == ring.tail;
 }
 
 export "C" fn ring_new() -> VarintRing {
