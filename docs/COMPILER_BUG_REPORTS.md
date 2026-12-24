@@ -1,7 +1,11 @@
 # fermix1 Compiler Bug & Gap Reports (#29 / lane:agent-2)
 
-Toolchain under test: `fermix-lang/fermix@bc38c7a33cd621a8a26fc303207d3312b7c76237`
-(`TOOLCHAIN.toml`, Stage-1 seed `bootstrap = "seed"`).
+> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
+Historical snapshot — toolchain under test during `#29`: `fermix-lang/fermix@bc38c7a33cd621a8a26fc303207d3312b7c76237`
+(Stage-1 seed `bootstrap = "seed"`, 45-wheel pass). At `a9b0d55`, `TOOLCHAIN.toml` pins
+`fermix-lang/fermix@20355bf0d83a055f09be2f8d7523b577fe1bb98e`; findings below have not been re-verified against that newer pin.
 
 All wheel business logic (`wheels/*/*.fmx`) remains pure Fermix with
 `forbid_raw_ffi = true`; no `raw(FFI)`, `using(FFI)`, `extern "C"`, or `as *void`

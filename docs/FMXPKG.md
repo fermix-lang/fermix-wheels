@@ -1,5 +1,8 @@
 # FMXPKG Versioned Package & OS Asset Specification
 
+> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 **English | [简体中文](FMXPKG.zh-CN.md)**
 
 This document defines the versioned `FMXPKG/1` manifest and registry index consumed by
@@ -123,6 +126,9 @@ Userspace L1 packages (`kind = "userspace"`, `targets.runtime = "fermix_std"`):
 - `userspace/fmx_os_grep` → depends on `fmx_grep`, `fmx_cli_args`
 - `userspace/fmx_os_hexdump` → depends on `fmx_hexdump`, `fmx_cli_args`
 - `userspace/fmx_os_sha256sum` → depends on `fmx_sha256`, `fmx_cli_args`, `fmx_str_fmt`
+- `userspace/fmx_os_tar` → depends on `fmx_tar`, `fmx_cli_args`
+- `userspace/fmx_os_base64` → depends on `fmx_base64`, `fmx_cli_args`
+- `userspace/fmx_os_crc32` → depends on `fmx_crc32`, `fmx_cli_args`, `fmx_str_fmt`
 
 Architecture-independent read-only assets (`kind = "asset"`, `targets.runtime = "none"`,
 `arches = ["any"]`):

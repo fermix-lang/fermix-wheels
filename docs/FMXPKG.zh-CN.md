@@ -1,5 +1,8 @@
 # FMXPKG 版本化软件包与 OS 资产规范
 
+> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 **简体中文 | [English](FMXPKG.md)**
 
 本文档定义 `fermix` 与 `fermix-os` 消费的版本化 `FMXPKG/1` 清单与注册表索引规范。全部工具脚本仅依赖
@@ -116,6 +119,9 @@ L1 用户态软件包元数据（`kind = "userspace"`、`targets.runtime = "ferm
 - `userspace/fmx_os_grep` → 依赖 `fmx_grep`、`fmx_cli_args`
 - `userspace/fmx_os_hexdump` → 依赖 `fmx_hexdump`、`fmx_cli_args`
 - `userspace/fmx_os_sha256sum` → 依赖 `fmx_sha256`、`fmx_cli_args`、`fmx_str_fmt`
+- `userspace/fmx_os_tar` → 依赖 `fmx_tar`、`fmx_cli_args`
+- `userspace/fmx_os_base64` → 依赖 `fmx_base64`、`fmx_cli_args`
+- `userspace/fmx_os_crc32` → 依赖 `fmx_crc32`、`fmx_cli_args`、`fmx_str_fmt`
 
 架构无关只读资产（`kind = "asset"`、`targets.runtime = "none"`、`arches = ["any"]`）：
 

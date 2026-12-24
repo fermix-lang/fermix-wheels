@@ -2,6 +2,9 @@
 
 # Fermix Wheels (`fermix-lang/fermix-wheels`)
 
+> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
 [![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25446058.svg)](https://doi.org/10.5281/zenodo.25446058)
@@ -18,7 +21,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 2. **Real consumer discipline**: Every wheel acts as an external Fermix user—no compiler internals, no `raw(FFI)` / `extern "C"` bypasses in safe business code.
 3. **Clean compiler feedback loop**: Any compiler bug exposed while building a wheel must be reduced to a minimal `.fmx` reproduction, reported/fixed in `fermix-lang/fermix`, and adopted here by bumping `TOOLCHAIN.toml`.
 
-## Wheel Catalog (61 Wheels)
+## Wheel Catalog (62 Wheels)
 
 | Wheel | Category | Highlights | Verification |
 | --- | --- | --- | --- |
@@ -51,7 +54,7 @@ Keeping wheels in `fermix-lang/fermix-wheels` rather than inside the compiler re
 | [`wheels/fmx_arena_pool`](wheels/fmx_arena_pool/) | Memory / Allocators | Zero-heap freestanding aligned `BumpArena` (with scoped `arena_mark`/`arena_restore`) and 64-slot generational `SlabPool` preventing double-free & stale handles | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (alignment, OOM, and generation-bump gates) |
 | [`wheels/fmx_hashmap`](wheels/fmx_hashmap/) | Collections / Data Structures | Zero-heap 64-slot open-addressing `HashMap64` with splitmix64 key mixing, tombstone reuse, and FNV-1a 64-bit byte-slice hashing | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (FNV-1a vectors, full/update, tombstone churn) |
 | [`wheels/fmx_dag_arena`](wheels/fmx_dag_arena/) | Collections / Formal IR | Zero-heap hash-consed Arena DAG with typed `NodeId` handles (`intern` dedup, O(1) handle equality, open-addressing collision probing), explicit `WorkStack` iterative post-order traversal, and bidirectional `PairCache` `(NodeId, NodeId) -> bool` memoization with typed `DagErr` fail-closed gates | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (dedup, forced hash collisions, 12,000-deep non-recursive traversal, invalid-handle and capacity-exhaustion rejections, PairCache hit/miss invariants) |
-| [`wheels/fmx_lean4_kernel`](wheels/fmx_lean4_kernel/) | Formal / Verification | Pure-Fermix freestanding Lean 4 M0 type-checking kernel with hash-consed flat Arena (32-bit `NameId`/`LevelId`/`ExprId`/`DeclId` handles), universe `max`/`imax` normalization, de Bruijn `instantiate`/`abstract`, WHNF (beta/zeta/delta), `is_def_eq` with `Prop` proof irrelevance, built-in `lean4export` flat-stream parser (`#NS`/`#NI`/`#US`/`#UM`/`#UIM`/`#UP`/`#EV`/`#ES`/`#EC`/`#EA`/`#EL`/`#EP`/`#EZ`/`#AX`/`#DEF`/`#THM`), and strict fail-closed error codes (zero C++ fallback) | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror -Wsign-compare`, C23 ASan+UBSan (polymorphic `id`/`const`/`compose`, `let`/zeta, beta/delta, universe normalization, `Prop` proof irrelevance, 9 fail-closed adversarial vectors) |
+| [`wheels/fmx_lean4_kernel`](wheels/fmx_lean4_kernel/) | Formal / Verification | Pure-Fermix freestanding Lean 4 M0–M4 type-checking kernel with hash-consed flat Arena (32-bit `NameId`/`LevelId`/`ExprId`/`DeclId` handles), universe `max`/`imax` normalization, de Bruijn `instantiate`/`abstract`, WHNF (beta/zeta/delta), `is_def_eq` with `Prop` proof irrelevance, built-in `lean4export` flat-stream parser, inductive/recursor/quotient checking, read-only `.olean` parser/validator/static-Arena decoder with stable C export ABI, and strict fail-closed error codes (zero C++ fallback) | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror -Wsign-compare`, C23 ASan+UBSan (M0–M4: polymorphic `id`/`const`/`compose`, `let`/zeta, beta/delta, universe normalization, `Prop` proof irrelevance, inductive/quotient/recursor, `.olean` validation/decoding, fail-closed adversarial vectors) |
 | [`wheels/fmx_ini_toml`](wheels/fmx_ini_toml/) | Config / Parsers | Zero-alloc INI & TOML-subset configuration parser (`[section]`, `key = value`, `#`/`;` comments, quoted strings, zero-copy `IniSpan`, typed `bool`/`i64` decoders) | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (section/key lookups + 6 syntax rejections) |
 | [`wheels/fmx_net_pkt`](wheels/fmx_net_pkt/) | Networking / Parsers | Zero-alloc freestanding Ethernet II, ARP, IPv4, UDP, and TCP header parsers plus RFC 1071 ones'-complement Internet checksum (`net_inet_checksum`, `net_parse_*`) | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (RFC 1071 vectors + Eth/ARP/IPv4/UDP/TCP bounds) |
 | [`wheels/fmx_time`](wheels/fmx_time/) | Time / Calendar | Zero-alloc Howard Hinnant UTC civil-date <-> Unix epoch conversion (leap years 1970–9999, Y2038-safe `i64`) and RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) formatter & parser | `fermix check`, `emit --lib`, freestanding C89/C99/C23 LP64 + `-m32` ILP32 `-Werror`, C23 ASan+UBSan (1970/2000/Y2038/9999 round-trips + Feb 29 guards) |
@@ -91,7 +94,7 @@ The repository is a versioned `FMXPKG/1` software and read-only asset source con
 
 | Root | Contents |
 | --- | --- |
-| `wheels/` | 61 pure-Fermix systems libraries / dogfooding wheels |
+| `wheels/` | 62 pure-Fermix systems libraries / dogfooding wheels |
 | `userspace/` | First batch of `fermix-os` L1 static ELF64 userspace packages (`fmx_os_wc`, `fmx_os_grep`, `fmx_os_hexdump`, `fmx_os_sha256sum`, `fmx_os_tar`, `fmx_os_base64`, `fmx_os_crc32`) |
 | `assets/` | Architecture-independent read-only OS asset bundles (`fmx_os_fonts`, `fmx_os_encoding`, `fmx_os_locale`, `fmx_os_desktop`) |
 
