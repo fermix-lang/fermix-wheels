@@ -1418,7 +1418,10 @@ int main(int argc, char **argv) {
     memcpy(dmut, dec_v4, sizeof(dmut));
     {
         uint32_t c2 = 1960u;
-        DV4_CTOR(c2, 24, 2, 1);
+        uint16_t c2_cs = 24u;
+        memcpy(dmut + c2 + 4, &c2_cs, 2);
+        dmut[c2 + 6] = 2u;
+        dmut[c2 + 7] = 1u;
         uint64_t pu = DV4_PTR(368);
         uint64_t p_tail = DV4_PTR(584);
         memcpy(dmut + c2 + 8, &pu, 8);
