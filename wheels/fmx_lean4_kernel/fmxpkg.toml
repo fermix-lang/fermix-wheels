@@ -5,7 +5,7 @@ version = "0.1.0"
 kind = "library"
 category = "formal"
 license = "Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0"
-description = "Pure-Fermix freestanding Lean 4 M0-M3 type-checking kernel with hash-consed flat Arena, lean4export flat-stream parser, universe normalization, WHNF/def-eq, Prop proof irrelevance, inductive/recursor/quotient checking, read-only .olean parser/validator with stable C export ABI, and strict fail-closed error codes"
+description = "Pure-Fermix freestanding Lean 4 M0-M4 type-checking kernel with hash-consed flat Arena, lean4export flat-stream parser, universe normalization, WHNF/def-eq, Prop proof irrelevance, inductive/recursor/quotient checking, read-only .olean parser/validator/static-Arena decoder with stable C export ABI, and strict fail-closed error codes"
 
 [entrypoints]
 source = "fmx_lean4_kernel.fmx"

@@ -1,10 +1,10 @@
 module fmx_lean4_kernel;
 
-// Pure-Fermix, 100% freestanding, low-memory Lean 4 type-checking kernel (M0-M3).
+// Pure-Fermix, 100% freestanding, low-memory Lean 4 type-checking kernel (M0-M4).
 // Strict fail-closed semantics with zero C++ fallback, zero heap allocation,
 // zero extern "C", zero raw(FFI), zero raw(Mem), built-in lean4export flat
 // line-protocol parser, inductive/recursor/quotient checking, and read-only
-// .olean parser/validator with stable C export ABI.
+// .olean parser/validator/static-Arena decoder with stable C export ABI.
 
 // ---------------------------------------------------------------------------
 // Capacity constants (sized for low-memory LP64 and ILP32 / wasm32 hosts)
@@ -80,6 +80,11 @@ const ERR_OLEAN_BAD_HEADER: u32 = 19;
 const ERR_OLEAN_MISALIGNED: u32 = 20;
 const ERR_OLEAN_OOB_PTR: u32 = 21;
 const ERR_OLEAN_CORRUPT_OBJ: u32 = 22;
+
+// M4: Read-only .olean static-Arena decoder error codes
+const ERR_OLEAN_CYCLE: u32 = 23;
+const ERR_OLEAN_UNSUPPORTED_TAG: u32 = 24;
+const ERR_OLEAN_BUDGET_EXCEEDED: u32 = 25;
 
 // Stable versioned freestanding C / wasm32 export ABI (1.0.0)
 const L4K_ABI_VERSION: u32 = 0x00010000;
@@ -355,6 +360,12 @@ export "C" fn l4k_err_olean_misaligned() -> u32 { return ERR_OLEAN_MISALIGNED; }
 export "C" fn l4k_err_olean_oob_ptr() -> u32 { return ERR_OLEAN_OOB_PTR; }
 @no_recursion
 export "C" fn l4k_err_olean_corrupt_obj() -> u32 { return ERR_OLEAN_CORRUPT_OBJ; }
+@no_recursion
+export "C" fn l4k_err_olean_cycle() -> u32 { return ERR_OLEAN_CYCLE; }
+@no_recursion
+export "C" fn l4k_err_olean_unsupported_tag() -> u32 { return ERR_OLEAN_UNSUPPORTED_TAG; }
+@no_recursion
+export "C" fn l4k_err_olean_budget_exceeded() -> u32 { return ERR_OLEAN_BUDGET_EXCEEDED; }
 @no_recursion
 export "C" fn l4k_abi_version() -> u32 { return L4K_ABI_VERSION; }
 @no_recursion
@@ -5200,4 +5211,1978 @@ export "C" fn l4k_validate_olean_readonly(in buf: [u8]) -> u32 {
     }
 
     return ERR_OK;
+}
+
+// ---------------------------------------------------------------------------
+// M4: Zero-heap, zero-recursion .olean -> static Arena object decoder
+// Decodes Name, Level, Expr, and ConstantInfo from validated Lean 4 .olean
+// (v2 / v4) ModuleData buffers directly into LeanKernel's hash-consed Arena.
+// Strict fail-closed semantics: no recursion, no heap, no C++ fallback.
+// ---------------------------------------------------------------------------
+
+const OLEAN_NAME_STACK_CAP: usize = 64;
+const OLEAN_SEEN_CAP: usize = 128;
+const OLEAN_SEEN_MASK: usize = 127;
+const OLEAN_MAX_LIST_LEN: u32 = 128;
+const OLEAN_MAX_CONST_LVLS: usize = 32;
+
+const OLEAN_LVL_MEMO_CAP: usize = 256;
+const OLEAN_LVL_MEMO_MASK: usize = 255;
+const OLEAN_LVL_MAX_NODES: usize = 192;
+const OLEAN_LVL_STACK_CAP: usize = 128;
+
+const OLEAN_EXPR_MEMO_CAP: usize = 512;
+const OLEAN_EXPR_MEMO_MASK: usize = 511;
+const OLEAN_EXPR_MAX_NODES: usize = 384;
+const OLEAN_EXPR_STACK_CAP: usize = 128;
+
+pub frozen struct OleanDecodeReport {
+    pub err_code: u32,
+    pub version: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub decls_total: u32,
+    pub decls_decoded: u32,
+    pub names_decoded: u32,
+    pub levels_decoded: u32,
+    pub exprs_decoded: u32,
+    pub arena_bytes_used: u32,
+    pub failed_decl_idx: u32,
+}
+
+@no_recursion
+fn olean_read_ctor_hdr(
+    in buf: [u8],
+    off: u64,
+    total: u64,
+    inout out_cs_sz: u64,
+    inout out_other: u8,
+    inout out_tag: u8
+) -> u32 {
+    if total < 8 || off > total - 8 {
+        return ERR_OLEAN_OOB_PTR;
+    }
+    let o: usize = off as usize;
+    let rc: u32 = olean_read_u32_le(in buf, o);
+    let cs_sz: u64 = olean_read_u16_le(in buf, o + 4) as u64;
+    let other: u8 = buf[o + 6];
+    let tag: u8 = buf[o + 7];
+    if rc != 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    if tag > 243 {
+        return ERR_OLEAN_UNSUPPORTED_TAG;
+    }
+    if cs_sz < 8 || (cs_sz & 7) != 0 || cs_sz > total - off {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    if 8 + (other as u64) * 8 > cs_sz {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    out_cs_sz = cs_sz;
+    out_other = other;
+    out_tag = tag;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_read_small_nat(fptr: u64, inout out_val: u32) -> u32 {
+    if fptr == 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    if (fptr & 1) == 0 {
+        // Heap Nat (LeanMPZ / bignum) does not fit losslessly in u32 Arena slot
+        return ERR_OLEAN_UNSUPPORTED_TAG;
+    }
+    let val: u64 = fptr >> 1;
+    if val > 4294967295 {
+        return ERR_OLEAN_UNSUPPORTED_TAG;
+    }
+    out_val = val as u32;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_read_string_bounds(
+    in buf: [u8],
+    fptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_off: usize,
+    inout out_len: usize
+) -> u32 {
+    var soff_u32: u32 = 0;
+    var is_heap: u8 = 0;
+    let prc: u32 = olean_check_ptr(
+        fptr, base_addr, header_size, total, inout soff_u32, inout is_heap
+    );
+    if prc != ERR_OK {
+        return prc;
+    }
+    if is_heap != 1 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let off: u64 = soff_u32 as u64;
+    if total - off < 32 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let o: usize = off as usize;
+    let rc: u32 = olean_read_u32_le(in buf, o);
+    let tag: u8 = buf[o + 7];
+    if rc != 0 || tag != 249 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let m_size: u64 = olean_read_u64_le(in buf, o + 8);
+    let m_cap: u64 = olean_read_u64_le(in buf, o + 16);
+    if m_size < 1 || m_size > m_cap || m_cap > total - off - 32 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let slen_u64: u64 = m_size - 1;
+    if slen_u64 > (STR_BUF_CAP as u64) {
+        return ERR_ARENA_FULL;
+    }
+    if buf[o + 32 + (slen_u64 as usize)] != 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    out_off = o + 32;
+    out_len = slen_u64 as usize;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_read_array_bounds(
+    in buf: [u8],
+    fptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_data_off: usize,
+    inout out_len: u32
+) -> u32 {
+    var aoff_u32: u32 = 0;
+    var is_heap: u8 = 0;
+    let prc: u32 = olean_check_ptr(
+        fptr, base_addr, header_size, total, inout aoff_u32, inout is_heap
+    );
+    if prc != ERR_OK {
+        return prc;
+    }
+    if is_heap != 1 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let off: u64 = aoff_u32 as u64;
+    if total - off < 24 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let o: usize = off as usize;
+    let rc: u32 = olean_read_u32_le(in buf, o);
+    let tag: u8 = buf[o + 7];
+    if rc != 0 || (tag != 246 && tag != 247) {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let m_size: u64 = olean_read_u64_le(in buf, o + 8);
+    let m_cap: u64 = olean_read_u64_le(in buf, o + 16);
+    if m_size > m_cap {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    let avail_elems: u64 = (total - off - 24) / 8;
+    if m_cap > avail_elems || m_size > 4294967295 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    out_data_off = o + 24;
+    out_len = m_size as u32;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_seen_insert(
+    inout seen: [u32; 128],
+    inout count: usize,
+    off: u32
+) -> u32 {
+    let key: u32 = off + 1;
+    var slot: usize = (((off >> 3) ^ (off >> 11)) as usize) & OLEAN_SEEN_MASK;
+    var probes: usize = 0;
+    while probes < OLEAN_SEEN_CAP {
+        let cur: u32 = seen[slot];
+        if cur == key {
+            return ERR_OLEAN_CYCLE;
+        }
+        if cur == 0 {
+            if count >= 96 {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            seen[slot] = key;
+            count = count + 1;
+            return ERR_OK;
+        }
+        slot = (slot + 1) & OLEAN_SEEN_MASK;
+        probes = probes + 1;
+    }
+    return ERR_OLEAN_BUDGET_EXCEEDED;
+}
+
+@no_recursion
+fn olean_decode_name(
+    inout k: LeanKernel,
+    in buf: [u8],
+    root_ptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_name: NameId
+) -> u32 {
+    var st_off: [u32; 64] = @zeroed();
+    var seen: [u32; 128] = @zeroed();
+    var seen_count: usize = 0;
+    var sp: usize = 0;
+    var cur_ptr: u64 = root_ptr;
+    var cur_id: NameId = 0;
+
+    // Phase 1: walk parent links iteratively from leaf to root
+    var name_done: u8 = 0;
+    var walk_steps: usize = 0;
+    while walk_steps <= OLEAN_NAME_STACK_CAP {
+        walk_steps = walk_steps + 1;
+        if cur_ptr == 0 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        if (cur_ptr & 1) == 1 {
+            if cur_ptr != 1 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            cur_id = 0;
+            name_done = 1;
+            break;
+        }
+        var off_u32: u32 = 0;
+        var is_heap: u8 = 0;
+        let prc: u32 = olean_check_ptr(
+            cur_ptr, base_addr, header_size, total, inout off_u32, inout is_heap
+        );
+        if prc != ERR_OK {
+            return prc;
+        }
+        if is_heap != 1 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        let src: u32 = olean_seen_insert(inout seen, inout seen_count, off_u32);
+        if src != ERR_OK {
+            return src;
+        }
+        var cs_sz: u64 = 0;
+        var other: u8 = 0;
+        var tag: u8 = 0;
+        let hrc: u32 = olean_read_ctor_hdr(
+            in buf, off_u32 as u64, total, inout cs_sz, inout other, inout tag
+        );
+        if hrc != ERR_OK {
+            return hrc;
+        }
+        if tag == 0 {
+            if other != 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            cur_id = 0;
+            name_done = 1;
+            break;
+        }
+        if (tag != 1 && tag != 2) || other < 2 {
+            return ERR_OLEAN_UNSUPPORTED_TAG;
+        }
+        if sp >= OLEAN_NAME_STACK_CAP {
+            return ERR_OLEAN_BUDGET_EXCEEDED;
+        }
+        st_off[sp] = off_u32;
+        sp = sp + 1;
+        cur_ptr = olean_read_u64_le(in buf, (off_u32 as usize) + 8);
+    }
+    if name_done == 0 {
+        return ERR_OLEAN_BUDGET_EXCEEDED;
+    }
+
+    // Phase 2: intern segments from root to leaf into Arena
+    while sp > 0 {
+        sp = sp - 1;
+        let off: usize = st_off[sp] as usize;
+        let tag: u8 = buf[off + 7];
+        let seg_ptr: u64 = olean_read_u64_le(in buf, off + 16);
+        if tag == 1 {
+            var s_off: usize = 0;
+            var s_len: usize = 0;
+            let s_rc: u32 = olean_read_string_bounds(
+                in buf, seg_ptr, base_addr, header_size, total, inout s_off, inout s_len
+            );
+            if s_rc != ERR_OK {
+                return s_rc;
+            }
+            let nid: NameId = mk_name_str(inout k, cur_id, in buf, s_off, s_len);
+            if nid == INVALID_ID {
+                return k.last_err;
+            }
+            cur_id = nid;
+        } else {
+            var nval: u32 = 0;
+            let n_rc: u32 = olean_read_small_nat(seg_ptr, inout nval);
+            if n_rc != ERR_OK {
+                return n_rc;
+            }
+            let nid: NameId = mk_name_num(inout k, cur_id, nval);
+            if nid == INVALID_ID {
+                return k.last_err;
+            }
+            cur_id = nid;
+        }
+    }
+
+    out_name = cur_id;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_lvl_memo_find(
+    in keys: [u32; 256],
+    in states: [u8; 256],
+    off: u32,
+    inout out_slot: usize
+) -> u8 {
+    let key: u32 = off + 1;
+    var slot: usize = (((off >> 3) ^ (off >> 11)) as usize) & OLEAN_LVL_MEMO_MASK;
+    var probes: usize = 0;
+    while probes < OLEAN_LVL_MEMO_CAP {
+        let st: u8 = states[slot];
+        if st == 0 {
+            out_slot = slot;
+            return 0;
+        }
+        if keys[slot] == key {
+            out_slot = slot;
+            return st;
+        }
+        slot = (slot + 1) & OLEAN_LVL_MEMO_MASK;
+        probes = probes + 1;
+    }
+    return 3;
+}
+
+@no_recursion
+fn olean_decode_level(
+    inout k: LeanKernel,
+    in buf: [u8],
+    root_ptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_lvl: LevelId
+) -> u32 {
+    if root_ptr == 0 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+    if (root_ptr & 1) == 1 {
+        if root_ptr != 1 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        out_lvl = 0;
+        return ERR_OK;
+    }
+    var root_off: u32 = 0;
+    var root_is_heap: u8 = 0;
+    let rprc: u32 = olean_check_ptr(
+        root_ptr, base_addr, header_size, total, inout root_off, inout root_is_heap
+    );
+    if rprc != ERR_OK {
+        return rprc;
+    }
+    if root_is_heap != 1 {
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+
+    var memo_key: [u32; 256] = @zeroed();
+    var memo_val: [u32; 256] = @zeroed();
+    var memo_st: [u8; 256] = @zeroed();
+    var memo_count: usize = 0;
+
+    var st_off: [u32; 128] = @zeroed();
+    var st_phase: [u8; 128] = @zeroed();
+    var st_kind: [u8; 128] = @zeroed();
+    var st_r0: [u32; 128] = @zeroed();
+    var st_r1: [u32; 128] = @zeroed();
+    var sp: usize = 0;
+
+    st_off[0] = root_off;
+    st_phase[0] = 0;
+    sp = 1;
+
+    var final_lvl: LevelId = 0;
+
+    while sp > 0 {
+        let top: usize = sp - 1;
+        let off: u32 = st_off[top];
+        let ph: u8 = st_phase[top];
+
+        if ph == 0 {
+            var mslot: usize = 0;
+            let mst: u8 = olean_lvl_memo_find(in memo_key, in memo_st, off, inout mslot);
+            if mst == 3 {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            if mst == 1 {
+                return ERR_OLEAN_CYCLE;
+            }
+            if mst == 2 {
+                let cached: LevelId = memo_val[mslot];
+                sp = sp - 1;
+                if sp > 0 {
+                    let ptop: usize = sp - 1;
+                    if st_phase[ptop] == 1 {
+                        st_r0[ptop] = cached;
+                        st_phase[ptop] = 2;
+                    } else if st_phase[ptop] == 3 {
+                        st_r1[ptop] = cached;
+                        st_phase[ptop] = 4;
+                    } else {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                } else {
+                    final_lvl = cached;
+                }
+                continue;
+            }
+            if memo_count >= OLEAN_LVL_MAX_NODES {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            memo_key[mslot] = off + 1;
+            memo_st[mslot] = 1;
+            memo_count = memo_count + 1;
+
+            var cs_sz: u64 = 0;
+            var other: u8 = 0;
+            var tag: u8 = 0;
+            let hrc: u32 = olean_read_ctor_hdr(
+                in buf, off as u64, total, inout cs_sz, inout other, inout tag
+            );
+            if hrc != ERR_OK {
+                return hrc;
+            }
+            st_kind[top] = tag;
+
+            if tag == 0 {
+                if other != 0 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                memo_val[mslot] = 0;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                if sp > 0 {
+                    let ptop: usize = sp - 1;
+                    if st_phase[ptop] == 1 {
+                        st_r0[ptop] = 0;
+                        st_phase[ptop] = 2;
+                    } else if st_phase[ptop] == 3 {
+                        st_r1[ptop] = 0;
+                        st_phase[ptop] = 4;
+                    } else {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                } else {
+                    final_lvl = 0;
+                }
+                continue;
+            }
+            if tag == 4 {
+                if other < 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                let nptr: u64 = olean_read_u64_le(in buf, (off as usize) + 8);
+                var pname: NameId = 0;
+                let nrc: u32 = olean_decode_name(
+                    inout k, in buf, nptr, base_addr, header_size, total, inout pname
+                );
+                if nrc != ERR_OK {
+                    return nrc;
+                }
+                let lid: LevelId = mk_level(inout k, LK_PARAM, pname, 0);
+                if lid == INVALID_ID {
+                    return k.last_err;
+                }
+                memo_val[mslot] = lid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                if sp > 0 {
+                    let ptop: usize = sp - 1;
+                    if st_phase[ptop] == 1 {
+                        st_r0[ptop] = lid;
+                        st_phase[ptop] = 2;
+                    } else if st_phase[ptop] == 3 {
+                        st_r1[ptop] = lid;
+                        st_phase[ptop] = 4;
+                    } else {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                } else {
+                    final_lvl = lid;
+                }
+                continue;
+            }
+            if tag == 1 || tag == 2 || tag == 3 {
+                var need_other: u8 = 2;
+                if tag == 1 {
+                    need_other = 1;
+                }
+                if other < need_other {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                let cptr: u64 = olean_read_u64_le(in buf, (off as usize) + 8);
+                if cptr == 0 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                if (cptr & 1) == 1 {
+                    if cptr != 1 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    st_r0[top] = 0;
+                    st_phase[top] = 2;
+                    continue;
+                }
+                var coff: u32 = 0;
+                var cis_heap: u8 = 0;
+                let cprc: u32 = olean_check_ptr(
+                    cptr, base_addr, header_size, total, inout coff, inout cis_heap
+                );
+                if cprc != ERR_OK {
+                    return cprc;
+                }
+                var cslot: usize = 0;
+                let cst: u8 = olean_lvl_memo_find(in memo_key, in memo_st, coff, inout cslot);
+                if cst == 3 {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                if cst == 1 {
+                    return ERR_OLEAN_CYCLE;
+                }
+                if cst == 2 {
+                    st_r0[top] = memo_val[cslot];
+                    st_phase[top] = 2;
+                    continue;
+                }
+                if sp >= OLEAN_LVL_STACK_CAP {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                st_phase[top] = 1;
+                st_off[sp] = coff;
+                st_phase[sp] = 0;
+                sp = sp + 1;
+                continue;
+            }
+            // Level.mvar (5) and unknown tags fail closed
+            return ERR_OLEAN_UNSUPPORTED_TAG;
+        }
+
+        let tag: u8 = st_kind[top];
+        if ph == 2 {
+            if tag == 1 {
+                let lid: LevelId = mk_level(inout k, LK_SUCC, st_r0[top], 0);
+                if lid == INVALID_ID {
+                    return k.last_err;
+                }
+                var mslot: usize = 0;
+                let _: u8 = olean_lvl_memo_find(in memo_key, in memo_st, off, inout mslot);
+                memo_val[mslot] = lid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                if sp > 0 {
+                    let ptop: usize = sp - 1;
+                    if st_phase[ptop] == 1 {
+                        st_r0[ptop] = lid;
+                        st_phase[ptop] = 2;
+                    } else if st_phase[ptop] == 3 {
+                        st_r1[ptop] = lid;
+                        st_phase[ptop] = 4;
+                    } else {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                } else {
+                    final_lvl = lid;
+                }
+                continue;
+            }
+            // max (2) / imax (3): resolve child 1
+            let cptr: u64 = olean_read_u64_le(in buf, (off as usize) + 16);
+            if cptr == 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            if (cptr & 1) == 1 {
+                if cptr != 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                st_r1[top] = 0;
+                st_phase[top] = 4;
+                continue;
+            }
+            var coff: u32 = 0;
+            var cis_heap: u8 = 0;
+            let cprc: u32 = olean_check_ptr(
+                cptr, base_addr, header_size, total, inout coff, inout cis_heap
+            );
+            if cprc != ERR_OK {
+                return cprc;
+            }
+            var cslot: usize = 0;
+            let cst: u8 = olean_lvl_memo_find(in memo_key, in memo_st, coff, inout cslot);
+            if cst == 3 {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            if cst == 1 {
+                return ERR_OLEAN_CYCLE;
+            }
+            if cst == 2 {
+                st_r1[top] = memo_val[cslot];
+                st_phase[top] = 4;
+                continue;
+            }
+            if sp >= OLEAN_LVL_STACK_CAP {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            st_phase[top] = 3;
+            st_off[sp] = coff;
+            st_phase[sp] = 0;
+            sp = sp + 1;
+            continue;
+        }
+
+        if ph == 4 {
+            var lkind: u8 = LK_IMAX;
+            if tag == 2 {
+                lkind = LK_MAX;
+            }
+            let lid: LevelId = mk_level(inout k, lkind, st_r0[top], st_r1[top]);
+            if lid == INVALID_ID {
+                return k.last_err;
+            }
+            var mslot: usize = 0;
+            let _: u8 = olean_lvl_memo_find(in memo_key, in memo_st, off, inout mslot);
+            memo_val[mslot] = lid;
+            memo_st[mslot] = 2;
+            sp = sp - 1;
+            if sp > 0 {
+                let ptop: usize = sp - 1;
+                if st_phase[ptop] == 1 {
+                    st_r0[ptop] = lid;
+                    st_phase[ptop] = 2;
+                } else if st_phase[ptop] == 3 {
+                    st_r1[ptop] = lid;
+                    st_phase[ptop] = 4;
+                } else {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+            } else {
+                final_lvl = lid;
+            }
+            continue;
+        }
+
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+
+    out_lvl = final_lvl;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_decode_name_list(
+    inout k: LeanKernel,
+    in buf: [u8],
+    list_ptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    check_dup: u8,
+    append_params: u8,
+    inout out_off: u32,
+    inout out_len: u32
+) -> u32 {
+    var seen: [u32; 128] = @zeroed();
+    var seen_count: usize = 0;
+    let poff: u32 = k.param_list_len;
+    var count: u32 = 0;
+    var cur: u64 = list_ptr;
+    var list_done: u8 = 0;
+    var lsteps: u32 = 0;
+
+    while lsteps <= OLEAN_MAX_LIST_LEN {
+        lsteps = lsteps + 1;
+        if cur == 0 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        if (cur & 1) == 1 {
+            if cur != 1 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            list_done = 1;
+            break;
+        }
+        var loff: u32 = 0;
+        var is_heap: u8 = 0;
+        let prc: u32 = olean_check_ptr(
+            cur, base_addr, header_size, total, inout loff, inout is_heap
+        );
+        if prc != ERR_OK {
+            return prc;
+        }
+        let src: u32 = olean_seen_insert(inout seen, inout seen_count, loff);
+        if src != ERR_OK {
+            return src;
+        }
+        var cs_sz: u64 = 0;
+        var other: u8 = 0;
+        var tag: u8 = 0;
+        let hrc: u32 = olean_read_ctor_hdr(
+            in buf, loff as u64, total, inout cs_sz, inout other, inout tag
+        );
+        if hrc != ERR_OK {
+            return hrc;
+        }
+        if tag == 0 {
+            if other != 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            list_done = 1;
+            break;
+        }
+        if tag != 1 || other < 2 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        if count >= OLEAN_MAX_LIST_LEN {
+            return ERR_OLEAN_BUDGET_EXCEEDED;
+        }
+        let hd_ptr: u64 = olean_read_u64_le(in buf, (loff as usize) + 8);
+        var nid: NameId = 0;
+        let nrc: u32 = olean_decode_name(
+            inout k, in buf, hd_ptr, base_addr, header_size, total, inout nid
+        );
+        if nrc != ERR_OK {
+            return nrc;
+        }
+        if append_params == 1 {
+            if check_dup == 1 {
+                var di: u32 = 0;
+                while di < count {
+                    if k.param_list[(poff + di) as usize] == nid {
+                        return ERR_DUP_UNIV_PARAM;
+                    }
+                    di = di + 1;
+                }
+            }
+            if (k.param_list_len as usize) >= PARAM_LIST_CAP {
+                return ERR_ARENA_FULL;
+            }
+            k.param_list[k.param_list_len as usize] = nid;
+            k.param_list_len = k.param_list_len + 1;
+        }
+        count = count + 1;
+        cur = olean_read_u64_le(in buf, (loff as usize) + 16);
+    }
+    if list_done == 0 {
+        return ERR_OLEAN_BUDGET_EXCEEDED;
+    }
+
+    out_off = poff;
+    out_len = count;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_decode_level_list(
+    inout k: LeanKernel,
+    in buf: [u8],
+    list_ptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_off: u32,
+    inout out_len: u32
+) -> u32 {
+    var tmp: [u32; 32] = @zeroed();
+    var seen: [u32; 128] = @zeroed();
+    var seen_count: usize = 0;
+    var count: usize = 0;
+    var cur: u64 = list_ptr;
+    var list_done: u8 = 0;
+    var lsteps: usize = 0;
+
+    while lsteps <= OLEAN_MAX_CONST_LVLS {
+        lsteps = lsteps + 1;
+        if cur == 0 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        if (cur & 1) == 1 {
+            if cur != 1 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            list_done = 1;
+            break;
+        }
+        var loff: u32 = 0;
+        var is_heap: u8 = 0;
+        let prc: u32 = olean_check_ptr(
+            cur, base_addr, header_size, total, inout loff, inout is_heap
+        );
+        if prc != ERR_OK {
+            return prc;
+        }
+        let src: u32 = olean_seen_insert(inout seen, inout seen_count, loff);
+        if src != ERR_OK {
+            return src;
+        }
+        var cs_sz: u64 = 0;
+        var other: u8 = 0;
+        var tag: u8 = 0;
+        let hrc: u32 = olean_read_ctor_hdr(
+            in buf, loff as u64, total, inout cs_sz, inout other, inout tag
+        );
+        if hrc != ERR_OK {
+            return hrc;
+        }
+        if tag == 0 {
+            if other != 0 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            list_done = 1;
+            break;
+        }
+        if tag != 1 || other < 2 {
+            return ERR_OLEAN_CORRUPT_OBJ;
+        }
+        if count >= OLEAN_MAX_CONST_LVLS {
+            return ERR_OLEAN_BUDGET_EXCEEDED;
+        }
+        let hd_ptr: u64 = olean_read_u64_le(in buf, (loff as usize) + 8);
+        var lid: LevelId = 0;
+        let lrc: u32 = olean_decode_level(
+            inout k, in buf, hd_ptr, base_addr, header_size, total, inout lid
+        );
+        if lrc != ERR_OK {
+            return lrc;
+        }
+        tmp[count] = lid;
+        count = count + 1;
+        cur = olean_read_u64_le(in buf, (loff as usize) + 16);
+    }
+    if list_done == 0 {
+        return ERR_OLEAN_BUDGET_EXCEEDED;
+    }
+
+    if count == 0 {
+        out_off = 0;
+        out_len = 0;
+        return ERR_OK;
+    }
+
+    let c_u32: u32 = count as u32;
+    // Reuse an existing identical slice in k.lvl_list to preserve hash-consing
+    var scan: u32 = 0;
+    while scan + c_u32 <= k.lvl_list_len {
+        var matched: bool = true;
+        var j: u32 = 0;
+        while j < c_u32 {
+            if k.lvl_list[(scan + j) as usize] != tmp[j as usize] {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if matched {
+            out_off = scan;
+            out_len = c_u32;
+            return ERR_OK;
+        }
+        scan = scan + 1;
+    }
+
+    if c_u32 > (LEVEL_LIST_CAP as u32) - k.lvl_list_len {
+        return ERR_ARENA_FULL;
+    }
+    let off: u32 = k.lvl_list_len;
+    var i: usize = 0;
+    while i < count {
+        k.lvl_list[(off as usize) + i] = tmp[i];
+        i = i + 1;
+    }
+    k.lvl_list_len = k.lvl_list_len + c_u32;
+    out_off = off;
+    out_len = c_u32;
+    return ERR_OK;
+}
+
+@no_recursion
+fn olean_expr_memo_find(
+    in keys: [u32; 512],
+    in states: [u8; 512],
+    off: u32,
+    inout out_slot: usize
+) -> u8 {
+    let key: u32 = off + 1;
+    var slot: usize = (((off >> 3) ^ (off >> 12)) as usize) & OLEAN_EXPR_MEMO_MASK;
+    var probes: usize = 0;
+    while probes < OLEAN_EXPR_MEMO_CAP {
+        let st: u8 = states[slot];
+        if st == 0 {
+            out_slot = slot;
+            return 0;
+        }
+        if keys[slot] == key {
+            out_slot = slot;
+            return st;
+        }
+        slot = (slot + 1) & OLEAN_EXPR_MEMO_MASK;
+        probes = probes + 1;
+    }
+    return 3;
+}
+
+@no_recursion
+fn olean_deliver_expr_result(
+    inout st_phase: [u8; 128],
+    inout st_r0: [u32; 128],
+    inout st_r1: [u32; 128],
+    inout st_r2: [u32; 128],
+    sp_after_pop: usize,
+    res: ExprId,
+    inout final_expr: ExprId
+) -> u32 {
+    if sp_after_pop == 0 {
+        final_expr = res;
+        return ERR_OK;
+    }
+    let ptop: usize = sp_after_pop - 1;
+    let pph: u8 = st_phase[ptop];
+    if pph == 1 {
+        st_r0[ptop] = res;
+        st_phase[ptop] = 2;
+        return ERR_OK;
+    }
+    if pph == 3 {
+        st_r1[ptop] = res;
+        st_phase[ptop] = 4;
+        return ERR_OK;
+    }
+    if pph == 5 {
+        st_r2[ptop] = res;
+        st_phase[ptop] = 6;
+        return ERR_OK;
+    }
+    return ERR_OLEAN_CORRUPT_OBJ;
+}
+
+@no_recursion
+fn olean_decode_expr(
+    inout k: LeanKernel,
+    in buf: [u8],
+    root_ptr: u64,
+    base_addr: u64,
+    header_size: u64,
+    total: u64,
+    inout out_expr: ExprId
+) -> u32 {
+    var root_off: u32 = 0;
+    var root_is_heap: u8 = 0;
+    let rprc: u32 = olean_check_ptr(
+        root_ptr, base_addr, header_size, total, inout root_off, inout root_is_heap
+    );
+    if rprc != ERR_OK {
+        return rprc;
+    }
+    if root_ptr == 0 || root_is_heap != 1 {
+        // Expr is never a tagged scalar or NULL in Lean 4
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+
+    var memo_key: [u32; 512] = @zeroed();
+    var memo_val: [u32; 512] = @zeroed();
+    var memo_st: [u8; 512] = @zeroed();
+    var memo_count: usize = 0;
+
+    var st_off: [u32; 128] = @zeroed();
+    var st_phase: [u8; 128] = @zeroed();
+    var st_kind: [u8; 128] = @zeroed();
+    var st_bi: [u8; 128] = @zeroed();
+    var st_r0: [u32; 128] = @zeroed();
+    var st_r1: [u32; 128] = @zeroed();
+    var st_r2: [u32; 128] = @zeroed();
+    var st_r3: [u32; 128] = @zeroed();
+    var sp: usize = 0;
+
+    st_off[0] = root_off;
+    st_phase[0] = 0;
+    sp = 1;
+
+    var final_expr: ExprId = 0;
+
+    while sp > 0 {
+        let top: usize = sp - 1;
+        let off: u32 = st_off[top];
+        let ph: u8 = st_phase[top];
+
+        if ph == 0 {
+            var mslot: usize = 0;
+            let mst: u8 = olean_expr_memo_find(in memo_key, in memo_st, off, inout mslot);
+            if mst == 3 {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            if mst == 1 {
+                return ERR_OLEAN_CYCLE;
+            }
+            if mst == 2 {
+                let cached: ExprId = memo_val[mslot];
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, cached, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            if memo_count >= OLEAN_EXPR_MAX_NODES {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            memo_key[mslot] = off + 1;
+            memo_st[mslot] = 1;
+            memo_count = memo_count + 1;
+
+            var cs_sz: u64 = 0;
+            var other: u8 = 0;
+            var tag: u8 = 0;
+            let hrc: u32 = olean_read_ctor_hdr(
+                in buf, off as u64, total, inout cs_sz, inout other, inout tag
+            );
+            if hrc != ERR_OK {
+                return hrc;
+            }
+            st_kind[top] = tag;
+            let o: usize = off as usize;
+
+            if tag == 0 {
+                // Expr.bvar idx
+                if other < 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var bidx: u32 = 0;
+                let brc: u32 = olean_read_small_nat(
+                    olean_read_u64_le(in buf, o + 8), inout bidx
+                );
+                if brc != ERR_OK {
+                    return brc;
+                }
+                let eid: ExprId = mk_bvar(inout k, bidx);
+                if eid == INVALID_ID {
+                    return k.last_err;
+                }
+                memo_val[mslot] = eid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, eid, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            if tag == 1 || tag == 2 {
+                // Expr.fvar / Expr.mvar are invalid in closed .olean kernel declarations
+                return ERR_OLEAN_UNSUPPORTED_TAG;
+            }
+            if tag == 3 {
+                // Expr.sort u (direct mk_expr to keep decoder 100% non-recursive)
+                if other < 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var lid: LevelId = 0;
+                let lrc: u32 = olean_decode_level(
+                    inout k, in buf, olean_read_u64_le(in buf, o + 8),
+                    base_addr, header_size, total, inout lid
+                );
+                if lrc != ERR_OK {
+                    return lrc;
+                }
+                let eid: ExprId = mk_expr(inout k, EK_SORT, 0, lid, 0, 0, 0);
+                if eid == INVALID_ID {
+                    return k.last_err;
+                }
+                memo_val[mslot] = eid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, eid, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            if tag == 4 {
+                // Expr.const name levels
+                if other < 2 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var cname: NameId = 0;
+                let nrc: u32 = olean_decode_name(
+                    inout k, in buf, olean_read_u64_le(in buf, o + 8),
+                    base_addr, header_size, total, inout cname
+                );
+                if nrc != ERR_OK {
+                    return nrc;
+                }
+                var loff: u32 = 0;
+                var llen: u32 = 0;
+                let llrc: u32 = olean_decode_level_list(
+                    inout k, in buf, olean_read_u64_le(in buf, o + 16),
+                    base_addr, header_size, total, inout loff, inout llen
+                );
+                if llrc != ERR_OK {
+                    return llrc;
+                }
+                let eid: ExprId = mk_const(inout k, cname, loff, llen);
+                if eid == INVALID_ID {
+                    return k.last_err;
+                }
+                memo_val[mslot] = eid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, eid, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            if tag == 9 {
+                // Expr.lit (natVal=0, strVal=1)
+                if other < 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                let lit_ptr: u64 = olean_read_u64_le(in buf, o + 8);
+                var l_off: u32 = 0;
+                var l_heap: u8 = 0;
+                let lprc: u32 = olean_check_ptr(
+                    lit_ptr, base_addr, header_size, total, inout l_off, inout l_heap
+                );
+                if lprc != ERR_OK {
+                    return lprc;
+                }
+                if lit_ptr == 0 || l_heap != 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var l_cs: u64 = 0;
+                var l_other: u8 = 0;
+                var l_tag: u8 = 0;
+                let lhrc: u32 = olean_read_ctor_hdr(
+                    in buf, l_off as u64, total, inout l_cs, inout l_other, inout l_tag
+                );
+                if lhrc != ERR_OK {
+                    return lhrc;
+                }
+                if l_other < 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var eid: ExprId = INVALID_ID;
+                let lval_ptr: u64 = olean_read_u64_le(in buf, (l_off as usize) + 8);
+                if l_tag == 0 {
+                    var nval: u32 = 0;
+                    let nrc: u32 = olean_read_small_nat(lval_ptr, inout nval);
+                    if nrc != ERR_OK {
+                        return nrc;
+                    }
+                    eid = mk_lit_nat(inout k, nval);
+                    if eid == INVALID_ID {
+                        return k.last_err;
+                    }
+                } else if l_tag == 1 {
+                    var s_off: usize = 0;
+                    var s_len: usize = 0;
+                    let src: u32 = olean_read_string_bounds(
+                        in buf, lval_ptr, base_addr, header_size, total, inout s_off, inout s_len
+                    );
+                    if src != ERR_OK {
+                        return src;
+                    }
+                    if s_len > STR_BUF_CAP - (k.str_len as usize) {
+                        return ERR_ARENA_FULL;
+                    }
+                    let dst_off: usize = k.str_len as usize;
+                    var si: usize = 0;
+                    while si < s_len {
+                        k.str_buf[dst_off + si] = buf[s_off + si];
+                        si = si + 1;
+                    }
+                    k.str_len = k.str_len + (s_len as u32);
+                    eid = mk_lit_str(inout k, dst_off as u32, s_len as u32);
+                    if eid == INVALID_ID {
+                        return k.last_err;
+                    }
+                } else {
+                    return ERR_OLEAN_UNSUPPORTED_TAG;
+                }
+                memo_val[mslot] = eid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, eid, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            if tag == 5 || tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 {
+                var child_ptr: u64 = 0;
+                if tag == 5 {
+                    if other < 2 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    child_ptr = olean_read_u64_le(in buf, o + 8);
+                } else if tag == 6 || tag == 7 {
+                    // lam / forallE: 3 obj ptrs + 8B data + 1B BinderInfo at offset 40
+                    if other != 3 || cs_sz < 41 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    let bi: u8 = buf[o + 40];
+                    if bi > 3 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    st_bi[top] = bi;
+                    var bname: NameId = 0;
+                    let nrc: u32 = olean_decode_name(
+                        inout k, in buf, olean_read_u64_le(in buf, o + 8),
+                        base_addr, header_size, total, inout bname
+                    );
+                    if nrc != ERR_OK {
+                        return nrc;
+                    }
+                    st_r3[top] = bname;
+                    child_ptr = olean_read_u64_le(in buf, o + 16);
+                } else if tag == 8 {
+                    if other < 4 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    var lname: NameId = 0;
+                    let nrc: u32 = olean_decode_name(
+                        inout k, in buf, olean_read_u64_le(in buf, o + 8),
+                        base_addr, header_size, total, inout lname
+                    );
+                    if nrc != ERR_OK {
+                        return nrc;
+                    }
+                    st_r3[top] = lname;
+                    child_ptr = olean_read_u64_le(in buf, o + 16);
+                } else if tag == 10 {
+                    // mdata: validate KVMap pointer is non-null aligned/scalar, unwrap inner Expr
+                    if other < 2 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    let kv_ptr: u64 = olean_read_u64_le(in buf, o + 8);
+                    if kv_ptr == 0 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    var kv_off: u32 = 0;
+                    var kv_heap: u8 = 0;
+                    let kvrc: u32 = olean_check_ptr(
+                        kv_ptr, base_addr, header_size, total, inout kv_off, inout kv_heap
+                    );
+                    if kvrc != ERR_OK {
+                        return kvrc;
+                    }
+                    child_ptr = olean_read_u64_le(in buf, o + 16);
+                } else {
+                    // proj (11): typeName, idx, structExpr
+                    if other < 3 {
+                        return ERR_OLEAN_CORRUPT_OBJ;
+                    }
+                    var tname: NameId = 0;
+                    let nrc: u32 = olean_decode_name(
+                        inout k, in buf, olean_read_u64_le(in buf, o + 8),
+                        base_addr, header_size, total, inout tname
+                    );
+                    if nrc != ERR_OK {
+                        return nrc;
+                    }
+                    var pidx: u32 = 0;
+                    let irc: u32 = olean_read_small_nat(
+                        olean_read_u64_le(in buf, o + 16), inout pidx
+                    );
+                    if irc != ERR_OK {
+                        return irc;
+                    }
+                    st_r3[top] = tname;
+                    st_r2[top] = pidx;
+                    child_ptr = olean_read_u64_le(in buf, o + 24);
+                }
+
+                var coff: u32 = 0;
+                var cis_heap: u8 = 0;
+                let cprc: u32 = olean_check_ptr(
+                    child_ptr, base_addr, header_size, total, inout coff, inout cis_heap
+                );
+                if cprc != ERR_OK {
+                    return cprc;
+                }
+                if child_ptr == 0 || cis_heap != 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var cslot: usize = 0;
+                let cst: u8 = olean_expr_memo_find(in memo_key, in memo_st, coff, inout cslot);
+                if cst == 3 {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                if cst == 1 {
+                    return ERR_OLEAN_CYCLE;
+                }
+                if cst == 2 {
+                    st_r0[top] = memo_val[cslot];
+                    st_phase[top] = 2;
+                    continue;
+                }
+                if sp >= OLEAN_EXPR_STACK_CAP {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                st_phase[top] = 1;
+                st_off[sp] = coff;
+                st_phase[sp] = 0;
+                sp = sp + 1;
+                continue;
+            }
+            return ERR_OLEAN_UNSUPPORTED_TAG;
+        }
+
+        let tag: u8 = st_kind[top];
+        let o: usize = off as usize;
+
+        if ph == 2 {
+            if tag == 10 || tag == 11 {
+                var eid: ExprId = INVALID_ID;
+                if tag == 10 {
+                    eid = st_r0[top];
+                } else {
+                    eid = mk_proj(inout k, st_r3[top], st_r2[top], st_r0[top]);
+                    if eid == INVALID_ID {
+                        return k.last_err;
+                    }
+                }
+                var mslot: usize = 0;
+                let _: u8 = olean_expr_memo_find(in memo_key, in memo_st, off, inout mslot);
+                memo_val[mslot] = eid;
+                memo_st[mslot] = 2;
+                sp = sp - 1;
+                let drc: u32 = olean_deliver_expr_result(
+                    inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                    sp, eid, inout final_expr
+                );
+                if drc != ERR_OK {
+                    return drc;
+                }
+                continue;
+            }
+            // app (5): arg=f[1]; lam/forall (6/7): body=f[2]; letE (8): val=f[2]
+            var f_off: usize = o + 24;
+            if tag == 5 {
+                f_off = o + 16;
+            }
+            let cptr: u64 = olean_read_u64_le(in buf, f_off);
+            var coff: u32 = 0;
+            var cis_heap: u8 = 0;
+            let cprc: u32 = olean_check_ptr(
+                cptr, base_addr, header_size, total, inout coff, inout cis_heap
+            );
+            if cprc != ERR_OK {
+                return cprc;
+            }
+            if cptr == 0 || cis_heap != 1 {
+                return ERR_OLEAN_CORRUPT_OBJ;
+            }
+            var cslot: usize = 0;
+            let cst: u8 = olean_expr_memo_find(in memo_key, in memo_st, coff, inout cslot);
+            if cst == 3 {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            if cst == 1 {
+                return ERR_OLEAN_CYCLE;
+            }
+            if cst == 2 {
+                st_r1[top] = memo_val[cslot];
+                st_phase[top] = 4;
+                continue;
+            }
+            if sp >= OLEAN_EXPR_STACK_CAP {
+                return ERR_OLEAN_BUDGET_EXCEEDED;
+            }
+            st_phase[top] = 3;
+            st_off[sp] = coff;
+            st_phase[sp] = 0;
+            sp = sp + 1;
+            continue;
+        }
+
+        if ph == 4 {
+            if tag == 8 {
+                // letE body=f[3]
+                let cptr: u64 = olean_read_u64_le(in buf, o + 32);
+                var coff: u32 = 0;
+                var cis_heap: u8 = 0;
+                let cprc: u32 = olean_check_ptr(
+                    cptr, base_addr, header_size, total, inout coff, inout cis_heap
+                );
+                if cprc != ERR_OK {
+                    return cprc;
+                }
+                if cptr == 0 || cis_heap != 1 {
+                    return ERR_OLEAN_CORRUPT_OBJ;
+                }
+                var cslot: usize = 0;
+                let cst: u8 = olean_expr_memo_find(in memo_key, in memo_st, coff, inout cslot);
+                if cst == 3 {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                if cst == 1 {
+                    return ERR_OLEAN_CYCLE;
+                }
+                if cst == 2 {
+                    st_r2[top] = memo_val[cslot];
+                    st_phase[top] = 6;
+                    continue;
+                }
+                if sp >= OLEAN_EXPR_STACK_CAP {
+                    return ERR_OLEAN_BUDGET_EXCEEDED;
+                }
+                st_phase[top] = 5;
+                st_off[sp] = coff;
+                st_phase[sp] = 0;
+                sp = sp + 1;
+                continue;
+            }
+            var eid: ExprId = INVALID_ID;
+            if tag == 5 {
+                eid = mk_app(inout k, st_r0[top], st_r1[top]);
+            } else if tag == 6 {
+                eid = mk_lam(inout k, st_bi[top], st_r3[top], st_r0[top], st_r1[top]);
+            } else {
+                eid = mk_forall(inout k, st_bi[top], st_r3[top], st_r0[top], st_r1[top]);
+            }
+            if eid == INVALID_ID {
+                return k.last_err;
+            }
+            var mslot: usize = 0;
+            let _: u8 = olean_expr_memo_find(in memo_key, in memo_st, off, inout mslot);
+            memo_val[mslot] = eid;
+            memo_st[mslot] = 2;
+            sp = sp - 1;
+            let drc: u32 = olean_deliver_expr_result(
+                inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                sp, eid, inout final_expr
+            );
+            if drc != ERR_OK {
+                return drc;
+            }
+            continue;
+        }
+
+        if ph == 6 {
+            let eid: ExprId = mk_let(inout k, st_r3[top], st_r0[top], st_r1[top], st_r2[top]);
+            if eid == INVALID_ID {
+                return k.last_err;
+            }
+            var mslot: usize = 0;
+            let _: u8 = olean_expr_memo_find(in memo_key, in memo_st, off, inout mslot);
+            memo_val[mslot] = eid;
+            memo_st[mslot] = 2;
+            sp = sp - 1;
+            let drc: u32 = olean_deliver_expr_result(
+                inout st_phase, inout st_r0, inout st_r1, inout st_r2,
+                sp, eid, inout final_expr
+            );
+            if drc != ERR_OK {
+                return drc;
+            }
+            continue;
+        }
+
+        return ERR_OLEAN_CORRUPT_OBJ;
+    }
+
+    out_expr = final_expr;
+    return ERR_OK;
+}
+
+@no_recursion
+fn make_olean_decode_report(
+    in k: LeanKernel,
+    err_code: u32,
+    ver: u8,
+    decls_total: u32,
+    decls_decoded: u32,
+    names_before: u32,
+    lvls_before: u32,
+    exprs_before: u32,
+    failed_idx: u32
+) -> OleanDecodeReport {
+    var r: OleanDecodeReport = @zeroed();
+    r.err_code = err_code;
+    r.version = ver;
+    r.decls_total = decls_total;
+    r.decls_decoded = decls_decoded;
+    r.names_decoded = k.name_count - names_before;
+    r.levels_decoded = k.lvl_count - lvls_before;
+    r.exprs_decoded = k.expr_count - exprs_before;
+    r.arena_bytes_used = l4k_arena_bytes_used(in k);
+    r.failed_decl_idx = failed_idx;
+    return r;
+}
+
+@no_recursion
+export "C" fn l4k_decode_olean_to_arena(
+    inout k: LeanKernel,
+    in buf: [u8],
+    max_decls: u32
+) -> OleanDecodeReport {
+    l4k_init(inout k);
+    let names_before: u32 = k.name_count;
+    let lvls_before: u32 = k.lvl_count;
+    let exprs_before: u32 = k.expr_count;
+
+    let vrc: u32 = l4k_validate_olean_readonly(in buf);
+    if vrc != ERR_OK {
+        k.last_err = vrc;
+        return make_olean_decode_report(
+            in k, vrc, 0, 0, 0, names_before, lvls_before, exprs_before, INVALID_ID
+        );
+    }
+
+    let h: OleanHeader = l4k_parse_olean_header(in buf);
+    if h.err_code != ERR_OK {
+        k.last_err = h.err_code;
+        return make_olean_decode_report(
+            in k, h.err_code, h.version, 0, 0,
+            names_before, lvls_before, exprs_before, INVALID_ID
+        );
+    }
+
+    let total: u64 = buf.len as u64;
+    var header_size: u64 = 96;
+    if h.version == 4 {
+        header_size = 104;
+    }
+
+    // ModuleData root ctor: tag == 0, other >= 3 (imports, constNames, constants, ...)
+    if h.root_tag != 0 || h.root_other < 3 {
+        k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+        return make_olean_decode_report(
+            in k, ERR_OLEAN_CORRUPT_OBJ, h.version, 0, 0,
+            names_before, lvls_before, exprs_before, INVALID_ID
+        );
+    }
+
+    let ro: usize = h.root_offset as usize;
+    let constants_ptr: u64 = olean_read_u64_le(in buf, ro + 8 + 16);
+    var arr_data_off: usize = 0;
+    var decls_total: u32 = 0;
+    let arc: u32 = olean_read_array_bounds(
+        in buf, constants_ptr, h.base_addr, header_size, total,
+        inout arr_data_off, inout decls_total
+    );
+    if arc != ERR_OK {
+        k.last_err = arc;
+        return make_olean_decode_report(
+            in k, arc, h.version, 0, 0,
+            names_before, lvls_before, exprs_before, INVALID_ID
+        );
+    }
+
+    var to_decode: u32 = decls_total;
+    if max_decls > 0 && max_decls < decls_total {
+        to_decode = max_decls;
+    }
+    if max_decls == 0 && decls_total > (DECL_CAP as u32) {
+        k.last_err = ERR_ARENA_FULL;
+        return make_olean_decode_report(
+            in k, ERR_ARENA_FULL, h.version, decls_total, 0,
+            names_before, lvls_before, exprs_before, INVALID_ID
+        );
+    }
+
+    var decls_decoded: u32 = 0;
+    var i: u32 = 0;
+    while i < to_decode {
+        let ci_ptr: u64 = olean_read_u64_le(in buf, arr_data_off + ((i as usize) * 8));
+        var ci_off: u32 = 0;
+        var ci_heap: u8 = 0;
+        let ciprc: u32 = olean_check_ptr(
+            ci_ptr, h.base_addr, header_size, total, inout ci_off, inout ci_heap
+        );
+        if ciprc != ERR_OK {
+            k.last_err = ciprc;
+            return make_olean_decode_report(
+                in k, ciprc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if ci_ptr == 0 || ci_heap != 1 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        var ci_cs: u64 = 0;
+        var ci_other: u8 = 0;
+        var ci_tag: u8 = 0;
+        let cihrc: u32 = olean_read_ctor_hdr(
+            in buf, ci_off as u64, total, inout ci_cs, inout ci_other, inout ci_tag
+        );
+        if cihrc != ERR_OK {
+            k.last_err = cihrc;
+            return make_olean_decode_report(
+                in k, cihrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if ci_tag > 7 {
+            k.last_err = ERR_OLEAN_UNSUPPORTED_TAG;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_UNSUPPORTED_TAG, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if ci_other < 1 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        // Unwrap ConstantInfo -> *Val -> ConstantVal
+        let inn_ptr: u64 = olean_read_u64_le(in buf, (ci_off as usize) + 8);
+        var inn_off: u32 = 0;
+        var inn_heap: u8 = 0;
+        let iprc: u32 = olean_check_ptr(
+            inn_ptr, h.base_addr, header_size, total, inout inn_off, inout inn_heap
+        );
+        if iprc != ERR_OK {
+            k.last_err = iprc;
+            return make_olean_decode_report(
+                in k, iprc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if inn_ptr == 0 || inn_heap != 1 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        var inn_cs: u64 = 0;
+        var inn_other: u8 = 0;
+        var inn_tag: u8 = 0;
+        let ihrc: u32 = olean_read_ctor_hdr(
+            in buf, inn_off as u64, total, inout inn_cs, inout inn_other, inout inn_tag
+        );
+        if ihrc != ERR_OK {
+            k.last_err = ihrc;
+            return make_olean_decode_report(
+                in k, ihrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if inn_other < 1 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        let cv_ptr: u64 = olean_read_u64_le(in buf, (inn_off as usize) + 8);
+        var cv_off: u32 = 0;
+        var cv_heap: u8 = 0;
+        let cvprc: u32 = olean_check_ptr(
+            cv_ptr, h.base_addr, header_size, total, inout cv_off, inout cv_heap
+        );
+        if cvprc != ERR_OK {
+            k.last_err = cvprc;
+            return make_olean_decode_report(
+                in k, cvprc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if cv_ptr == 0 || cv_heap != 1 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        var cv_cs: u64 = 0;
+        var cv_other: u8 = 0;
+        var cv_tag: u8 = 0;
+        let cvhrc: u32 = olean_read_ctor_hdr(
+            in buf, cv_off as u64, total, inout cv_cs, inout cv_other, inout cv_tag
+        );
+        if cvhrc != ERR_OK {
+            k.last_err = cvhrc;
+            return make_olean_decode_report(
+                in k, cvhrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        if cv_tag != 0 || cv_other < 3 {
+            k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+            return make_olean_decode_report(
+                in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        let cvo: usize = cv_off as usize;
+        var cname: NameId = 0;
+        let cnrc: u32 = olean_decode_name(
+            inout k, in buf, olean_read_u64_le(in buf, cvo + 8),
+            h.base_addr, header_size, total, inout cname
+        );
+        if cnrc != ERR_OK {
+            k.last_err = cnrc;
+            return make_olean_decode_report(
+                in k, cnrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        var poff: u32 = 0;
+        var plen: u32 = 0;
+        let plrc: u32 = olean_decode_name_list(
+            inout k, in buf, olean_read_u64_le(in buf, cvo + 16),
+            h.base_addr, header_size, total, 1, 1, inout poff, inout plen
+        );
+        if plrc != ERR_OK {
+            k.last_err = plrc;
+            return make_olean_decode_report(
+                in k, plrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        var ty_id: ExprId = 0;
+        let tyrc: u32 = olean_decode_expr(
+            inout k, in buf, olean_read_u64_le(in buf, cvo + 24),
+            h.base_addr, header_size, total, inout ty_id
+        );
+        if tyrc != ERR_OK {
+            k.last_err = tyrc;
+            return make_olean_decode_report(
+                in k, tyrc, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+
+        let inno: usize = inn_off as usize;
+        var dkind: u8 = DK_AXIOM;
+        var dval: ExprId = 0;
+        if ci_tag == 0 {
+            dkind = DK_AXIOM;
+            dval = 0;
+        } else if ci_tag == 1 || ci_tag == 2 || ci_tag == 3 {
+            if inn_other < 2 {
+                k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+                return make_olean_decode_report(
+                    in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            var val_id: ExprId = 0;
+            let valrc: u32 = olean_decode_expr(
+                inout k, in buf, olean_read_u64_le(in buf, inno + 16),
+                h.base_addr, header_size, total, inout val_id
+            );
+            if valrc != ERR_OK {
+                k.last_err = valrc;
+                return make_olean_decode_report(
+                    in k, valrc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            if ci_tag == 1 {
+                dkind = DK_DEF;
+            } else if ci_tag == 2 {
+                dkind = DK_THM;
+            } else {
+                // opaqueInfo: keep value decoded/validated, never delta-unfold
+                dkind = DK_AXIOM;
+            }
+            dval = val_id;
+        } else if ci_tag == 4 {
+            dkind = DK_QUOT;
+            dval = INVALID_ID;
+        } else if ci_tag == 5 {
+            // InductiveVal: f[1]=numParams, f[2]=numIndices, f[4]=ctors: List Name
+            if inn_other < 6 {
+                k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+                return make_olean_decode_report(
+                    in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            var num_params: u32 = 0;
+            var num_indices: u32 = 0;
+            let nprc: u32 = olean_read_small_nat(
+                olean_read_u64_le(in buf, inno + 16), inout num_params
+            );
+            if nprc != ERR_OK {
+                k.last_err = nprc;
+                return make_olean_decode_report(
+                    in k, nprc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            let nirc: u32 = olean_read_small_nat(
+                olean_read_u64_le(in buf, inno + 24), inout num_indices
+            );
+            if nirc != ERR_OK {
+                k.last_err = nirc;
+                return make_olean_decode_report(
+                    in k, nirc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            var dummy_off: u32 = 0;
+            var ctor_cnt: u32 = 0;
+            let clrc: u32 = olean_decode_name_list(
+                inout k, in buf, olean_read_u64_le(in buf, inno + 40),
+                h.base_addr, header_size, total, 0, 0, inout dummy_off, inout ctor_cnt
+            );
+            if clrc != ERR_OK {
+                k.last_err = clrc;
+                return make_olean_decode_report(
+                    in k, clrc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            if (k.ind_count as usize) >= IND_CAP {
+                k.last_err = ERR_ARENA_FULL;
+                return make_olean_decode_report(
+                    in k, ERR_ARENA_FULL, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            let ind_slot: u32 = k.ind_count;
+            let ii: usize = ind_slot as usize;
+            k.ind_name[ii] = cname;
+            k.ind_type[ii] = ty_id;
+            k.ind_num_params[ii] = num_params;
+            k.ind_num_indices[ii] = num_indices;
+            k.ind_ctor_off[ii] = 0;
+            k.ind_ctor_len[ii] = ctor_cnt;
+            k.ind_rec_name[ii] = INVALID_ID;
+            k.ind_res_lvl[ii] = 0;
+            k.ind_is_rec[ii] = 0;
+            k.ind_count = ind_slot + 1;
+            dkind = DK_IND;
+            dval = ind_slot;
+        } else if ci_tag == 6 {
+            // ConstructorVal: f[1]=induct, f[2]=cidx, f[3]=numParams, f[4]=numFields
+            if inn_other < 5 {
+                k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+                return make_olean_decode_report(
+                    in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            var ind_nm: NameId = 0;
+            let inrc: u32 = olean_decode_name(
+                inout k, in buf, olean_read_u64_le(in buf, inno + 16),
+                h.base_addr, header_size, total, inout ind_nm
+            );
+            if inrc != ERR_OK {
+                k.last_err = inrc;
+                return make_olean_decode_report(
+                    in k, inrc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            var cidx: u32 = 0;
+            var nfields: u32 = 0;
+            let circ: u32 = olean_read_small_nat(
+                olean_read_u64_le(in buf, inno + 24), inout cidx
+            );
+            if circ != ERR_OK {
+                k.last_err = circ;
+                return make_olean_decode_report(
+                    in k, circ, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            let nfrc: u32 = olean_read_small_nat(
+                olean_read_u64_le(in buf, inno + 40), inout nfields
+            );
+            if nfrc != ERR_OK {
+                k.last_err = nfrc;
+                return make_olean_decode_report(
+                    in k, nfrc, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            if (k.ctor_count as usize) >= CTOR_CAP {
+                k.last_err = ERR_ARENA_FULL;
+                return make_olean_decode_report(
+                    in k, ERR_ARENA_FULL, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            let ctor_slot: u32 = k.ctor_count;
+            let ci_idx: usize = ctor_slot as usize;
+            k.ctor_name[ci_idx] = cname;
+            k.ctor_ind[ci_idx] = INVALID_ID;
+            k.ctor_cidx[ci_idx] = cidx;
+            k.ctor_type[ci_idx] = ty_id;
+            k.ctor_num_fields[ci_idx] = nfields;
+            k.ctor_rec_mask[ci_idx] = 0;
+            k.ctor_count = ctor_slot + 1;
+            dkind = DK_CTOR;
+            dval = ctor_slot;
+        } else {
+            // RecursorVal (ci_tag == 7)
+            if inn_other < 7 {
+                k.last_err = ERR_OLEAN_CORRUPT_OBJ;
+                return make_olean_decode_report(
+                    in k, ERR_OLEAN_CORRUPT_OBJ, h.version, decls_total, decls_decoded,
+                    names_before, lvls_before, exprs_before, i
+                );
+            }
+            dkind = DK_REC;
+            dval = INVALID_ID;
+        }
+
+        let did: DeclId = env_add_decl(inout k, dkind, cname, ty_id, dval, poff, plen);
+        if did == INVALID_ID {
+            return make_olean_decode_report(
+                in k, k.last_err, h.version, decls_total, decls_decoded,
+                names_before, lvls_before, exprs_before, i
+            );
+        }
+        decls_decoded = decls_decoded + 1;
+        k.decls_checked = k.decls_checked + 1;
+        i = i + 1;
+    }
+
+    return make_olean_decode_report(
+        in k, ERR_OK, h.version, decls_total, decls_decoded,
+        names_before, lvls_before, exprs_before, INVALID_ID
+    );
 }

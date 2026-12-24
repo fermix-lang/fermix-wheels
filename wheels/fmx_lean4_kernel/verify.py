@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end freestanding + C23 ASan+UBSan + wasm32 verifier for fmx_lean4_kernel (M3)."""
+"""End-to-end freestanding + C23 ASan+UBSan + wasm32 verifier for fmx_lean4_kernel (M4)."""
 
 from __future__ import annotations
 
@@ -1058,13 +1058,441 @@ int main(int argc, char **argv) {
     mmut[314] = '!';
     assert(l4k_validate_olean_readonly(mmut, sizeof(mmut)) == E_OL_CORRUPT); olean_neg++;
 
+    /* -------------------------------------------------------------------
+     * 6. M4: Freestanding .olean -> static Arena decoder
+     *    (real Lean v4.36.0 fixture + synthetic all-tag v4 + 20 neg vectors)
+     * ------------------------------------------------------------------- */
+    const uint32_t E_OL_CYCLE = l4k_err_olean_cycle();
+    const uint32_t E_OL_UNSUP = l4k_err_olean_unsupported_tag();
+    const uint32_t E_OL_BUDGET = l4k_err_olean_budget_exceeded();
+    const uint32_t E_ARENA = l4k_err_arena_full();
+    assert(E_OL_CYCLE == 23u);
+    assert(E_OL_UNSUP == 24u);
+    assert(E_OL_BUDGET == 25u);
+    assert(E_ARENA == 2u);
+
+    /* 6a. Real Lean v4.36.0 .olean fixture (always runs, incl. ubuntu-latest CI) */
+    size_t m4_flen = 0;
+    char *m4_fbuf = read_fixture(fix_dir, "m4_lean436_sample.olean", &m4_flen);
+    OleanDecodeReport m4_rep = l4k_decode_olean_to_arena(
+        &kernel, (const uint8_t *)m4_fbuf, m4_flen, 0u
+    );
+    if (m4_rep.err_code != E_OK) {
+        fprintf(
+            stderr,
+            "FAIL M4 real fixture decode: err=%u decl_idx=%u decoded=%u/%u\n",
+            m4_rep.err_code, m4_rep.failed_decl_idx,
+            m4_rep.decls_decoded, m4_rep.decls_total
+        );
+        free(m4_fbuf);
+        return 1;
+    }
+    assert(m4_rep.version == 2u);
+    assert(m4_rep.decls_total == 8u);
+    assert(m4_rep.decls_decoded == 8u);
+    assert(m4_rep.names_decoded == 23u);
+    assert(m4_rep.levels_decoded == 1u);
+    assert(m4_rep.exprs_decoded == 24u);
+    assert(m4_rep.arena_bytes_used > 0u);
+    assert(m4_rep.failed_decl_idx == 0xFFFFFFFFu);
+
+    uint32_t m4_ax = 0u, m4_def = 0u, m4_thm = 0u;
+    uint32_t m4_saw_let = 0u, m4_saw_str = 0u, m4_saw_nat = 0u;
+    uint32_t m4_saw_id_up = 0u;
+    for (uint32_t di = 0u; di < kernel.decl_count; di++) {
+        if (kernel.decl_kind[di] == 0u) { m4_ax++; }
+        if (kernel.decl_kind[di] == 1u) { m4_def++; }
+        if (kernel.decl_kind[di] == 2u) { m4_thm++; }
+        if (kernel.decl_param_len[di] == 1u) { m4_saw_id_up++; }
+    }
+    assert(m4_ax == 3u && m4_def == 4u && m4_thm == 1u);
+    assert(m4_saw_id_up == 2u); /* myId.{u} and myLetId.{u} */
+    for (uint32_t ei = 0u; ei < kernel.expr_count; ei++) {
+        if (kernel.expr_kind[ei] == 6u) { m4_saw_let = 1u; }
+        if (kernel.expr_kind[ei] == 9u && kernel.expr_f1[ei] == 5u) {
+            uint32_t soff = kernel.expr_f0[ei];
+            if (memcmp(kernel.str_buf + soff, "hello", 5) == 0) {
+                m4_saw_str = 1u;
+            }
+        }
+        if (kernel.expr_kind[ei] == 7u && kernel.expr_f0[ei] == 42u) {
+            m4_saw_nat = 1u;
+        }
+    }
+    assert(m4_saw_let == 1u && m4_saw_str == 1u && m4_saw_nat == 1u);
+    free(m4_fbuf);
+
+    /* 6b. Optional local Lean toolchain .olean prefix decode parity */
+    uint32_t m4_real_decoded = 1u; /* m4_lean436_sample.olean */
+    for (int ai = 2; ai < argc; ai++) {
+        const char *opath = argv[ai];
+        if (strstr(opath, "Init/Data/Bool.olean") == NULL
+            && strstr(opath, "Init/Control/Basic.olean") == NULL
+            && strstr(opath, "Init/Data/Nat/Basic.olean") == NULL) {
+            continue;
+        }
+        FILE *of = fopen(opath, "rb");
+        if (of == NULL) { continue; }
+        fseek(of, 0, SEEK_END);
+        long osz = ftell(of);
+        fseek(of, 0, SEEK_SET);
+        uint8_t *obuf = (uint8_t *)malloc((size_t)osz);
+        assert(obuf != NULL);
+        size_t ogot = fread(obuf, 1, (size_t)osz, of);
+        assert(ogot == (size_t)osz);
+        fclose(of);
+
+        OleanDecodeReport rrep = l4k_decode_olean_to_arena(&kernel, obuf, (size_t)osz, 16u);
+        if (rrep.err_code != E_OK) {
+            fprintf(
+                stderr,
+                "FAIL M4 corpus prefix %s: err=%u decl_idx=%u\n",
+                opath, rrep.err_code, rrep.failed_decl_idx
+            );
+            free(obuf);
+            return 1;
+        }
+        assert(rrep.decls_decoded == 16u);
+        assert(rrep.names_decoded > 0u && rrep.exprs_decoded > 0u);
+        m4_real_decoded++;
+        free(obuf);
+    }
+
+    /* 6c. Synthetic v4 .olean covering ALL ConstantInfo/Name/Level/Expr kinds */
+    uint8_t dec_v4[2048];
+    memset(dec_v4, 0, sizeof(dec_v4));
+    memcpy(dec_v4, "olean", 5);
+    dec_v4[5] = 4u;
+    dec_v4[6] = 1u;
+    memcpy(dec_v4 + 7, "4.37.0", 6);
+    memset(dec_v4 + 40, 'd', 40);
+    uint64_t dv4_mod = 104ULL;
+    uint64_t dv4_root = baddr + 112ULL;
+    memcpy(dec_v4 + 80, &baddr, 8);
+    memcpy(dec_v4 + 88, &dv4_mod, 8);
+    memcpy(dec_v4 + 96, &dv4_root, 8);
+    /* helper offsets (all 8-byte aligned) */
+    #define DV4_W16(off, v) \
+        do { uint16_t _x = (uint16_t)(v); memcpy(dec_v4 + (off), &_x, 2); } while (0)
+    #define DV4_W64(off, v) \
+        do { uint64_t _x = (uint64_t)(v); memcpy(dec_v4 + (off), &_x, 8); } while (0)
+    #define DV4_CTOR(off, cs, oth, tg) \
+        do { \
+            DV4_W16((off) + 4, (cs)); \
+            dec_v4[(off) + 6] = (uint8_t)(oth); \
+            dec_v4[(off) + 7] = (uint8_t)(tg); \
+        } while (0)
+    #define DV4_PTR(off) (baddr + (uint64_t)(off))
+    /* mod slot @104 -> root @112 */
+    DV4_W64(104, DV4_PTR(112));
+    /* ModuleData @112 (other=5, cs=48): field[2]=constants array @160 */
+    DV4_CTOR(112, 48, 5, 0);
+    DV4_W64(112 + 8 + 16, DV4_PTR(160));
+    /* constants Array @160 (sz=8, cap=8): 24 + 64 = 88 -> ends @248 */
+    DV4_W16(160 + 4, 1);
+    dec_v4[160 + 7] = 246u;
+    DV4_W64(160 + 8, 8);
+    DV4_W64(160 + 16, 8);
+    /* Strings: "u"@248(40B), "n"@288(40B), "ok"@328(40B) */
+    DV4_W16(248 + 4, 1); dec_v4[248 + 7] = 249u;
+    DV4_W64(256, 2); DV4_W64(264, 8); DV4_W64(272, 1); dec_v4[280] = 'u';
+    DV4_W16(288 + 4, 1); dec_v4[288 + 7] = 249u;
+    DV4_W64(296, 2); DV4_W64(304, 8); DV4_W64(312, 1); dec_v4[320] = 'n';
+    DV4_W16(328 + 4, 1); dec_v4[328 + 7] = 249u;
+    DV4_W64(336, 3); DV4_W64(344, 8); DV4_W64(352, 2);
+    dec_v4[360] = 'o'; dec_v4[361] = 'k';
+    /* Names:
+     * @368 Name.str(anon, "u")
+     * @392 Name.num(anon, 0..7)
+     */
+    DV4_CTOR(368, 24, 2, 1); DV4_W64(376, 1); DV4_W64(384, DV4_PTR(248));
+    for (uint64_t ni = 0u; ni < 8u; ni++) {
+        uint32_t noff = 392u + (uint32_t)(ni * 24u);
+        DV4_CTOR(noff, 24, 2, 2);
+        DV4_W64(noff + 8, 1);
+        DV4_W64(noff + 16, (ni << 1) | 1u);
+    }
+    /* @584 List.cons(name "u", nil) */
+    DV4_CTOR(584, 24, 2, 1); DV4_W64(592, DV4_PTR(368)); DV4_W64(600, 1);
+    /* Levels:
+     * @608 param("u")
+     * @624 succ(zero)
+     * @640 max(param("u"), succ(zero))
+     * @664 imax(param("u"), zero)
+     * @688 List.cons(max, nil)
+     */
+    DV4_CTOR(608, 16, 1, 4); DV4_W64(616, DV4_PTR(368));
+    DV4_CTOR(624, 16, 1, 1); DV4_W64(632, 1);
+    DV4_CTOR(640, 24, 2, 2); DV4_W64(648, DV4_PTR(608)); DV4_W64(656, DV4_PTR(624));
+    DV4_CTOR(664, 24, 2, 3); DV4_W64(672, DV4_PTR(608)); DV4_W64(680, 1);
+    DV4_CTOR(688, 24, 2, 1); DV4_W64(696, DV4_PTR(640)); DV4_W64(704, 1);
+    /* Exprs:
+     * @712 bvar(0)
+     * @728 sort(imax)
+     * @744 const(name0, [max])
+     * @768 mdata(nil, bvar(0))
+     * @792 app(const, mdata)
+     * @816 lam(bi=1, name="u", sort(imax), bvar(0)) (48B -> 864)
+     * @864 forall(bi=3, name="u", sort(imax), bvar(0)) (48B -> 912)
+     * @912 letE(name="u", sort(imax), bvar(0), bvar(0)) (40B -> 952)
+     * @952 litNat(7) + Literal.natVal @968
+     * @984 litStr("ok") + Literal.strVal @1000
+     * @1016 proj(name5, 1, bvar(0)) (32B -> 1048)
+     */
+    DV4_CTOR(712, 16, 1, 0); DV4_W64(720, 1);
+    DV4_CTOR(728, 16, 1, 3); DV4_W64(736, DV4_PTR(664));
+    DV4_CTOR(744, 24, 2, 4); DV4_W64(752, DV4_PTR(392)); DV4_W64(760, DV4_PTR(688));
+    DV4_CTOR(768, 24, 2, 10); DV4_W64(776, 1); DV4_W64(784, DV4_PTR(712));
+    DV4_CTOR(792, 24, 2, 5); DV4_W64(800, DV4_PTR(744)); DV4_W64(808, DV4_PTR(768));
+    DV4_CTOR(816, 48, 3, 6);
+    DV4_W64(824, DV4_PTR(368)); DV4_W64(832, DV4_PTR(728)); DV4_W64(840, DV4_PTR(712));
+    dec_v4[816 + 40] = 1u;
+    DV4_CTOR(864, 48, 3, 7);
+    DV4_W64(872, DV4_PTR(368)); DV4_W64(880, DV4_PTR(728)); DV4_W64(888, DV4_PTR(712));
+    dec_v4[864 + 40] = 3u;
+    DV4_CTOR(912, 40, 4, 8);
+    DV4_W64(920, DV4_PTR(368)); DV4_W64(928, DV4_PTR(728));
+    DV4_W64(936, DV4_PTR(712)); DV4_W64(944, DV4_PTR(712));
+    DV4_CTOR(952, 16, 1, 9); DV4_W64(960, DV4_PTR(968));
+    DV4_CTOR(968, 16, 1, 0); DV4_W64(976, (7ULL << 1) | 1u);
+    DV4_CTOR(984, 16, 1, 9); DV4_W64(992, DV4_PTR(1000));
+    DV4_CTOR(1000, 16, 1, 1); DV4_W64(1008, DV4_PTR(328));
+    DV4_CTOR(1016, 32, 3, 11);
+    DV4_W64(1024, DV4_PTR(392 + 5 * 24));
+    DV4_W64(1032, (1ULL << 1) | 1u);
+    DV4_W64(1040, DV4_PTR(712));
+
+    /* 8 ConstantInfo slots starting @1056:
+     * Each entry has ConstantVal (32B), *Val (<=64B), ConstantInfo (16B) = 112B (ends @1952)
+     */
+    uint32_t cv_types[8] = {728u, 864u, 792u, 912u, 728u, 728u, 1016u, 728u};
+    uint32_t ci_vals[8]  = {0u, 816u, 952u, 984u, 0u, 0u, 0u, 0u};
+    for (uint32_t ci = 0u; ci < 8u; ci++) {
+        uint32_t base_o = 1056u + ci * 112u;
+        uint32_t cvo = base_o;
+        uint32_t invo = base_o + 32u;
+        uint32_t cio = base_o + 96u;
+        uint32_t nmo = 392u + ci * 24u;
+        uint64_t lps = (ci <= 1u) ? DV4_PTR(584) : 1ULL;
+        DV4_CTOR(cvo, 32, 3, 0);
+        DV4_W64(cvo + 8, DV4_PTR(nmo));
+        DV4_W64(cvo + 16, lps);
+        DV4_W64(cvo + 24, DV4_PTR(cv_types[ci]));
+        if (ci == 0u || ci == 4u) {
+            DV4_CTOR(invo, 16, 1, 0);
+            DV4_W64(invo + 8, DV4_PTR(cvo));
+        } else if (ci <= 3u) {
+            DV4_CTOR(invo, 24, 2, 0);
+            DV4_W64(invo + 8, DV4_PTR(cvo));
+            DV4_W64(invo + 16, DV4_PTR(ci_vals[ci]));
+        } else if (ci == 5u) {
+            /* InductiveVal (other=6, cs=56) */
+            DV4_CTOR(invo, 56, 6, 0);
+            DV4_W64(invo + 8, DV4_PTR(cvo));
+            DV4_W64(invo + 16, 1ULL); /* numParams=0 */
+            DV4_W64(invo + 24, 1ULL); /* numIndices=0 */
+            DV4_W64(invo + 32, 1ULL); /* all=nil */
+            DV4_W64(invo + 40, DV4_PTR(584)); /* ctors=["u"] */
+            DV4_W64(invo + 48, 1ULL);
+        } else if (ci == 6u) {
+            /* ConstructorVal (other=5, cs=48) */
+            DV4_CTOR(invo, 48, 5, 0);
+            DV4_W64(invo + 8, DV4_PTR(cvo));
+            DV4_W64(invo + 16, DV4_PTR(392 + 5 * 24)); /* induct=name5 */
+            DV4_W64(invo + 24, 1ULL); /* cidx=0 */
+            DV4_W64(invo + 32, 1ULL); /* numParams=0 */
+            DV4_W64(invo + 40, (2ULL << 1) | 1u); /* numFields=2 */
+        } else {
+            /* RecursorVal (other=7, cs=64) */
+            DV4_CTOR(invo, 64, 7, 0);
+            DV4_W64(invo + 8, DV4_PTR(cvo));
+            DV4_W64(invo + 16, 1ULL);
+            DV4_W64(invo + 24, 1ULL);
+            DV4_W64(invo + 32, 1ULL);
+            DV4_W64(invo + 40, 1ULL);
+            DV4_W64(invo + 48, 1ULL);
+            DV4_W64(invo + 56, 1ULL);
+        }
+        DV4_CTOR(cio, 16, 1, ci);
+        DV4_W64(cio + 8, DV4_PTR(invo));
+        DV4_W64(184u + ci * 8u, DV4_PTR(cio));
+    }
+
+    OleanDecodeReport srep = l4k_decode_olean_to_arena(&kernel, dec_v4, sizeof(dec_v4), 0u);
+    assert(srep.err_code == E_OK);
+    assert(srep.version == 4u);
+    assert(srep.decls_total == 8u);
+    assert(srep.decls_decoded == 8u);
+    assert(srep.failed_decl_idx == 0xFFFFFFFFu);
+    assert(kernel.ind_count == 1u);
+    assert(kernel.ctor_count == 1u);
+    assert(kernel.ctor_num_fields[0] == 2u);
+    /* Verify BinderInfo preserved on lam (1) and forall (3), proj field_idx=1 */
+    uint32_t saw_bi1 = 0u, saw_bi3 = 0u, saw_proj1 = 0u, saw_lit7 = 0u, saw_ok = 0u;
+    for (uint32_t ei = 0u; ei < kernel.expr_count; ei++) {
+        if (kernel.expr_kind[ei] == 4u && kernel.expr_bi[ei] == 1u) { saw_bi1 = 1u; }
+        if (kernel.expr_kind[ei] == 5u && kernel.expr_bi[ei] == 3u) { saw_bi3 = 1u; }
+        if (kernel.expr_kind[ei] == 8u && kernel.expr_f1[ei] == 1u) { saw_proj1 = 1u; }
+        if (kernel.expr_kind[ei] == 7u && kernel.expr_f0[ei] == 7u) { saw_lit7 = 1u; }
+        if (kernel.expr_kind[ei] == 9u && kernel.expr_f1[ei] == 2u) {
+            if (memcmp(kernel.str_buf + kernel.expr_f0[ei], "ok", 2) == 0) {
+                saw_ok = 1u;
+            }
+        }
+    }
+    assert(saw_bi1 == 1u && saw_bi3 == 1u && saw_proj1 == 1u && saw_lit7 == 1u && saw_ok == 1u);
+
+    /* 6d. M4 negative fail-closed decoder tests (20 vectors, 0 false accepts) */
+    uint32_t dec_neg = 0u;
+    uint8_t dmut[2048];
+    OleanDecodeReport nrep;
+
+    /* 1. Truncated buffer */
+    nrep = l4k_decode_olean_to_arena(&kernel, dec_v4, 64u, 0u);
+    assert(nrep.err_code == E_OL_TRUNC); dec_neg++;
+    /* 2. Bad magic */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[0] = 'X';
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_MAGIC); dec_neg++;
+    /* 3. Cyclic Expr (app.fn -> app @792) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(792); memcpy(dmut + 800, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CYCLE && nrep.failed_decl_idx == 2u); dec_neg++;
+    /* 4. Cyclic Name (name0.parent -> name0 @392) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(392); memcpy(dmut + 400, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CYCLE && nrep.failed_decl_idx == 0u); dec_neg++;
+    /* 5. Cyclic Level (succ.lvl -> succ @624) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(624); memcpy(dmut + 632, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CYCLE); dec_neg++;
+    /* 6. Cyclic List Name (levelParams tail -> self @584) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(584); memcpy(dmut + 600, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CYCLE && nrep.failed_decl_idx == 0u); dec_neg++;
+    /* 7. Illegal OOB Expr pointer */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = baddr + 4096ULL; memcpy(dmut + 800, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_OOB); dec_neg++;
+    /* 8. Misaligned Expr pointer */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(712) + 2ULL; memcpy(dmut + 800, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_ALIGN); dec_neg++;
+    /* 9. Unsupported Expr.fvar (tag=1 @712) */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[712 + 7] = 1u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_UNSUP); dec_neg++;
+    /* 10. Unsupported Expr.mvar (tag=2 @712) */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[712 + 7] = 2u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_UNSUP); dec_neg++;
+    /* 11. Unsupported Level.mvar (tag=5 @608) */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[608 + 7] = 5u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_UNSUP); dec_neg++;
+    /* 12. Unsupported heap Nat (non-scalar @bvar.idx) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = DV4_PTR(248); memcpy(dmut + 720, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_UNSUP); dec_neg++;
+    /* 13. Unsupported ConstantInfo tag (8) */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[1056 + 96 + 7] = 8u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_UNSUP && nrep.failed_decl_idx == 0u); dec_neg++;
+    /* 14. Corrupt BinderInfo (>3) on forallE @864 */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[864 + 40] = 4u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CORRUPT && nrep.failed_decl_idx == 1u); dec_neg++;
+    /* 15. Duplicate ConstantInfo declaration name (ci[1] reuses name0) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t dup_nm = DV4_PTR(392); memcpy(dmut + 1056 + 112 + 8, &dup_nm, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_DUP && nrep.failed_decl_idx == 1u); dec_neg++;
+    /* 16. Duplicate universe param in levelParams ([u, u]) */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    {
+        uint32_t c2 = 1960u;
+        uint16_t c2_cs = 24u;
+        memcpy(dmut + c2 + 4, &c2_cs, 2);
+        dmut[c2 + 6] = 2u;
+        dmut[c2 + 7] = 1u;
+        uint64_t pu = DV4_PTR(368);
+        uint64_t p_tail = DV4_PTR(584);
+        memcpy(dmut + c2 + 8, &pu, 8);
+        memcpy(dmut + c2 + 16, &p_tail, 8);
+        uint64_t p_c2 = DV4_PTR(c2);
+        memcpy(dmut + 1056 + 16, &p_c2, 8);
+    }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_DUP_UP && nrep.failed_decl_idx == 0u); dec_neg++;
+    /* 17. Non-zero rc on ConstantInfo[0] */
+    memcpy(dmut, dec_v4, sizeof(dmut)); dmut[1056 + 96] = 1u;
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CORRUPT); dec_neg++;
+    /* 18. Tagged scalar pointer in ConstantVal.type slot */
+    memcpy(dmut, dec_v4, sizeof(dmut));
+    { uint64_t bad = 3ULL; memcpy(dmut + 1056 + 24, &bad, 8); }
+    nrep = l4k_decode_olean_to_arena(&kernel, dmut, sizeof(dmut), 0u);
+    assert(nrep.err_code == E_OL_CORRUPT && nrep.failed_decl_idx == 0u); dec_neg++;
+    /* 19. Arena exhaustion: constants.len > DECL_CAP (512) with max_decls=0 */
+    {
+        size_t big_sz = 160u + 24u + 513u * 8u;
+        uint8_t *big_buf = (uint8_t *)calloc(1, big_sz);
+        assert(big_buf != NULL);
+        memcpy(big_buf, dec_v4, 160u);
+        uint16_t a_cs = 1u;
+        uint64_t a_len = 513ULL;
+        memcpy(big_buf + 160 + 4, &a_cs, 2);
+        big_buf[160 + 7] = 246u;
+        memcpy(big_buf + 160 + 8, &a_len, 8);
+        memcpy(big_buf + 160 + 16, &a_len, 8);
+        nrep = l4k_decode_olean_to_arena(&kernel, big_buf, big_sz, 0u);
+        assert(nrep.err_code == E_ARENA && nrep.decls_total == 513u); dec_neg++;
+        free(big_buf);
+    }
+    /* 20. Arena exhaustion: LeanString exceeding STR_BUF_CAP (32768) */
+    {
+        size_t str_sz = 32769u + 1u;
+        uint32_t big_str_off = 1960u;
+        size_t alloc_sz = (size_t)big_str_off + 32u + str_sz + 8u;
+        uint8_t *big_buf = (uint8_t *)calloc(1, alloc_sz);
+        assert(big_buf != NULL);
+        uint16_t s_cs = 1u;
+        uint64_t s_sz = (uint64_t)str_sz;
+        uint64_t s_cap = (uint64_t)str_sz;
+        uint64_t s_len = (uint64_t)(str_sz - 1u);
+        memcpy(big_buf, dec_v4, sizeof(dec_v4));
+        memcpy(big_buf + big_str_off + 4, &s_cs, 2);
+        big_buf[big_str_off + 7] = 249u;
+        memcpy(big_buf + big_str_off + 8, &s_sz, 8);
+        memcpy(big_buf + big_str_off + 16, &s_cap, 8);
+        memcpy(big_buf + big_str_off + 24, &s_len, 8);
+        memset(big_buf + big_str_off + 32, 'a', str_sz - 1u);
+        uint64_t p_big_str = baddr + (uint64_t)big_str_off;
+        memcpy(big_buf + 1008, &p_big_str, 8);
+        nrep = l4k_decode_olean_to_arena(&kernel, big_buf, alloc_sz, 0u);
+        assert(nrep.err_code == E_ARENA && nrep.failed_decl_idx == 3u); dec_neg++;
+        free(big_buf);
+    }
+    #undef DV4_W16
+    #undef DV4_W64
+    #undef DV4_CTOR
+    #undef DV4_PTR
+
     printf(
         "[fmx_lean4_kernel] PASS: M0(13 decls,7 ax)+M1(Bool/Nat/Prod/Quot/Proj/Lit/Eta, "
         "names=%u, levels=%u, exprs=%u, axioms=%u, arena_used=%u B, "
         "sizeof(LeanKernel)=%zu B, avg=%.1f us/check) + "
         "M2-neg(%u fail-closed vectors, 0 false accepts) + "
         "Lean4.37(qedium=18/%u/%uB, techcore=8/%u/%uB, init=38/%u/%uB/%.1fus) + "
-        "M3(abi=0x%08x, olean_pos=%u[v2=%u,v4=%u], olean_neg=%u, 0 false accepts)\n",
+        "M3(abi=0x%08x, olean_pos=%u[v2=%u,v4=%u], olean_neg=%u, 0 false accepts) + "
+        "M4(real_decoded=%u, syn_v4=8/8, dec_neg=%u, 0 false accepts)\n",
         m1_names,
         m1_levels,
         m1_exprs,
@@ -1077,7 +1505,8 @@ int main(int argc, char **argv) {
         corp_exprs[1], corp_arena[1],
         corp_exprs[2], corp_arena[2], corp_init_us,
         l4k_abi_version(),
-        olean_pos, olean_v2, olean_v4, olean_neg
+        olean_pos, olean_v2, olean_v4, olean_neg,
+        m4_real_decoded, dec_neg
     );
     return 0;
 }
