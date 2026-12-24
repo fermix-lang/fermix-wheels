@@ -1,0 +1,58 @@
+# Tiered canary wheel manifest for `scripts/verify_wheels.py --tier canary`.
+#
+# Full verification (`--tier full`, the default) validates all 62 wheels plus
+# all 7 userspace packages (69 packages total). The canary tier selects 10
+# representative wheels spanning formal kernel parsing, compression, media,
+# VMs, cryptography, checksums, and cross-repo asset codecs.
+
+schema = "fermix-canary-wheels-v1"
+
+[[wheel]]
+name = "fmx_lean4_kernel"
+domain = "formal"
+rationale = "Largest wheel: flat Arena, export parser, and .olean validator/decoder with stable lib ABI."
+
+[[wheel]]
+name = "fmx_deflate"
+domain = "compression"
+rationale = "Core RFC 1951 Huffman/LZ77 decompressor exercised directly by PNG and asset pipelines."
+
+[[wheel]]
+name = "fmx_png"
+domain = "media"
+rationale = "Multi-stage container decoder combining CRC-32, zlib/Deflate, and five scanline filters."
+
+[[wheel]]
+name = "fmx_ttf"
+domain = "media"
+rationale = "Binary SFNT table parser and glyph outline extractor with strict bounds/overflow checks."
+
+[[wheel]]
+name = "fmx_wasm_interp"
+domain = "vm"
+rationale = "LEB128 decoder, MVP section validator, and stack interpreter with control flow and traps."
+
+[[wheel]]
+name = "fmx_rv32i_vm"
+domain = "vm"
+rationale = "RISC-V RV32I ISA emulator exercising bitwise ops, sign extension, memory bounds, and traps."
+
+[[wheel]]
+name = "fmx_sha256"
+domain = "crypto"
+rationale = "FIPS 180-4 streaming hash underpinning signatures, integrity checks, and userspace tools."
+
+[[wheel]]
+name = "fmx_ed25519"
+domain = "crypto"
+rationale = "RFC 8032 signature verification stressing 256-bit arithmetic and canonical point rejection."
+
+[[wheel]]
+name = "fmx_crc32"
+domain = "checksums"
+rationale = "Foundational IEEE 802.3 / Castagnoli CRC-32 engine used across containers and userspace."
+
+[[wheel]]
+name = "fmx_asset_codec"
+domain = "assets"
+rationale = "Cross-repo fermix-os FMXPKG1/FMXENC1 read-only codec with lib ABI export header."

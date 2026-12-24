@@ -1,0 +1,75 @@
+name: Nightly · Differential Fuzzing
+run-name: Nightly Fuzz · ${{ github.ref_name }} · ${{ github.event_name }}
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Deterministic PRNG seed
+        required: false
+        default: '20261224'
+      iters:
+        description: Mutations per target wheel
+        required: false
+        default: '200'
+      targets:
+        description: Comma-separated fuzz targets
+        required: false
+        default: 'fmx_lean4_kernel,fmx_deflate,fmx_png,fmx_ttf,fmx_wasm_interp,fmx_rv32i_vm'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-diff-fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  differential-fuzz:
+    name: Differential Fuzz (ASan/UBSan + Lean 4.36 Oracle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Verify C23 compiler
+        run: gcc --version
+
+      - name: Install Lean 4.36 oracle via elan
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.elan/bin/lean" --version
+
+      - name: Run deterministic differential fuzz harness
+        env:
+          FUZZ_SEED: ${{ inputs.seed || '20261224' }}
+          FUZZ_ITERS: ${{ inputs.iters || '200' }}
+          FUZZ_TARGETS: ${{ inputs.targets || 'fmx_lean4_kernel,fmx_deflate,fmx_png,fmx_ttf,fmx_wasm_interp,fmx_rv32i_vm' }}
+        run: |
+          python3 scripts/nightly_diff_fuzz.py \
+            --seed "${FUZZ_SEED}" \
+            --iters "${FUZZ_ITERS}" \
+            --targets "${FUZZ_TARGETS}" \
+            --lean-oracle \
+            --lean-max-cases 25 \
+            --out-dir fuzz-out
+
+      - name: Upload fuzz summary and failure artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-diff-fuzz-artifacts-${{ github.run_id }}
+          path: fuzz-out/
+          retention-days: 14
+          if-no-files-found: ignore
