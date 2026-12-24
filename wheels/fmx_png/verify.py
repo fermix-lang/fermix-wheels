@@ -151,6 +151,11 @@ text = chunk(b"tEXt", b"Comment\x00fmx_png")
 anc = make_png(1, 1, 1, [bytes([0x11])], [0], extra_chunk=text)
 VALID_CASES.append(("ancillary", anc, 1, 1, bytes([0x11])))
 
+# 8. Optional PLTE before IDAT on RGB (color_type=2) remains valid (PNG §11.2.3)
+opt_plte = chunk(b"PLTE", b"\x11\x22\x33")
+rgb_plte = make_png(1, 1, 3, [bytes([1, 2, 3])], [0], extra_chunk=opt_plte)
+VALID_CASES.append(("rgb_optional_plte", rgb_plte, 1, 1, bytes([1, 2, 3])))
+
 # Malformed / adversarial cases: (name, bytes, expected rc or None for nonzero)
 MALFORMED: list[tuple[str, bytes, int | None]] = []
 base = rgba_png
@@ -208,6 +213,47 @@ MALFORMED.append((
     "missing_iend",
     SIG + chunk(b"IHDR", ihdr_payload(1, 1, 8, 0)) + chunk(b"IDAT", zlib.compress(b"\x00\x05")),
     None,
+))
+z_gray = zlib.compress(b"\x00\x05")
+z_rgb = zlib.compress(b"\x00\x01\x02\x03")
+plte3 = chunk(b"PLTE", b"\x11\x22\x33")
+MALFORMED.append((
+    "non_consecutive_idat",
+    SIG
+    + chunk(b"IHDR", ihdr_payload(1, 1, 8, 0))
+    + chunk(b"IDAT", z_gray[:2])
+    + chunk(b"tEXt", b"k\x00v")
+    + chunk(b"IDAT", z_gray[2:])
+    + chunk(b"IEND", b""),
+    -5,
+))
+MALFORMED.append((
+    "plte_on_grayscale",
+    SIG
+    + chunk(b"IHDR", ihdr_payload(1, 1, 8, 0))
+    + plte3
+    + chunk(b"IDAT", z_gray)
+    + chunk(b"IEND", b""),
+    -5,
+))
+MALFORMED.append((
+    "plte_after_idat",
+    SIG
+    + chunk(b"IHDR", ihdr_payload(1, 1, 8, 2))
+    + chunk(b"IDAT", z_rgb)
+    + plte3
+    + chunk(b"IEND", b""),
+    -5,
+))
+MALFORMED.append((
+    "duplicate_plte",
+    SIG
+    + chunk(b"IHDR", ihdr_payload(1, 1, 8, 2))
+    + plte3
+    + plte3
+    + chunk(b"IDAT", z_rgb)
+    + chunk(b"IEND", b""),
+    -5,
 ))
 MALFORMED.append((
     "no_idat",

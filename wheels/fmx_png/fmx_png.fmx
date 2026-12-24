@@ -664,6 +664,9 @@ export "C" fn png_decode(
     var idat_len: usize = 0;
     var pos: usize = 8;
     var seen_ihdr: bool = false;
+    var seen_idat: bool = false;
+    var idat_closed: bool = false;
+    var seen_plte: bool = false;
     var seen_iend: bool = false;
     var stride: usize = 0;
     var raw_size: usize = 0;
@@ -739,10 +742,11 @@ export "C" fn png_decode(
             info.channels = ch;
             info.interlace = inter;
         } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
-            // IDAT
-            if !seen_ihdr {
+            // IDAT (ISO/IEC 15948 §5.6: IDAT chunks must be consecutive)
+            if !seen_ihdr || idat_closed {
                 return PNG_ERR_STRUCTURE;
             }
+            seen_idat = true;
             if clen > 4096 - idat_len {
                 return PNG_ERR_OUTPUT;
             }
@@ -764,13 +768,20 @@ export "C" fn png_decode(
                 return PNG_ERR_STRUCTURE;
             }
         } else if t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69 {
-            // PLTE: validate length multiple of 3 and in bounds (palette unused)
-            if !seen_ihdr || clen == 0 || (clen % 3) != 0 || clen > 768 {
+            // PLTE (ISO/IEC 15948 §11.2.3: at most one, before IDAT, forbidden on grayscale)
+            if !seen_ihdr || seen_idat || seen_plte || info.color_type == 0 || info.color_type == 4 {
+                return PNG_ERR_STRUCTURE;
+            }
+            if clen == 0 || (clen % 3) != 0 || clen > 768 {
                 return PNG_ERR_UNSUPPORTED;
             }
+            seen_plte = true;
         } else {
             if t0 < 97 {
                 return PNG_ERR_UNSUPPORTED;
+            }
+            if seen_idat {
+                idat_closed = true;
             }
         }
         if !seen_iend {
