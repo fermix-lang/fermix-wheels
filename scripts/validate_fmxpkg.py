@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import sys
 import tempfile
@@ -119,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify an existing dist/ directory instead of a temporary pack roundtrip.",
     )
     parser.add_argument(
+        "--pubkey-hex",
+        type=str,
+        default=None,
+        help=(
+            "Pin expected 64-hex Ed25519 public key when verifying --dist "
+            f"(or set {pr.VERIFY_PUBKEY_ENV})."
+        ),
+    )
+    parser.add_argument(
         "--no-pack-check",
         action="store_true",
         help="Skip deterministic pack/digest roundtrip validation.",
@@ -132,7 +142,12 @@ def main(argv: list[str] | None = None) -> int:
 
     errors = validate_repository(args.root, check_pack=False)
     if args.dist is not None:
-        errors.extend(pr.verify_dist(args.dist))
+        pinned_pub = (
+            args.pubkey_hex
+            if args.pubkey_hex is not None
+            else (os.environ.get(pr.VERIFY_PUBKEY_ENV, "").strip() or None)
+        )
+        errors.extend(pr.verify_dist(args.dist, expected_pubkey_hex=pinned_pub))
     elif args.check_pack or not args.no_pack_check:
         errors.extend(validate_pack_roundtrip(args.root))
 
