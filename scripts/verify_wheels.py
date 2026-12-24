@@ -22,6 +22,8 @@ FORBIDDEN_PURE_FERMIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 FORBIDDEN_FREESTANDING_RE = re.compile(r"<stdio\.h>|<stdlib\.h>|<string\.h>|\bfprintf\b|\babort\b")
 DEFAULT_C_STDS: tuple[str, ...] = ("c89", "c99", "c23")
+CANARY_MANIFEST_PATH = ROOT / "scripts" / "canary_wheels.toml"
+VALID_TIERS: tuple[str, ...] = ("canary", "full")
 MIN_RUSTC_VERSION: tuple[int, int, int] = (1, 82, 0)
 RUSTC_VERSION_RE = re.compile(r"rustc\s+(\d+)\.(\d+)(?:\.(\d+))?")
 
@@ -146,6 +148,55 @@ def discover_userspace_packages(root: Path = ROOT) -> list[WheelManifest]:
             )
         )
     return packages
+
+
+def load_canary_wheel_names(path: Path = CANARY_MANIFEST_PATH) -> tuple[str, ...]:
+    """Load the ordered canary wheel names from `scripts/canary_wheels.toml`."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("wheel")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{path}: missing or empty [[wheel]] list")
+    names: list[str] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: wheel[{idx}] must be a table")
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ValueError(f"{path}: wheel[{idx}] missing non-empty name")
+        if name in seen:
+            raise ValueError(f"{path}: duplicate canary wheel name {name!r}")
+        seen.add(name)
+        names.append(name)
+    return tuple(names)
+
+
+def select_packages_by_tier(
+    wheels: list[WheelManifest],
+    userspace_packages: list[WheelManifest],
+    tier: str = "full",
+    canary_path: Path = CANARY_MANIFEST_PATH,
+) -> tuple[list[WheelManifest], list[WheelManifest]]:
+    """Select wheels and userspace packages for the requested verification tier."""
+    if tier not in VALID_TIERS:
+        raise ValueError(f"Unsupported tier {tier!r}; expected one of {VALID_TIERS}")
+    if tier == "full":
+        return list(wheels), list(userspace_packages)
+
+    canary_names = load_canary_wheel_names(canary_path)
+    by_name = {w.name: w for w in wheels}
+    by_dir = {w.directory.name: w for w in wheels}
+    selected: list[WheelManifest] = []
+    missing: list[str] = []
+    for name in canary_names:
+        wheel = by_name.get(name) or by_dir.get(name)
+        if wheel is None:
+            missing.append(name)
+        else:
+            selected.append(wheel)
+    if missing:
+        raise ValueError(f"Canary manifest references unknown wheel(s): {', '.join(missing)}")
+    return selected, []
 
 
 def check_pure_fermix_hygiene(fmx_path: Path) -> list[str]:
@@ -403,6 +454,12 @@ def main() -> int:
         help="Override rustc executable for zero-Cargo #![no_std] bindgen metadata checks.",
     )
     parser.add_argument(
+        "--tier",
+        choices=VALID_TIERS,
+        default="full",
+        help="Verification tier: 'full' (default, all 62 wheels + 7 userspace) or 'canary'.",
+    )
+    parser.add_argument(
         "--wheel",
         type=str,
         default=None,
@@ -410,8 +467,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    wheels = discover_wheels(ROOT)
-    userspace_packages = discover_userspace_packages(ROOT)
+    wheels, userspace_packages = select_packages_by_tier(
+        discover_wheels(ROOT),
+        discover_userspace_packages(ROOT),
+        tier=args.tier,
+    )
     if args.wheel:
         wheels = [w for w in wheels if w.name == args.wheel or w.directory.name == args.wheel]
         userspace_packages = [
@@ -425,7 +485,7 @@ def main() -> int:
 
     tc = bootstrap_fermix1(root=ROOT, fermix_dir=args.fermix_dir, requested_cc=args.cc)
     print(
-        f"[wheels] verifying {len(wheels)} wheel(s) and "
+        f"[wheels] tier={args.tier} verifying {len(wheels)} wheel(s) and "
         f"{len(userspace_packages)} userspace package(s) with {tc.source_label}"
     )
 
