@@ -91,7 +91,46 @@ int main(void) {
     assert(mqtt_parse_fixed_header(buf, sizeof(poc_qos3)).err == MqttError_InvalidQos);
     free(buf);
 
-    printf("[fmx_mqtt] PASS: 9 varint roundtrips + QoS=1 PUBLISH + 6 adversarial PoCs\n");
+    /* Non-minimal (overlong) varint encodings (MQTT 3.1.1 §2.2.3 / 5.0 §1.5.5) */
+    const uint8_t poc_overlong_0[] = { 0x30, 0x80, 0x00 };
+    buf = heap_copy(poc_overlong_0, sizeof(poc_overlong_0));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_overlong_0)).err == MqttError_MalformedVarint);
+    free(buf);
+
+    const uint8_t poc_overlong_1[] = { 0x30, 0x81, 0x00 };
+    buf = heap_copy(poc_overlong_1, sizeof(poc_overlong_1));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_overlong_1)).err == MqttError_MalformedVarint);
+    free(buf);
+
+    /* MQTT 5.0 AUTH (type 15) valid with flags=0, invalid with non-zero flags */
+    const uint8_t valid_auth[] = { 0xF0, 0x00 };
+    buf = heap_copy(valid_auth, sizeof(valid_auth));
+    assert(mqtt_parse_fixed_header(buf, sizeof(valid_auth)).err == MqttError_Ok);
+    free(buf);
+
+    const uint8_t poc_auth_flag[] = { 0xF1, 0x00 };
+    buf = heap_copy(poc_auth_flag, sizeof(poc_auth_flag));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_auth_flag)).err == MqttError_InvalidPacketType);
+    free(buf);
+
+    /* Non-PUBLISH fixed-header flag checks (CONNECT != 0, SUBSCRIBE != 2) */
+    const uint8_t poc_conn_flag[] = { 0x11, 0x00 };
+    buf = heap_copy(poc_conn_flag, sizeof(poc_conn_flag));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_conn_flag)).err == MqttError_InvalidPacketType);
+    free(buf);
+
+    const uint8_t poc_sub_flag[] = { 0x80, 0x00 };
+    buf = heap_copy(poc_sub_flag, sizeof(poc_sub_flag));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_sub_flag)).err == MqttError_InvalidPacketType);
+    free(buf);
+
+    /* PUBLISH QoS=0 with DUP=1 forbidden (MQTT 3.1.1 §3.3.1.1) */
+    const uint8_t poc_qos0_dup[] = { 0x38, 0x02, 0x00, 0x00 };
+    buf = heap_copy(poc_qos0_dup, sizeof(poc_qos0_dup));
+    assert(mqtt_parse_fixed_header(buf, sizeof(poc_qos0_dup)).err == MqttError_InvalidPacketType);
+    free(buf);
+
+    printf("[fmx_mqtt] PASS: 9 varint roundtrips + QoS=1/AUTH + 12 adversarial PoCs\n");
     return 0;
 }
 """

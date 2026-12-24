@@ -127,6 +127,9 @@ export "C" fn mqtt_decode_remaining_len(
         value = next_val;
 
         if cont == 0 {
+            if i > 0 && low7 == 0 {
+                return MqttError.MalformedVarint;
+            }
             out_len = value;
             out_consumed = (i + 1) as u8;
             return MqttError.Ok;
@@ -199,9 +202,25 @@ export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
         return hdr;
     }
 
+    let flags: u8 = @bf_get.[u8](b0, 0, 4);
+    let dup: u8 = @bf_get.[u8](b0, 3, 1);
     let qos: u8 = @bf_get.[u8](b0, 1, 2);
-    if qos == 3 {
-        hdr.err = MqttError.InvalidQos;
+    if raw_type == 3 {
+        if qos == 3 {
+            hdr.err = MqttError.InvalidQos;
+            return hdr;
+        }
+        if qos == 0 && dup != 0 {
+            hdr.err = MqttError.InvalidPacketType;
+            return hdr;
+        }
+    } else if raw_type == 6 || raw_type == 8 || raw_type == 10 {
+        if flags != 2 {
+            hdr.err = MqttError.InvalidPacketType;
+            return hdr;
+        }
+    } else if flags != 0 {
+        hdr.err = MqttError.InvalidPacketType;
         return hdr;
     }
 
