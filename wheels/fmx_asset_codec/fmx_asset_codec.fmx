@@ -560,6 +560,10 @@ export "C" fn asset_enc_lookup(table: [u8], codepoint: Codepoint, inout out_glyp
     if magic_rc != OK {
         return magic_rc;
     }
+    let version: u16 = read_u16_le(table, 8);
+    if version != 1 {
+        return ERR_VERSION;
+    }
     let count: u32 = read_u32_le(table, 12);
     let index_end: u64 = (FMXENC_HEADER_SIZE as u64) + (count as u64) * (FMXENC_ENTRY_SIZE as u64);
     if index_end > (table.len as u64) {
