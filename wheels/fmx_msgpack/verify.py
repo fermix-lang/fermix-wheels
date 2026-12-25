@@ -104,7 +104,50 @@ int main(void) {
     const uint8_t trailing[] = { 0x01, 0x02 };
     assert(mp_validate_bounded(trailing, sizeof(trailing)).err == MpErr_TrailingBytes);
 
-    printf("[fmx_msgpack] PASS: big-endian/fixint/str/bin/ext + 10 adversarial depth/length gates");
+    // 9. Strict RFC 3629 UTF-8 validation on MpKind.Str (fixstr / str8 / str16 / str32)
+    // Positive: ASCII + 2-byte ("café") + 3-byte ("中") + 4-byte ("🚀")
+    const uint8_t utf8_cafe[] = { 0xA5, 'c', 'a', 'f', 0xC3, 0xA9 };
+    MpHead hc = mp_decode_head(utf8_cafe, sizeof(utf8_cafe), 0);
+    assert(hc.err == MpErr_Ok && hc.kind == MpKind_Str && hc.payload_len == 5);
+    const uint8_t utf8_zh[] = { 0xD9, 0x03, 0xE4, 0xB8, 0xAD };
+    MpHead hz = mp_decode_head(utf8_zh, sizeof(utf8_zh), 0);
+    assert(hz.err == MpErr_Ok && hz.kind == MpKind_Str && hz.payload_len == 3);
+    const uint8_t utf8_rocket[] = { 0xDA, 0x00, 0x04, 0xF0, 0x9F, 0x9A, 0x80 };
+    MpHead hr = mp_decode_head(utf8_rocket, sizeof(utf8_rocket), 0);
+    assert(hr.err == MpErr_Ok && hr.kind == MpKind_Str && hr.payload_len == 4);
+    const uint8_t utf8_str32[] = { 0xDB, 0x00, 0x00, 0x00, 0x04, 0xF0, 0x9F, 0x9A, 0x80 };
+    MpHead hr32 = mp_decode_head(utf8_str32, sizeof(utf8_str32), 0);
+    assert(hr32.err == MpErr_Ok && hr32.kind == MpKind_Str && hr32.payload_len == 4);
+
+    // Negative: invalid lead byte 0xFF, overlong 0xC0 0xAF, UTF-16 surrogate 0xED 0xA0 0x80,
+    // truncated 3-byte 0xE2 0x82, out-of-range 0xF4 0x90 0x80 0x80.
+    const uint8_t bad_lead[] = { 0xA1, 0xFF };
+    assert(mp_decode_head(bad_lead, sizeof(bad_lead), 0).err == MpErr_InvalidUtf8);
+    const uint8_t bad_overlong[] = { 0xD9, 0x02, 0xC0, 0xAF };
+    assert(mp_decode_head(bad_overlong, sizeof(bad_overlong), 0).err == MpErr_InvalidUtf8);
+    const uint8_t bad_surr[] = { 0xA3, 0xED, 0xA0, 0x80 };
+    assert(mp_decode_head(bad_surr, sizeof(bad_surr), 0).err == MpErr_InvalidUtf8);
+    const uint8_t bad_trunc3[] = { 0xDA, 0x00, 0x02, 0xE2, 0x82 };
+    assert(mp_decode_head(bad_trunc3, sizeof(bad_trunc3), 0).err == MpErr_InvalidUtf8);
+    const uint8_t bad_range[] = { 0xDB, 0x00, 0x00, 0x00, 0x04, 0xF4, 0x90, 0x80, 0x80 };
+    assert(mp_decode_head(bad_range, sizeof(bad_range), 0).err == MpErr_InvalidUtf8);
+
+    // Same raw invalid-UTF-8 bytes remain valid in MpKind.Bin.
+    const uint8_t bin_lead[] = { 0xC4, 0x01, 0xFF };
+    assert(mp_decode_head(bin_lead, sizeof(bin_lead), 0).err == MpErr_Ok);
+    const uint8_t bin_overlong[] = { 0xC4, 0x02, 0xC0, 0xAF };
+    assert(mp_decode_head(bin_overlong, sizeof(bin_overlong), 0).err == MpErr_Ok);
+    const uint8_t bin_surr[] = { 0xC4, 0x03, 0xED, 0xA0, 0x80 };
+    assert(mp_decode_head(bin_surr, sizeof(bin_surr), 0).err == MpErr_Ok);
+    const uint8_t bin_trunc3[] = { 0xC4, 0x02, 0xE2, 0x82 };
+    assert(mp_decode_head(bin_trunc3, sizeof(bin_trunc3), 0).err == MpErr_Ok);
+    const uint8_t bin_range[] = { 0xC4, 0x04, 0xF4, 0x90, 0x80, 0x80 };
+    assert(mp_decode_head(bin_range, sizeof(bin_range), 0).err == MpErr_Ok);
+
+    printf(
+        "[fmx_msgpack] PASS: big-endian/fixint/str/bin/ext + UTF-8"
+        " + 10 adversarial depth/length gates"
+    );
     return 0;
 }
 """
