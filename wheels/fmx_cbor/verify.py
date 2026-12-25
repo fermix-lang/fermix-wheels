@@ -62,7 +62,45 @@ int main(void) {
     const uint8_t trailing[] = { 0x01, 0x02 };
     assert(cbor_validate_bounded(trailing, sizeof(trailing)).err == CborError_TrailingBytes);
 
-    printf("[fmx_cbor] PASS: nested map/array + u64 + 5 adversarial overflow/depth PoCs\n");
+    /* 8. Adversarial: RFC 8949 §3.3 ill-formed 1-byte simple values (0..31) */
+    const uint8_t s0[] = { 0xF8, 0x00 };
+    const uint8_t s23[] = { 0xF8, 0x17 };
+    const uint8_t s31[] = { 0xF8, 0x1F };
+    assert(cbor_decode_head(s0, sizeof(s0), 0).err == CborError_ReservedAdditionalInfo);
+    assert(cbor_decode_head(s23, sizeof(s23), 0).err == CborError_ReservedAdditionalInfo);
+    assert(cbor_decode_head(s31, sizeof(s31), 0).err == CborError_ReservedAdditionalInfo);
+    assert(cbor_validate_bounded(s31, sizeof(s31)).err == CborError_ReservedAdditionalInfo);
+
+    /* 9. Positive boundary: valid 1-byte simple values (32, 255) & 0-byte simple/uint */
+    const uint8_t simple_32[] = { 0xF8, 0x20 };
+    const uint8_t simple_255[] = { 0xF8, 0xFF };
+    CborHead h32 = cbor_decode_head(simple_32, sizeof(simple_32), 0);
+    assert(h32.err == CborError_Ok && h32.arg == 32);
+    CborHead h255 = cbor_decode_head(simple_255, sizeof(simple_255), 0);
+    assert(h255.err == CborError_Ok && h255.arg == 255);
+    assert(cbor_validate_bounded(simple_32, sizeof(simple_32)).err == CborError_Ok);
+    const uint8_t simple_false[] = { 0xF4 };
+    const uint8_t simple_true[] = { 0xF5 };
+    const uint8_t simple_null[] = { 0xF6 };
+    const uint8_t simple_undef[] = { 0xF7 };
+    const uint8_t uint_25[] = { 0x18, 0x19 };
+    assert(cbor_validate_bounded(simple_false, sizeof(simple_false)).err == CborError_Ok);
+    assert(cbor_validate_bounded(simple_true, sizeof(simple_true)).err == CborError_Ok);
+    assert(cbor_validate_bounded(simple_null, sizeof(simple_null)).err == CborError_Ok);
+    assert(cbor_validate_bounded(simple_undef, sizeof(simple_undef)).err == CborError_Ok);
+    assert(cbor_validate_bounded(uint_25, sizeof(uint_25)).err == CborError_Ok);
+
+    /* 10. Adversarial: truncated multi-byte integer/length headers */
+    const uint8_t trunc1[] = { 0x18 };
+    const uint8_t trunc2[] = { 0x19, 0x01 };
+    const uint8_t trunc4[] = { 0x1A, 0x01, 0x02, 0x03 };
+    const uint8_t trunc8[] = { 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    assert(cbor_decode_head(trunc1, sizeof(trunc1), 0).err == CborError_Truncated);
+    assert(cbor_decode_head(trunc2, sizeof(trunc2), 0).err == CborError_Truncated);
+    assert(cbor_decode_head(trunc4, sizeof(trunc4), 0).err == CborError_Truncated);
+    assert(cbor_decode_head(trunc8, sizeof(trunc8), 0).err == CborError_Truncated);
+
+    printf("[fmx_cbor] PASS: nested + u64 + RFC 8949 simple-value & truncated PoCs\n");
     return 0;
 }
 """

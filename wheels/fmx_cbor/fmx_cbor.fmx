@@ -90,6 +90,10 @@ export "C" fn cbor_decode_head(buf: [u8], offset: u32) -> CborHead {
             return out;
         }
         arg = buf[pos] as u64;
+        if major_raw == 7 && arg < 32 {
+            out.err = CborError.ReservedAdditionalInfo;
+            return out;
+        }
         pos = pos + 1;
     } else if ai == 25 {
         var end2: u32 = 0;
