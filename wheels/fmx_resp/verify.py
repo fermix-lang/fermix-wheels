@@ -16,6 +16,7 @@ FMX_SRC = WHEEL_DIR / "fmx_resp.fmx"
 HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,6 +267,30 @@ int main(void) {
         free(p);
         malformed_passed++;
     }
+
+    // INT64_MIN and INT64_MAX exact boundaries (zero signed overflow)
+    {
+        RespParser *p = alloc_parser();
+        const char *m = ":-9223372036854775808\r\n";
+        feed_bytes(p, m, strlen(m));
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_INTEGER && r.int_val == INT64_MIN);
+        free(p);
+        valid_passed++;
+    }
+    {
+        RespParser *p = alloc_parser();
+        const char *m = ":9223372036854775807\r\n";
+        feed_bytes(p, m, strlen(m));
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_INTEGER && r.int_val == INT64_MAX);
+        free(p);
+        valid_passed++;
+    }
+    assert_parse_err(":-9223372036854775809\r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
+    assert_parse_err(":9223372036854775808\r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
 
     printf(
         "fmx_resp C23 ASan+UBSan PASS (valid=%d, malformed=%d, state_size=%zuB)\n",
