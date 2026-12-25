@@ -1755,8 +1755,39 @@ def main() -> int:
         obj_path = work / "fmx_lean4_kernel_lib.o"
         run([*cc, c23_flag, *base_flags, "-o", str(obj_path)], cwd=work)
         for std in ("c99", "c89"):
+            std_prefix = work / f"fmx_lean4_kernel_{std}"
+            std_c = std_prefix.with_suffix(".c")
             std_obj = work / f"fmx_lean4_kernel_{std}.o"
-            run([*cc, f"-std={std}", *base_flags, "-o", str(std_obj)], cwd=work)
+            run(
+                [
+                    str(args.fermix1),
+                    "emit",
+                    "--lib",
+                    f"--c-std={std}",
+                    str(FMX_SRC),
+                    str(std_prefix),
+                ],
+                cwd=work,
+            )
+            run(
+                [
+                    *cc,
+                    f"-std={std}",
+                    "-O2",
+                    "-ffreestanding",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wsign-compare",
+                    f"-I{work}",
+                    f"-I{args.runtime_dir}",
+                    "-c",
+                    str(std_c),
+                    "-o",
+                    str(std_obj),
+                ],
+                cwd=work,
+            )
 
         # ILP32 (-m32) check if multilib is supported
         ilp32_status = "SKIP"

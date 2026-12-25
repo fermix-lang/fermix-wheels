@@ -40,7 +40,7 @@ fn irq_vector_roundtrip(vector: u16) -> i32 {
     return 0;
 }
 
-fn main() -> i32 {
+fn main() -> i32 using (IO) {
     if !irq_vector_in_range(0) {
         return 2;
     }
