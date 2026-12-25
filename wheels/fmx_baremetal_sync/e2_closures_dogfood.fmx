@@ -62,7 +62,7 @@ fn with_epoch_guard(seed: u64, body: fn(u64) -> u64) -> u64 using (SyncCaps) {
     return res;
 }
 
-fn main() -> i32 using (SyncCaps) {
+fn main() -> i32 using (SyncCaps, IO) {
     if @sizeof.[DogfoodLock]() < 64 {
         return 1;
     }
