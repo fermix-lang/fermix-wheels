@@ -660,11 +660,14 @@ export "C" fn bpt_range_scan(
             guard = guard + 1;
         }
     }
+    if !page_valid(in p, pid) || rd_u8(in p, pid, 4) != 1 {
+        return BPT_CORRUPT;
+    }
     var count: usize = 0;
     var cur: u32 = pid;
     var steps: u32 = 0;
     while cur != NO_PAGE && steps <= PAGE_POOL as u32 {
-        if !page_valid(in p, cur) {
+        if !page_valid(in p, cur) || rd_u8(in p, cur, 4) != 1 {
             return BPT_CORRUPT;
         }
         let n: usize = rd_u16(in p, cur, 6) as usize;
