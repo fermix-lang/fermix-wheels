@@ -89,8 +89,36 @@ int main(void) {
     format_digest(sha256_finalize(st), hex);
     assert(strcmp(hex, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
 
+    // 6. Double-finalize equality (finalize must be non-destructive)
+    Sha256Digest d1 = sha256_finalize(st);
+    Sha256Digest d2 = sha256_finalize(st);
+    assert(memcmp(&d1, &d2, sizeof(Sha256Digest)) == 0);
+    format_digest(d1, hex);
+    assert(strcmp(hex, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+
+    // 7. Non-destructive incremental flow: update("a") -> finalize -> update("bc") -> finalize
+    sha256_init(st);
+    sha256_update_byte(st, (int64_t)'a');
+    Sha256Digest da1 = sha256_finalize(st);
+    Sha256Digest da2 = sha256_finalize(st);
+    assert(memcmp(&da1, &da2, sizeof(Sha256Digest)) == 0);
+    format_digest(da1, hex);
+    assert(strcmp(hex, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb") == 0);
+    sha256_update_byte(st, (int64_t)'b');
+    sha256_update_byte(st, (int64_t)'c');
+    format_digest(sha256_finalize(st), hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    // 8. Corrupted buf_len guard: must mask index instead of trapping OOB
+    sha256_init(st);
+    st->buf_len = 999;
+    (void)sha256_finalize(st);
+    assert(st->buf_len == 999);
+    sha256_update_byte(st, (int64_t)'x');
+    assert(st->buf_len == (999 & 63) + 1);
+
     free(st);
-    printf("fmx_sha256 C23 ASan+UBSan PASS (vectors=5, state_size=%zuB)\n", sizeof(Sha256State));
+    printf("fmx_sha256 C23 ASan+UBSan PASS (vectors=8, state_size=%zuB)\n", sizeof(Sha256State));
     return 0;
 }
 """
