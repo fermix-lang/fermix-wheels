@@ -6,7 +6,9 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -343,6 +345,69 @@ class WheelsHarnessTests(unittest.TestCase):
             self.assertTrue(any("README.zh-CN.md" in e for e in errors))
             self.assertTrue(any("AGENTS.md" in e for e in errors))
             self.assertTrue(any("broken local markdown link" in e for e in errors))
+
+
+
+    def test_download_raw_retries_transient_503_and_succeeds(self) -> None:
+        calls = 0
+
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"fermix-seed"
+
+        def fake_urlopen(_req: object, timeout: int = 30) -> _FakeResp:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise urllib.error.HTTPError(
+                    "https://raw.githubusercontent.com/test",
+                    503,
+                    "Backend.max_conn reached",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=None,
+                )
+            return _FakeResp()
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "fermix1.c"
+            with (
+                mock.patch("bootstrap_compiler.urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch("bootstrap_compiler.time.sleep") as mock_sleep,
+            ):
+                bc._download_raw("fermix-lang/fermix", "a" * 40, "bootstrap/seed/fermix1.c", dest)
+            self.assertEqual(dest.read_bytes(), b"fermix-seed")
+            self.assertEqual(calls, 3)
+            self.assertEqual(
+                [c.args[0] for c in mock_sleep.call_args_list],
+                [1.0, 2.0],
+            )
+
+    def test_download_raw_does_not_retry_404(self) -> None:
+        def fake_urlopen(_req: object, timeout: int = 30) -> object:
+            raise urllib.error.HTTPError(
+                "https://raw.githubusercontent.com/test",
+                404,
+                "Not Found",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "missing.c"
+            with (
+                mock.patch("bootstrap_compiler.urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch("bootstrap_compiler.time.sleep") as mock_sleep,
+                self.assertRaises(urllib.error.HTTPError) as ctx,
+            ):
+                bc._download_raw("fermix-lang/fermix", "a" * 40, "missing.c", dest)
+            self.assertEqual(ctx.exception.code, 404)
+            mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

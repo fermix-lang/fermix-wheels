@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -28,6 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLCHAIN_TOML = ROOT / "TOOLCHAIN.toml"
 COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SHA40_RE = COMMIT_SHA_RE
+TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+DOWNLOAD_MAX_ATTEMPTS = 4
+DOWNLOAD_INITIAL_BACKOFF_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -109,11 +113,33 @@ def _atomic_write_bytes(dest: Path, payload: bytes) -> None:
         raise
 
 
-def _download_raw(repo: str, ref: str, rel_path: str, dest: Path) -> None:
+def _download_raw(
+    repo: str,
+    ref: str,
+    rel_path: str,
+    dest: Path,
+    *,
+    max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
+    backoff_s: float = DOWNLOAD_INITIAL_BACKOFF_S,
+) -> None:
     url = f"https://raw.githubusercontent.com/{repo}/{ref}/{rel_path}"
     req = urllib.request.Request(url, headers={"User-Agent": "fermix-wheels-bootstrap"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = resp.read()
+    payload = b""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                payload = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in TRANSIENT_HTTP_CODES and attempt < max_attempts:
+                time.sleep(backoff_s * (2 ** (attempt - 1)))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < max_attempts:
+                time.sleep(backoff_s * (2 ** (attempt - 1)))
+                continue
+            raise
     if not payload:
         raise RuntimeError(f"Downloaded empty file from {url}")
     _atomic_write_bytes(dest, payload)
