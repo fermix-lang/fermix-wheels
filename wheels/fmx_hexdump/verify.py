@@ -75,6 +75,22 @@ int main(void) {
     assert(hexdump_line(0, too_big, 17, line, sizeof(line)).err == HexErr_ChunkTooLarge);
     assert(hexdump_line(0, tail5, 5, line, 10).err == HexErr_BufferTooSmall);
 
+    /* 5. Exact boundary checks: 63 + chunk.len bytes required */
+    uint8_t empty[1] = {0};
+    assert(hexdump_line(0, empty, 0, line, 62).err == HexErr_BufferTooSmall);
+    HexResult b0 = hexdump_line(0, empty, 0, line, 63);
+    assert(b0.err == HexErr_Ok && b0.written == 63);
+
+    assert(hexdump_line(0x00000020, tail5, 5, line, 67).err == HexErr_BufferTooSmall);
+    HexResult b5 = hexdump_line(0x00000020, tail5, 5, line, 68);
+    assert(b5.err == HexErr_Ok && b5.written == 68);
+    assert(memcmp(line, expected5, 68) == 0);
+
+    assert(hexdump_line(0x00000010, sample16, 16, line, 78).err == HexErr_BufferTooSmall);
+    HexResult b16 = hexdump_line(0x00000010, sample16, 16, line, 79);
+    assert(b16.err == HexErr_Ok && b16.written == 79);
+    assert(memcmp(line, expected16, 79) == 0);
+
     printf("[fmx_hexdump] PASS: canonical hexdump -C + hex_encode/decode + 5 adversarial PoCs\n");
     return 0;
 }
