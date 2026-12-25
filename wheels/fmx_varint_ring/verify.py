@@ -187,6 +187,15 @@ int main(void) {
     auto u32_ovf = varint_decode_u32(&r);
     assert(!u32_ovf.is_ok && u32_ovf.u.err == CodecErr_Overflow);
 
+    // 12b. Desynced head/tail/len C-ABI state must fail closed via ring_is_sane
+    ring_clear(&r);
+    r.head = 0;
+    r.tail = 2;
+    r.len = 1;
+    assert(!ring_push_byte(&r, 0x01).is_ok);
+    assert(!ring_pop_byte(&r).is_ok);
+    assert(!varint_decode_u64(&r).is_ok);
+
     // 13. Throughput benchmark: 200,000 Varint+ZigZag i64 encode+decode ops
     ring_clear(&r);
     const uint64_t iters = 200000ULL;
