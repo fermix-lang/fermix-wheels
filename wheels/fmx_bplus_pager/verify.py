@@ -224,6 +224,32 @@ int main(void) {
     assert(bpt_check_invariants(&p) != 0);
     assert(bpt_get(&p, 100, &val) == BPT_CORRUPT);
 
+    /* 5b. Valid-CRC leaf next pointing to internal node must return BPT_CORRUPT */
+    bpt_init(&p);
+    for (uint64_t i = 0; i < 40; ++i) {
+        assert(bpt_insert(&p, i * 2 + 1, i) == BPT_OK);
+    }
+    assert(bpt_tree_height(&p) >= 2);
+    {
+        uint32_t lf = p.first_leaf;
+        uint32_t root_id = (uint32_t)p.root;
+        assert(p.pages[lf * PAGE_SIZE + 4] == 1 && p.pages[root_id * PAGE_SIZE + 4] == 2);
+        p.pages[lf * PAGE_SIZE + 8] = (uint8_t)(root_id & 0xFFU);
+        p.pages[lf * PAGE_SIZE + 9] = (uint8_t)((root_id >> 8) & 0xFFU);
+        uint32_t crc = 0xFFFFFFFFU;
+        for (size_t off = 4; off < PAGE_SIZE; ++off) {
+            crc ^= p.pages[lf * PAGE_SIZE + off];
+            for (int b = 0; b < 8; ++b) {
+                crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+            }
+        }
+        crc ^= 0xFFFFFFFFU;
+        for (size_t i = 0; i < 4; ++i) {
+            p.pages[lf * PAGE_SIZE + i] = (uint8_t)((crc >> (8 * i)) & 0xFFU);
+        }
+        assert(bpt_range_scan(&p, 0, 1000, keys, 256, vals, 256) == BPT_CORRUPT);
+    }
+
     /* 6. Pool exhaustion stays consistent */
     bpt_init(&p);
     int inserted = 0;
