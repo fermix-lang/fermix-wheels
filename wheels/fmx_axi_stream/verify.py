@@ -112,6 +112,56 @@ int main(void) {
     assert(axis_fifo_push(&fifo, beats[0]) == -1);
     assert(fifo.dropped == 1);
 
+    // 5b. Atomic axis_fifo_drain_frame edge-case & precedence checks
+    // ERR_EMPTY (-2) with out_beats.len == 0 leaves queue untouched
+    axis_fifo_init(&fifo);
+    assert(axis_fifo_drain_frame(&fifo, drained, 0) == -2);
+    assert(fifo.head == 0 && fifo.tail == 0 && fifo.count == 0);
+
+    // ERR_MISSING_TLAST (-5) with 2 non-TLAST beats & precedence over out_beats.len == 0
+    assert(axis_fifo_push(&fifo, beats[0]) == 0);
+    assert(axis_fifo_push(&fifo, beats[1]) == 0);
+    assert(axis_fifo_drain_frame(&fifo, drained, 0) == -5);
+    assert(fifo.head == 0 && fifo.tail == 2 && fifo.count == 2);
+    assert(axis_fifo_drain_frame(&fifo, drained, 8) == -5);
+    assert(fifo.head == 0 && fifo.tail == 2 && fifo.count == 2);
+
+    // ERR_BUF_TOO_SMALL (-3) with 3-beat frame into len=2 leaves queue untouched, then len=3 drains
+    assert(axis_fifo_push(&fifo, beats[2]) == 0);
+    assert(axis_fifo_drain_frame(&fifo, drained, 2) == -3);
+    assert(fifo.head == 0 && fifo.tail == 3 && fifo.count == 3);
+    assert(axis_fifo_drain_frame(&fifo, drained, 3) == 3);
+    assert(fifo.head == 3 && fifo.tail == 3 && fifo.count == 0);
+    assert(axis_unpack_frame(drained, 3, unpacked, 32, &out_len) == 3);
+    assert(out_len == 19 && memcmp(payload, unpacked, 19) == 0);
+
+    // Ring wrap-around atomicity (head == 30, slots 30, 31, 0)
+    axis_fifo_init(&fifo);
+    fifo.head = 30;
+    fifo.tail = 30;
+    fifo.count = 0;
+    assert(axis_fifo_push(&fifo, beats[0]) == 0);
+    assert(axis_fifo_push(&fifo, beats[1]) == 0);
+    assert(fifo.head == 30 && fifo.tail == 0 && fifo.count == 2);
+    assert(axis_fifo_drain_frame(&fifo, drained, 0) == -5);
+    assert(fifo.head == 30 && fifo.tail == 0 && fifo.count == 2);
+    assert(axis_fifo_push(&fifo, beats[2]) == 0);
+    assert(fifo.head == 30 && fifo.tail == 1 && fifo.count == 3);
+    assert(axis_fifo_drain_frame(&fifo, drained, 2) == -3);
+    assert(fifo.head == 30 && fifo.tail == 1 && fifo.count == 3);
+    assert(axis_fifo_drain_frame(&fifo, drained, 3) == 3);
+    assert(fifo.head == 1 && fifo.tail == 1 && fifo.count == 0);
+    assert(axis_unpack_frame(drained, 3, unpacked, 32, &out_len) == 3);
+    assert(out_len == 19 && memcmp(payload, unpacked, 19) == 0);
+
+    // Corrupt q.count = 33 returns ERR_FRAME_TOO_LARGE (-8) without mutating q
+    axis_fifo_init(&fifo);
+    fifo.head = 5;
+    fifo.tail = 6;
+    fifo.count = 33;
+    assert(axis_fifo_drain_frame(&fifo, drained, 8) == -8);
+    assert(fifo.head == 5 && fifo.tail == 6 && fifo.count == 33);
+
     // 6. 2-register AXI4-Stream Skid Buffer backpressure cycle test
     AxisSkidBuf sb;
     axis_skid_init(&sb);
