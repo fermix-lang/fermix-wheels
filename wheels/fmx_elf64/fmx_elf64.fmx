@@ -182,10 +182,18 @@ export "C" fn elf64_push_byte(inout p: Elf64Parser, b: i64) -> i64 {
 
 export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
     p.valid = 0;
+    p.e_type = 0;
+    p.e_machine = 0;
+    p.e_entry = 0;
+    p.e_phoff = 0;
+    p.e_phnum = 0;
     p.load_count = 0;
 
     if p.img_len < 64 {
         return ERR_TOO_SHORT;
+    }
+    if p.img_len > MAX_IMAGE_BYTES {
+        return ERR_BUF_FULL;
     }
     let img_len_u64: u64 = p.img_len as u64;
 
@@ -240,13 +248,8 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
         return ERR_PHDR_BOUNDS;
     }
 
-    p.e_type = hdr_type;
-    p.e_machine = hdr_machine;
-    p.e_entry = hdr_entry;
-    p.e_phoff = hdr_phoff;
-    p.e_phnum = hdr_phnum;
-
     // 4. Parse & strictly validate all program headers (extracting PT_LOAD segments)
+    var load_cnt: i64 = 0;
     var entry_in_exec: bool = false;
     var i: u64 = 0;
     while i < hdr_phnum {
@@ -260,7 +263,7 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
         let p_align: u64 = read_u64_le(in p, ph_off + 48);
 
         if p_type == PT_LOAD {
-            if p.load_count >= MAX_LOAD_SEGS {
+            if load_cnt >= MAX_LOAD_SEGS {
                 return ERR_TOO_MANY_LOAD;
             }
             if p_filesz > p_memsz {
@@ -290,21 +293,21 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
             }
             // Reject overlapping PT_LOAD virtual address ranges
             var j: i64 = 0;
-            while j < p.load_count {
+            while j < load_cnt {
                 if ranges_overlap(p_vaddr, p_memsz, p.seg_vaddr[j], p.seg_memsz[j]) {
                     return ERR_SEG_OVERLAP;
                 }
                 j = j + 1;
             }
 
-            let slot: i64 = p.load_count;
+            let slot: i64 = load_cnt;
             p.seg_vaddr[slot] = p_vaddr;
             p.seg_offset[slot] = p_offset;
             p.seg_filesz[slot] = p_filesz;
             p.seg_memsz[slot] = p_memsz;
             p.seg_flags[slot] = p_flags;
             p.seg_align[slot] = p_align;
-            p.load_count = slot + 1;
+            load_cnt = slot + 1;
 
             // Check if entry point lies inside this executable PT_LOAD segment
             if (p_flags & PF_X) != 0 && p_memsz > 0 {
@@ -316,13 +319,19 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
         i = i + 1;
     }
 
-    if p.load_count == 0 {
+    if load_cnt == 0 {
         return ERR_NO_LOAD_SEGS;
     }
     if !entry_in_exec {
         return ERR_ENTRY_OUT_OF_RANGE;
     }
 
+    p.e_type = hdr_type;
+    p.e_machine = hdr_machine;
+    p.e_entry = hdr_entry;
+    p.e_phoff = hdr_phoff;
+    p.e_phnum = hdr_phnum;
+    p.load_count = load_cnt;
     p.valid = 1;
     return OK;
 }
@@ -332,58 +341,70 @@ export "C" fn elf64_is_valid(inout p: Elf64Parser) -> i64 {
 }
 
 export "C" fn elf64_entry(inout p: Elf64Parser) -> u64 {
+    if p.valid != 1 {
+        return 0;
+    }
     return p.e_entry;
 }
 
 export "C" fn elf64_machine(inout p: Elf64Parser) -> u64 {
+    if p.valid != 1 {
+        return 0;
+    }
     return p.e_machine;
 }
 
 export "C" fn elf64_type(inout p: Elf64Parser) -> u64 {
+    if p.valid != 1 {
+        return 0;
+    }
     return p.e_type;
 }
 
 export "C" fn elf64_load_count(inout p: Elf64Parser) -> i64 {
+    if p.valid != 1 {
+        return 0;
+    }
     return p.load_count;
 }
 
 export "C" fn elf64_seg_vaddr(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_vaddr[idx];
 }
 
 export "C" fn elf64_seg_offset(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_offset[idx];
 }
 
 export "C" fn elf64_seg_filesz(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_filesz[idx];
 }
 
 export "C" fn elf64_seg_memsz(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_memsz[idx];
 }
 
 export "C" fn elf64_seg_flags(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_flags[idx];
 }
 
 export "C" fn elf64_seg_align(inout p: Elf64Parser, idx: i64) -> u64 {
-    if idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
+    if p.valid != 1 || idx < 0 || idx >= p.load_count || idx >= MAX_LOAD_SEGS {
         return 0;
     }
     return p.seg_align[idx];
