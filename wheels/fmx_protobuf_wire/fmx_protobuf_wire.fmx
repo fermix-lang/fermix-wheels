@@ -2,9 +2,10 @@ module fmx_protobuf_wire;
 
 // Pure-Fermix zero-alloc freestanding Protobuf wire-format codec & validator.
 // Zero raw(FFI), zero extern "C", zero heap, @no_recursion, bounded loops.
-// Covers base-128 Varint (<=10 bytes, 10th-byte overflow/overlong gates),
-// ZigZag i64, field tag validation, and bounded message scanning with
-// explicit cursor guards for BCE-friendly indexing.
+// Covers base-128 Varint (<=10 bytes, 10th-byte overflow/overlong gates;
+// non-canonical varints <=10 bytes are intentionally accepted per standard
+// Protobuf wire format), ZigZag i64, field tag validation, and bounded
+// message scanning with explicit cursor guards for BCE-friendly indexing.
 
 const FIELD_NUM_MAX: u64 = 536870911;
 const WIRE_VARINT: u8 = 0;
@@ -67,6 +68,9 @@ export "C" fn pb_zigzag_decode_i64(u: u64) -> i64 {
     return (half ^ sign_mask) as i64;
 }
 
+// Standard Protobuf wire format permits non-canonical (over-encoded) varints
+// up to 10 bytes (e.g., [0x80, 0x00] for 0); this decoder intentionally accepts
+// them while rejecting >10-byte encodings and 10th-byte values > 0x01.
 @no_recursion
 export "C" fn pb_varint_decode(buf: [u8], offset: u32) -> PbVarint {
     var out: PbVarint = @zeroed();
@@ -165,10 +169,6 @@ export "C" fn pb_tag_decode(buf: [u8], offset: u32) -> PbTag {
     let raw_tag: u64 = v.value;
     let wt_u64: u64 = raw_tag & (7 as u64);
     let field_u64: u64 = raw_tag >> (3 as u64);
-    if wt_u64 > 7 {
-        out.err = PbErr.InvalidWireType;
-        return out;
-    }
     let wt: u8 = wt_u64 as u8;
     if wt == 3 || wt == 4 {
         out.err = PbErr.UnsupportedGroup;
