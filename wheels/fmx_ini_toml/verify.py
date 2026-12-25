@@ -127,8 +127,87 @@ int main(void) {
     assert(ini_validate((const uint8_t *)bad_quote, strlen(bad_quote), &count) == -5);
     assert(ini_validate((const uint8_t *)trailing, strlen(trailing), &count) == -6);
 
+    // Section trailing-garbage symmetry (ini_validate vs ini_get_value)
+    const char *sec_garbage = "[sec] trailing\nk = 1\n";
+    const char *sec_garbage2 = "[sec]x\nk = 1\n";
+    const char *bad_before_ok = "[bad] garbage\n[ok]\nk = 1\n";
+    const char *sec_hash_comment = "[sec] # ok comment\nk = 7\n";
+    const char *sec_semi_comment = "[sec] ; ok comment\nk = 9\n";
+
+    assert(ini_validate((const uint8_t *)sec_garbage, strlen(sec_garbage), &count) == -2);
+    assert(
+        ini_get_value(
+            (const uint8_t *)sec_garbage, strlen(sec_garbage),
+            (const uint8_t *)"sec", 3, (const uint8_t *)"k", 1, &sp
+        ) == -2
+    );
+    assert(
+        ini_get_value(
+            (const uint8_t *)sec_garbage2, strlen(sec_garbage2),
+            (const uint8_t *)"sec", 3, (const uint8_t *)"k", 1, &sp
+        ) == -2
+    );
+    assert(
+        ini_get_value(
+            (const uint8_t *)bad_before_ok, strlen(bad_before_ok),
+            (const uint8_t *)"ok", 2, (const uint8_t *)"k", 1, &sp
+        ) == -2
+    );
+    assert(
+        ini_get_value(
+            (const uint8_t *)sec_hash_comment, strlen(sec_hash_comment),
+            (const uint8_t *)"sec", 3, (const uint8_t *)"k", 1, &sp
+        ) == 0
+    );
+    assert(
+        ini_parse_i64(
+            (const uint8_t *)sec_hash_comment, strlen(sec_hash_comment), sp, &ival
+        ) == 0 && ival == 7
+    );
+    assert(
+        ini_get_value(
+            (const uint8_t *)sec_semi_comment, strlen(sec_semi_comment),
+            (const uint8_t *)"sec", 3, (const uint8_t *)"k", 1, &sp
+        ) == 0
+    );
+    assert(
+        ini_parse_i64(
+            (const uint8_t *)sec_semi_comment, strlen(sec_semi_comment), sp, &ival
+        ) == 0 && ival == 9
+    );
+
+    // ini_parse_i64 boundary & overflow checks
+    const char *s_max = "9223372036854775807";
+    const char *s_min = "-9223372036854775808";
+    const char *s_ovf = "9223372036854775808";
+    const char *s_unf = "-9223372036854775809";
+    const char *s_empty = "";
+    const char *s_plus = "+";
+    const char *s_minus = "-";
+    const char *s_pzero = "+0";
+    const char *s_mzero = "-0";
+    IniSpan bsp;
+    bsp.start = 0; bsp.len = strlen(s_max);
+    assert(ini_parse_i64((const uint8_t *)s_max, bsp.len, bsp, &ival) == 0 && ival == INT64_MAX);
+    bsp.len = strlen(s_min);
+    assert(ini_parse_i64((const uint8_t *)s_min, bsp.len, bsp, &ival) == 0 && ival == INT64_MIN);
+    bsp.len = strlen(s_ovf);
+    assert(ini_parse_i64((const uint8_t *)s_ovf, bsp.len, bsp, &ival) != 0);
+    bsp.len = strlen(s_unf);
+    assert(ini_parse_i64((const uint8_t *)s_unf, bsp.len, bsp, &ival) != 0);
+    bsp.len = strlen(s_empty);
+    assert(ini_parse_i64((const uint8_t *)s_empty, bsp.len, bsp, &ival) != 0);
+    bsp.len = strlen(s_plus);
+    assert(ini_parse_i64((const uint8_t *)s_plus, bsp.len, bsp, &ival) != 0);
+    bsp.len = strlen(s_minus);
+    assert(ini_parse_i64((const uint8_t *)s_minus, bsp.len, bsp, &ival) != 0);
+    bsp.len = strlen(s_pzero);
+    assert(ini_parse_i64((const uint8_t *)s_pzero, bsp.len, bsp, &ival) == 0 && ival == 0);
+    bsp.len = strlen(s_mzero);
+    assert(ini_parse_i64((const uint8_t *)s_mzero, bsp.len, bsp, &ival) == 0 && ival == 0);
+
     printf(
-        "[fmx_ini_toml] PASS: sections + quoted/unquoted values + bool/i64 + 6 syntax rejections"
+        "[fmx_ini_toml] PASS: sections + i64 boundaries + trailing-garbage parity\n"
     );
     return 0;
 }
