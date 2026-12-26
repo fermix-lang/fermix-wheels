@@ -314,6 +314,10 @@ export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
         out.err = TarErr.SizeOverflow;
         return out;
     }
+    if next_off > total {
+        out.err = TarErr.TruncatedPayload;
+        return out;
+    }
 
     if !validate_tar_path_component(archive, offset, 100, true) ||
        !validate_tar_path_component(archive, offset + 345, 155, true) {
