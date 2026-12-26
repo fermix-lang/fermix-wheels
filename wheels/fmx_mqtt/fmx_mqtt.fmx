@@ -35,6 +35,7 @@ pub enum MqttError {
     InvalidQos,
     InvalidTopicLen,
     BufferTooSmall,
+    InvalidPacketId,
 }
 
 pub frozen struct MqttFixedHeader {
@@ -237,6 +238,7 @@ export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
         MqttError.InvalidQos => { hdr.err = MqttError.InvalidQos; return hdr; },
         MqttError.InvalidTopicLen => { hdr.err = MqttError.InvalidTopicLen; return hdr; },
         MqttError.BufferTooSmall => { hdr.err = MqttError.BufferTooSmall; return hdr; },
+        MqttError.InvalidPacketId => { hdr.err = MqttError.InvalidPacketId; return hdr; },
     }
 
     let header_bytes: u8 = (consumed + 1) as u8;
@@ -274,6 +276,7 @@ export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
         MqttError.InvalidQos => { view.err = MqttError.InvalidQos; return view; },
         MqttError.InvalidTopicLen => { view.err = MqttError.InvalidTopicLen; return view; },
         MqttError.BufferTooSmall => { view.err = MqttError.BufferTooSmall; return view; },
+        MqttError.InvalidPacketId => { view.err = MqttError.InvalidPacketId; return view; },
     }
 
     var is_pub: u8 = 0;
@@ -350,6 +353,10 @@ export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
         let pid_hi: u16 = (buf[pos] as u16) << 8;
         let pid_lo: u16 = buf[pos + 1] as u16;
         pkt_id = pid_hi | pid_lo;
+        if pkt_id == 0 {
+            view.err = MqttError.InvalidPacketId;
+            return view;
+        }
         pos = pid_end;
     }
 

@@ -83,7 +83,41 @@ int main(void) {
     const uint8_t tcp_trunc[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x50, 0x01, 0x03 };
     assert(modbus_parse_tcp_header(tcp_trunc, sizeof(tcp_trunc)).err == ModbusError_FrameTooShort);
 
-    printf("[fmx_modbus] PASS: RTU CRC-16 + FC03/FC10/Exception + MBAP TCP + 5 adversarial PoCs\n");
+    /* 8. Reserved function code base_fc == 0 is rejected (normal and exception) */
+    uint8_t rsv_fc0[6] = { 0x01, 0x00, 0x00, 0x00, 0, 0 };
+    append_crc(rsv_fc0, 4);
+    assert(modbus_parse_rtu(rsv_fc0, sizeof(rsv_fc0)).err == ModbusError_InvalidFuncCode);
+
+    uint8_t rsv_exc0[5] = { 0x01, 0x80, 0x01, 0, 0 };
+    append_crc(rsv_exc0, 3);
+    assert(modbus_parse_rtu(rsv_exc0, sizeof(rsv_exc0)).err == ModbusError_InvalidFuncCode);
+
+    const uint8_t tcp_rsv_fc0[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00 };
+    assert(
+        modbus_parse_tcp_header(tcp_rsv_fc0, sizeof(tcp_rsv_fc0)).err ==
+        ModbusError_InvalidFuncCode
+    );
+
+    const uint8_t tcp_rsv_exc0[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01, 0x80 };
+    assert(
+        modbus_parse_tcp_header(tcp_rsv_exc0, sizeof(tcp_rsv_exc0)).err ==
+        ModbusError_InvalidFuncCode
+    );
+
+    /* 9. Reserved RTU slave address 248..255 rejected; 247 remains valid */
+    uint8_t rsv_slave[8] = { 0xF8, 0x03, 0x00, 0x00, 0x00, 0x02, 0, 0 };
+    append_crc(rsv_slave, 6);
+    assert(modbus_parse_rtu(rsv_slave, sizeof(rsv_slave)).err == ModbusError_InvalidSlaveId);
+
+    uint8_t max_slave[8] = { 0xF7, 0x03, 0x00, 0x00, 0x00, 0x02, 0, 0 };
+    append_crc(max_slave, 6);
+    r = modbus_parse_rtu(max_slave, sizeof(max_slave));
+    assert(r.err == ModbusError_Ok && r.slave_id == 247);
+
+    printf(
+        "[fmx_modbus] PASS: RTU CRC-16 + FC03/FC10/Exception + MBAP TCP "
+        "+ reserved FC/slave gates\n"
+    );
     return 0;
 }
 """

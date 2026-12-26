@@ -17,6 +17,7 @@ pub enum ModbusError {
     InvalidQuantity,
     ByteCountMismatch,
     RegisterOverflow,
+    InvalidSlaveId,
 }
 
 pub frozen struct ModbusRtuFrame {
@@ -117,6 +118,19 @@ export "C" fn modbus_parse_rtu(frame: [u8]) -> ModbusRtuFrame {
     let raw_fc: u8 = frame[1];
     let is_exc: u8 = @bf_get.[u8](raw_fc, 7, 1);
     let base_fc: u8 = @bf_get.[u8](raw_fc, 0, 7);
+
+    if slave_id >= 248 {
+        out.slave_id = slave_id;
+        out.err = ModbusError.InvalidSlaveId;
+        return out;
+    }
+    if base_fc == 0 {
+        out.slave_id = slave_id;
+        out.func_code = base_fc;
+        out.is_exception = is_exc;
+        out.err = ModbusError.InvalidFuncCode;
+        return out;
+    }
 
     out.slave_id = slave_id;
     out.func_code = base_fc;
@@ -235,12 +249,23 @@ export "C" fn modbus_parse_tcp_header(frame: [u8]) -> ModbusTcpHeader {
     }
 
     let raw_fc: u8 = frame[7];
+    let base_fc: u8 = @bf_get.[u8](raw_fc, 0, 7);
+    if base_fc == 0 {
+        hdr.trans_id = trans_id;
+        hdr.proto_id = proto_id;
+        hdr.pdu_len = mbap_len - 1;
+        hdr.unit_id = frame[6];
+        hdr.is_exception = @bf_get.[u8](raw_fc, 7, 1);
+        hdr.func_code = base_fc;
+        hdr.err = ModbusError.InvalidFuncCode;
+        return hdr;
+    }
     hdr.trans_id = trans_id;
     hdr.proto_id = proto_id;
     hdr.pdu_len = mbap_len - 1;
     hdr.unit_id = frame[6];
     hdr.is_exception = @bf_get.[u8](raw_fc, 7, 1);
-    hdr.func_code = @bf_get.[u8](raw_fc, 0, 7);
+    hdr.func_code = base_fc;
     hdr.err = ModbusError.Ok;
     return hdr;
 }
