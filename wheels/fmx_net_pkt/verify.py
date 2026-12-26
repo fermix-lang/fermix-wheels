@@ -91,6 +91,38 @@ int main(void) {
     assert(arp.spa == 0xc0a8010aU && arp.tpa == 0xc0a80101U);
     assert(net_parse_arp(arp_pkt, 27, &arp) == -1);
 
+    // ARP reply (oper=2) is accepted; reserved/non-RFC 826 fields are rejected.
+    uint8_t arp_reply[28];
+    memcpy(arp_reply, arp_pkt, 28);
+    arp_reply[7] = 2;
+    assert(net_parse_arp(arp_reply, sizeof(arp_reply), &arp) == 0);
+    assert(arp.oper == 2);
+
+    uint8_t bad_arp[28];
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[4] = 5; // hlen != 6
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[5] = 6; // plen != 4
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[1] = 6; // htype=6 (IEEE 802) not Ethernet
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[2] = 0x86;
+    bad_arp[3] = 0xdd; // ptype=0x86DD (IPv6)
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[6] = 0;
+    bad_arp[7] = 0; // oper=0
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[7] = 3; // RARP request oper=3 rejected
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+    memcpy(bad_arp, arp_pkt, 28);
+    bad_arp[7] = 9; // InARP reply oper=9 rejected
+    assert(net_parse_arp(bad_arp, sizeof(bad_arp), &arp) == -5);
+
     // 4. TCP segment with 4-byte options (data_off = 6 -> 24B header) + 3B payload
     const uint8_t tcp_pkt[27] = {
         0x01, 0xbb, 0xc3, 0x50,
