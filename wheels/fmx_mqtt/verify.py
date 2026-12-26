@@ -130,7 +130,24 @@ int main(void) {
     assert(mqtt_parse_fixed_header(buf, sizeof(poc_qos0_dup)).err == MqttError_InvalidPacketType);
     free(buf);
 
-    printf("[fmx_mqtt] PASS: 9 varint roundtrips + QoS=1/AUTH + 12 adversarial PoCs\n");
+    /* MQTT 3.1.1 §2.3.1: Packet Identifier 0 is invalid when QoS > 0 */
+    const uint8_t valid_qos0[] = { 0x30, 0x04, 0x00, 0x01, 'a', 'x' };
+    buf = heap_copy(valid_qos0, sizeof(valid_qos0));
+    v = mqtt_parse_publish(buf, sizeof(valid_qos0));
+    assert(v.err == MqttError_Ok && v.qos == 0 && v.packet_id == 0 && v.payload_len == 1);
+    free(buf);
+
+    const uint8_t poc_pid0_qos1[] = { 0x32, 0x05, 0x00, 0x01, 'a', 0x00, 0x00 };
+    buf = heap_copy(poc_pid0_qos1, sizeof(poc_pid0_qos1));
+    assert(mqtt_parse_publish(buf, sizeof(poc_pid0_qos1)).err == MqttError_InvalidPacketId);
+    free(buf);
+
+    const uint8_t poc_pid0_qos2[] = { 0x34, 0x05, 0x00, 0x01, 'a', 0x00, 0x00 };
+    buf = heap_copy(poc_pid0_qos2, sizeof(poc_pid0_qos2));
+    assert(mqtt_parse_publish(buf, sizeof(poc_pid0_qos2)).err == MqttError_InvalidPacketId);
+    free(buf);
+
+    printf("[fmx_mqtt] PASS: 9 varint roundtrips + QoS=1/AUTH + 14 adversarial PoCs\n");
     return 0;
 }
 """

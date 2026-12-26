@@ -118,14 +118,12 @@ fn align8_u64(v: u64) -> u64 {
 
 fn crc32_step(crc_in: u32, byte_val: u8) -> u32 {
     var c: u32 = crc_in ^ (byte_val as u32);
-    var bit: u32 = 0;
-    while bit < 8 {
+    for bit in 0..8 {
         if (c & 1) != 0 {
             c = (c >> 1) ^ 0xEDB88320;
         } else {
-            c = c >> 1;
+            c >>= 1;
         }
-        bit += 1;
     }
     return c;
 }
@@ -134,10 +132,8 @@ export "C" fn asset_ieee_crc32(buf: [u8], off: u64, size: u64) -> u32 {
     let start: usize = off as usize;
     let count: usize = size as usize;
     var crc: u32 = 0xFFFFFFFF;
-    var i: usize = 0;
-    while i < count {
+    for i in 0..count {
         crc = crc32_step(crc, buf[start + i]);
-        i += 1;
     }
     return crc ^ 0xFFFFFFFF;
 }
@@ -215,8 +211,7 @@ fn cmp_spans(buf: [u8], off_a: usize, len_a: usize, off_b: usize, len_b: usize) 
     if len_b < min_len {
         min_len = len_b;
     }
-    var i: usize = 0;
-    while i < min_len {
+    for i in 0..min_len {
         let ba: u8 = buf[off_a + i];
         let bb: u8 = buf[off_b + i];
         if ba < bb {
@@ -225,7 +220,6 @@ fn cmp_spans(buf: [u8], off_a: usize, len_a: usize, off_b: usize, len_b: usize) 
         if ba > bb {
             return 1;
         }
-        i += 1;
     }
     if len_a < len_b {
         return -1;
@@ -241,8 +235,7 @@ fn cmp_span_with_slice(buf: [u8], off_a: usize, len_a: usize, key: [u8]) -> i32 
     if key.len < min_len {
         min_len = key.len;
     }
-    var i: usize = 0;
-    while i < min_len {
+    for i in 0..min_len {
         let ba: u8 = buf[off_a + i];
         let bb: u8 = key[i];
         if ba < bb {
@@ -251,7 +244,6 @@ fn cmp_span_with_slice(buf: [u8], off_a: usize, len_a: usize, key: [u8]) -> i32 
         if ba > bb {
             return 1;
         }
-        i += 1;
     }
     if len_a < key.len {
         return -1;
@@ -336,8 +328,7 @@ export "C" fn asset_pkg_validate(buf: [u8], inout out_entry_count: u32) -> i64 {
     var prev_abs_off: usize = 0;
     var prev_len: usize = 0;
     var has_prev: u32 = 0;
-    var idx: u32 = 0;
-    while idx < entry_count {
+    for idx in 0..entry_count {
         let off: usize = FMXPKG_HEADER_SIZE + (idx as usize) * FMXPKG_TOC_SIZE;
         let name_off: u64 = read_u32_le(buf, off) as u64;
         let name_len: u64 = read_u32_le(buf, off + 4) as u64;
@@ -395,7 +386,6 @@ export "C" fn asset_pkg_validate(buf: [u8], inout out_entry_count: u32) -> i64 {
             return ERR_CRC;
         }
         expected_payload_off = aligned_end;
-        idx += 1;
     }
 
     if expected_name_off != st_sz || expected_payload_off != total_size {
@@ -502,8 +492,7 @@ export "C" fn asset_enc_validate(table: [u8], inout out_count: u32) -> i64 {
 
     var prev_cp: Codepoint = 0;
     var has_prev: u32 = 0;
-    var i: u32 = 0;
-    while i < count {
+    for i in 0..count {
         let off: usize = FMXENC_HEADER_SIZE + (i as usize) * FMXENC_ENTRY_SIZE;
         let cp: Codepoint = read_u32_le(table, off);
         let data_off: u64 = read_u32_le(table, off + 4) as u64;
@@ -516,7 +505,6 @@ export "C" fn asset_enc_validate(table: [u8], inout out_count: u32) -> i64 {
         }
         prev_cp = cp;
         has_prev = 1;
-        i += 1;
     }
 
     out_count = count;

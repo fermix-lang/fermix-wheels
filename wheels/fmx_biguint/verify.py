@@ -602,6 +602,128 @@ static void test_random_decimal_multilimb(void) {
     }
 }
 
+static void test_corrupted_c_abi_inputs(void) {
+    BigUint one = from_u64(1);
+    BigUint out = from_u64(7);
+    BigUint bad = zero_big();
+    int64_t n = 99;
+    uint8_t buf[64];
+
+    // Corrupted len values must be rejected before any limb indexing.
+    int64_t bad_lens[4] = {-1, big_max_limbs() + 1, 1000000, -1000000};
+    for (int i = 0; i < 4; i++) {
+        bad = zero_big();
+        bad.len = bad_lens[i];
+        bad.limbs[0] = 0xDEADBEEFULL;
+
+        out = from_u64(7);
+        assert(big_add(bad, one, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_add(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_sub_sat(bad, one, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_sub_checked(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_mul(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_pow(bad, one, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_pow(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_shl(bad, 1, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_shr(bad, 1, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+
+        BigUint q = from_u64(9);
+        BigUint r = from_u64(9);
+        assert(big_div_rem(bad, one, &q, &r) == BigUintErr_CapacityExceeded);
+        check_zero(&q);
+        check_zero(&r);
+        q = from_u64(9);
+        r = from_u64(9);
+        assert(big_div_rem(one, bad, &q, &r) == BigUintErr_CapacityExceeded);
+        check_zero(&q);
+        check_zero(&r);
+        q = from_u64(9);
+        assert(big_div(one, bad, &q) == BigUintErr_CapacityExceeded);
+        check_zero(&q);
+        r = from_u64(9);
+        assert(big_mod(one, bad, &r) == BigUintErr_CapacityExceeded);
+        check_zero(&r);
+
+        n = 99;
+        memset(buf, 0xAA, sizeof(buf));
+        assert(big_to_decimal(bad, buf, sizeof(buf), &n) == BigUintErr_CapacityExceeded);
+        assert(n == 0);
+
+        assert(big_cmp(bad, one) == 0);
+        assert(big_cmp(one, bad) == 0);
+        assert(big_beq(bad, bad) == 0);
+        assert(big_ble(bad, one) == 0);
+        assert(big_is_zero(bad) == 0);
+        assert(big_bit_len(bad) == 0);
+    }
+
+    // Non-canonical zero divisors (e.g. [0, 0] with len=2) are normalized and
+    // rejected as DivisionByZero instead of dividing by a bogus value.
+    BigUint z = zero_big();
+    z.len = 2;
+    z.limbs[0] = 0;
+    z.limbs[1] = 0;
+    BigUint q = from_u64(9);
+    BigUint r = from_u64(9);
+    assert(big_div_rem(from_u64(123), z, &q, &r) == BigUintErr_DivisionByZero);
+    check_zero(&q);
+    check_zero(&r);
+    q = from_u64(9);
+    assert(big_div(from_u64(123), z, &q) == BigUintErr_DivisionByZero);
+    check_zero(&q);
+    r = from_u64(9);
+    assert(big_mod(from_u64(123), z, &r) == BigUintErr_DivisionByZero);
+    check_zero(&r);
+
+    // Non-canonical non-zero inputs are normalized to canonical values.
+    BigUint nc_a = zero_big();
+    nc_a.len = 2;
+    nc_a.limbs[0] = 123;
+    nc_a.limbs[1] = 0;
+    BigUint nc_b = zero_big();
+    nc_b.len = 2;
+    nc_b.limbs[0] = 5;
+    nc_b.limbs[1] = 0;
+    q = zero_big();
+    r = zero_big();
+    assert(big_div_rem(nc_a, nc_b, &q, &r) == BigUintErr_Ok);
+    assert_eq_u64(&q, 24);
+    assert_eq_u64(&r, 3);
+    assert(big_add(nc_a, nc_b, &out) == BigUintErr_Ok);
+    assert_eq_u64(&out, 128);
+    assert(big_is_zero(z) == 1);
+    assert(big_bit_len(z) == 0);
+
+    // Trailing garbage beyond len is ignored/cleared on load.
+    BigUint dirty = zero_big();
+    dirty.len = 1;
+    dirty.limbs[0] = 5;
+    dirty.limbs[1] = 0xFFFFFFFFFFFFFFFFULL;
+    assert(big_cmp(dirty, from_u64(5)) == 0);
+    assert(big_add(dirty, one, &out) == BigUintErr_Ok);
+    assert_eq_u64(&out, 6);
+    n = 99;
+    assert(big_to_decimal(dirty, buf, sizeof(buf), &n) == BigUintErr_Ok);
+    assert(n == 1 && buf[0] == '5');
+}
+
 int main(void) {
     test_boundaries_and_decimal();
     test_arith_and_chains();
@@ -610,6 +732,7 @@ int main(void) {
     test_pow();
     test_random_reference();
     test_random_decimal_multilimb();
+    test_corrupted_c_abi_inputs();
 
     printf("[fmx_biguint] PASS: boundaries, u64::MAX/2^64/2^128+, carry/borrow chains, "
            "div-by-zero, invalid decimal, pow/shl/shr, round-trip invariants\n");

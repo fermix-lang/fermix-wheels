@@ -93,13 +93,9 @@ fn emit_out(inout st: Base64State, b: i64) -> i64 {
     return OK;
 }
 
-export "C" fn b64_state_size() -> u64 {
-    return sizeof(Base64State);
-}
+export "C" fn b64_state_size() -> u64 => sizeof(Base64State);
 
-export "C" fn b64_state_align() -> u64 {
-    return 8;
-}
+export "C" fn b64_state_align() -> u64 => 8;
 
 export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) {
     st = Base64State.{
@@ -145,10 +141,10 @@ export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 {
     }
 
     st.acc = (st.acc << 8) | byte_val;
-    st.bits = st.bits + 8;
+    st.bits += 8;
 
     while st.bits >= 6 {
-        st.bits = st.bits - 6;
+        st.bits -= 6;
         let sextet: i64 = (st.acc >> st.bits) & 63;
         let ch: i64 = encode_sextet(sextet, st.url_safe);
         let rc: i64 = emit_out(inout st, ch);
@@ -160,7 +156,7 @@ export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 {
     if st.bits == 0 {
         st.acc = 0;
     } else {
-        st.acc = st.acc & ((1 << st.bits) - 1);
+        st.acc &= ((1 << st.bits) - 1);
     }
     return OK;
 }
@@ -171,6 +167,22 @@ export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
     }
     if st.finished != 0 {
         return OK;
+    }
+    var need: i64 = 0;
+    if st.bits == 2 {
+        need = 1;
+        if st.padding_flag != 0 {
+            need = 3;
+        }
+    } else if st.bits == 4 {
+        need = 1;
+        if st.padding_flag != 0 {
+            need = 2;
+        }
+    }
+    if st.out_len < 0 || st.out_len > OUT_CAP - need {
+        st.err_code = ERR_OUT_FULL;
+        return ERR_OUT_FULL;
     }
     st.finished = 1;
 
@@ -264,11 +276,11 @@ export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 {
     }
 
     st.acc = (st.acc << 6) | val;
-    st.bits = st.bits + 6;
+    st.bits += 6;
     st.quad_pos = (st.quad_pos + 1) & 3;
 
     if st.bits >= 8 {
-        st.bits = st.bits - 8;
+        st.bits -= 8;
         let out_b: i64 = (st.acc >> st.bits) & 255;
         let rc: i64 = emit_out(inout st, out_b);
         if rc != OK {
@@ -277,7 +289,7 @@ export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 {
         if st.bits == 0 {
             st.acc = 0;
         } else {
-            st.acc = st.acc & ((1 << st.bits) - 1);
+            st.acc &= ((1 << st.bits) - 1);
         }
     }
     return OK;
@@ -315,9 +327,7 @@ export "C" fn b64_decode_finish(inout st: Base64State) -> i64 {
     return OK;
 }
 
-export "C" fn b64_out_len(inout st: Base64State) -> i64 {
-    return st.out_len;
-}
+export "C" fn b64_out_len(inout st: Base64State) -> i64 => st.out_len;
 
 export "C" fn b64_out_byte(inout st: Base64State, idx: i64) -> i64 {
     if idx < 0 || idx >= st.out_len || idx >= OUT_CAP {

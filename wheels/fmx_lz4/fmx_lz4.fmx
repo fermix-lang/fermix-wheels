@@ -41,23 +41,19 @@ pub frozen struct Lz4Codec {
     pub dst: [u8; 66000],
 }
 
-fn codec_err_code(e: CodecErr) -> i64 {
-    return match e {
-        CodecErr.OutputTooSmall(pos) => 1,
-        CodecErr.TruncatedInput(pos) => 2,
-        CodecErr.InvalidOffset(pos) => 3,
-        CodecErr.CorruptMatch(pos) => 4,
-    };
-}
+fn codec_err_code(e: CodecErr) -> i64 => match e {
+    CodecErr.OutputTooSmall(pos) => 1,
+    CodecErr.TruncatedInput(pos) => 2,
+    CodecErr.InvalidOffset(pos) => 3,
+    CodecErr.CorruptMatch(pos) => 4,
+};
 
-fn codec_err_pos(e: CodecErr) -> i64 {
-    return match e {
-        CodecErr.OutputTooSmall(pos) => pos,
-        CodecErr.TruncatedInput(pos) => pos,
-        CodecErr.InvalidOffset(pos) => pos,
-        CodecErr.CorruptMatch(pos) => pos,
-    };
-}
+fn codec_err_pos(e: CodecErr) -> i64 => match e {
+    CodecErr.OutputTooSmall(pos) => pos,
+    CodecErr.TruncatedInput(pos) => pos,
+    CodecErr.InvalidOffset(pos) => pos,
+    CodecErr.CorruptMatch(pos) => pos,
+};
 
 // Overflow-free 32-bit Knuth/LZ4 multiplicative hash (12-bit table index 0..4095).
 fn hash4(val: u32) -> usize {
@@ -137,10 +133,10 @@ fn copy_match_wild(inout c: Lz4Codec, op_start: usize, offset: usize, match_len:
 
 // Core pure-Fermix LZ4 block compressor returning `i64 ! CodecErr`.
 fn lz4_compress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i64 ! CodecErr {
-    if src_len_i64 < 0 || src_len_i64 > MAX_BUF {
+    if !(0 <= src_len_i64 <= MAX_BUF) {
         fail CodecErr.TruncatedInput(src_len_i64);
     }
-    if dst_cap_i64 < 0 || dst_cap_i64 > MAX_BUF {
+    if !(0 <= dst_cap_i64 <= MAX_BUF) {
         fail CodecErr.OutputTooSmall(0);
     }
     if src_len_i64 == 0 {
@@ -220,14 +216,8 @@ fn lz4_compress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i
                 let lit_len: usize = ip - anchor;
                 let ml_base: usize = match_len - MINMATCH;
 
-                var lit_tok: usize = lit_len;
-                if lit_tok > 15 {
-                    lit_tok = 15;
-                }
-                var ml_tok: usize = ml_base;
-                if ml_tok > 15 {
-                    ml_tok = 15;
-                }
+                let lit_tok: usize = if lit_len > 15 { 15 } else { lit_len };
+                let ml_tok: usize = if ml_base > 15 { 15 } else { ml_base };
 
                 // Emit token byte.
                 if op >= dst_cap {
@@ -303,10 +293,7 @@ fn lz4_compress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i
 
     // Emit final literals sequence (no offset, no match).
     let last_lit: usize = src_len - anchor;
-    var last_tok: usize = last_lit;
-    if last_tok > 15 {
-        last_tok = 15;
-    }
+    let last_tok: usize = if last_lit > 15 { 15 } else { last_lit };
 
     if op >= dst_cap {
         fail CodecErr.OutputTooSmall((op + 1) as i64);
@@ -343,10 +330,10 @@ fn lz4_compress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i
 
 // Core pure-Fermix LZ4 block decompressor returning `i64 ! CodecErr`.
 fn lz4_decompress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) -> i64 ! CodecErr {
-    if src_len_i64 < 0 || src_len_i64 > MAX_BUF {
+    if !(0 <= src_len_i64 <= MAX_BUF) {
         fail CodecErr.TruncatedInput(src_len_i64);
     }
-    if dst_cap_i64 < 0 || dst_cap_i64 > MAX_BUF {
+    if !(0 <= dst_cap_i64 <= MAX_BUF) {
         fail CodecErr.OutputTooSmall(0);
     }
     if src_len_i64 == 0 {
@@ -409,7 +396,7 @@ fn lz4_decompress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) ->
         let offset: usize = @load_u16_le(c.src, ip) as usize;
         ip += 2;
 
-        if offset == 0 || offset > op {
+        if !(1 <= offset <= op) {
             fail CodecErr.InvalidOffset((ip - 2) as i64);
         }
 
@@ -446,21 +433,14 @@ fn lz4_decompress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) ->
     return op as i64;
 }
 
-export "C" fn lz4_compress_bound(src_len: i64) -> i64 {
-    if src_len <= 0 {
-        return 0;
-    }
-    return src_len + (src_len / 255) + 16;
-}
+export "C" fn lz4_compress_bound(src_len: i64) -> i64 => if src_len <= 0 { 0 } else { src_len + (src_len / 255) + 16 };
 
-fn err_to_outcome(e: CodecErr) -> Lz4Outcome {
-    return Lz4Outcome.{
-        is_ok: 0,
-        bytes: 0,
-        err_code: codec_err_code(e),
-        err_pos: codec_err_pos(e),
-    };
-}
+fn err_to_outcome(e: CodecErr) -> Lz4Outcome => Lz4Outcome.{
+    is_ok: 0,
+    bytes: 0,
+    err_code: codec_err_code(e),
+    err_pos: codec_err_pos(e),
+};
 
 fn lz4_compress_wrapped(inout c: Lz4Codec, src_len: i64, dst_cap: i64) -> Lz4Outcome ! CodecErr {
     let written: i64 = lz4_compress_core(inout c, src_len, dst_cap)?;

@@ -26,9 +26,7 @@ pub frozen struct Pager {
 }
 
 @no_recursion
-fn rd_u8(in p: Pager, pid: u32, off: usize) -> u8 {
-    return p.pages[(pid as usize) * PAGE_SIZE + off];
-}
+fn rd_u8(in p: Pager, pid: u32, off: usize) -> u8 => p.pages[(pid as usize) * PAGE_SIZE + off];
 
 @no_recursion
 fn wr_u8(inout p: Pager, pid: u32, off: usize, v: u8) {
@@ -83,17 +81,15 @@ fn page_crc(in p: Pager, pid: u32) -> u32 {
     var c: u32 = 4294967295;
     var off: usize = 4;
     while off < PAGE_SIZE {
-        c = c ^ (rd_u8(in p, pid, off) as u32);
-        var b: u32 = 0;
-        while b < 8 {
+        c ^= (rd_u8(in p, pid, off) as u32);
+        for b in 0..8 {
             if (c & 1) != 0 {
                 c = (c >> 1) ^ 3988292384;
             } else {
-                c = c >> 1;
+                c >>= 1;
             }
-            b = b + 1;
         }
-        off = off + 1;
+        off += 1;
     }
     return c ^ 4294967295;
 }
@@ -133,14 +129,10 @@ fn page_valid(in p: Pager, pid: u32) -> bool {
 }
 
 @no_recursion
-fn leaf_key(in p: Pager, pid: u32, i: usize) -> u64 {
-    return rd_u64(in p, pid, 16 + i * 16);
-}
+fn leaf_key(in p: Pager, pid: u32, i: usize) -> u64 => rd_u64(in p, pid, 16 + i * 16);
 
 @no_recursion
-fn leaf_val(in p: Pager, pid: u32, i: usize) -> u64 {
-    return rd_u64(in p, pid, 24 + i * 16);
-}
+fn leaf_val(in p: Pager, pid: u32, i: usize) -> u64 => rd_u64(in p, pid, 24 + i * 16);
 
 @no_recursion
 fn wr_leaf_entry(inout p: Pager, pid: u32, i: usize, k: u64, v: u64) {
@@ -149,9 +141,7 @@ fn wr_leaf_entry(inout p: Pager, pid: u32, i: usize, k: u64, v: u64) {
 }
 
 @no_recursion
-fn int_key(in p: Pager, pid: u32, i: usize) -> u64 {
-    return rd_u64(in p, pid, 18 + i * 10);
-}
+fn int_key(in p: Pager, pid: u32, i: usize) -> u64 => rd_u64(in p, pid, 18 + i * 10);
 
 @no_recursion
 fn wr_int_key(inout p: Pager, pid: u32, i: usize, k: u64) {
@@ -177,10 +167,8 @@ fn wr_int_child(inout p: Pager, pid: u32, i: usize, c: u32) {
 
 @no_recursion
 fn zero_page(inout p: Pager, pid: u32) {
-    var off: usize = 0;
-    while off < PAGE_SIZE {
+    for off in 0..PAGE_SIZE {
         wr_u8(inout p, pid, off, 0);
-        off = off + 1;
     }
 }
 
@@ -225,19 +213,17 @@ fn pool_available(in p: Pager) -> u32 {
     var cur: u32 = p.free_head;
     var steps: u32 = 0;
     while cur != NO_PAGE && steps < PAGE_POOL as u32 {
-        avail = avail + 1;
+        avail += 1;
         cur = rd_u16(in p, cur, 8);
-        steps = steps + 1;
+        steps += 1;
     }
     return avail;
 }
 
 @no_recursion
 export "C" fn bpt_init(inout p: Pager) {
-    var i: usize = 0;
-    while i < 12288 {
+    for i in 0..12288 {
         p.pages[i] = 0;
-        i = i + 1;
     }
     p.page_count = 0;
     p.root = -1;
@@ -259,8 +245,7 @@ export "C" fn bpt_get(inout p: Pager, key: u64, inout out_val: u64) -> i64 {
         let kind: u8 = rd_u8(in p, pid, 4);
         let n: usize = rd_u16(in p, pid, 6) as usize;
         if kind == 1 {
-            var i: usize = 0;
-            while i < n {
+            for i in 0..n {
                 let k: u64 = leaf_key(in p, pid, i);
                 if k == key {
                     out_val = leaf_val(in p, pid, i);
@@ -269,19 +254,18 @@ export "C" fn bpt_get(inout p: Pager, key: u64, inout out_val: u64) -> i64 {
                 if k > key {
                     return BPT_NOT_FOUND;
                 }
-                i = i + 1;
             }
             return BPT_NOT_FOUND;
         }
         var idx: usize = 0;
         while idx < n && key >= int_key(in p, pid, idx) {
-            idx = idx + 1;
+            idx += 1;
         }
         pid = int_child(in p, pid, idx);
         if pid == NO_PAGE {
             return BPT_CORRUPT;
         }
-        guard = guard + 1;
+        guard += 1;
     }
     return BPT_CORRUPT;
 }
@@ -322,19 +306,19 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         } else {
             var idx: usize = 0;
             while idx < n && key >= int_key(in p, pid, idx) {
-                idx = idx + 1;
+                idx += 1;
             }
             if depth >= 64 {
                 return BPT_INVALID;
             }
             path_pid[depth] = pid;
             path_slot[depth] = idx as u32;
-            depth = depth + 1;
+            depth += 1;
             pid = int_child(in p, pid, idx);
             if pid == NO_PAGE {
                 return BPT_CORRUPT;
             }
-            guard = guard + 1;
+            guard += 1;
         }
     }
     if leaf_pid == NO_PAGE {
@@ -354,26 +338,26 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
             page_seal(inout p, leaf_pid);
             return BPT_OK;
         }
-        i = i + 1;
+        i += 1;
     }
 
     if n0 < LEAF_CAP {
         var pos: usize = 0;
         while pos < n0 && lk[pos] < key {
-            pos = pos + 1;
+            pos += 1;
         }
         var j: usize = n0;
         while j > pos {
             lk[j] = lk[j - 1];
             lv[j] = lv[j - 1];
-            j = j - 1;
+            j -= 1;
         }
         lk[pos] = key;
         lv[pos] = val;
         i = 0;
         while i < n0 + 1 {
             wr_leaf_entry(inout p, leaf_pid, i, lk[i], lv[i]);
-            i = i + 1;
+            i += 1;
         }
         wr_u16(inout p, leaf_pid, 6, (n0 + 1) as u32);
         page_seal(inout p, leaf_pid);
@@ -388,13 +372,13 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
     // Insert into the full 15-entry array.
     var pos2: usize = 0;
     while pos2 < n0 && lk[pos2] < key {
-        pos2 = pos2 + 1;
+        pos2 += 1;
     }
     var j2: usize = n0;
     while j2 > pos2 {
         lk[j2] = lk[j2 - 1];
         lv[j2] = lv[j2 - 1];
-        j2 = j2 - 1;
+        j2 -= 1;
     }
     lk[pos2] = key;
     lv[pos2] = val;
@@ -410,12 +394,10 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
     i = 0;
     while i < left_n {
         wr_leaf_entry(inout p, leaf_pid, i, lk[i], lv[i]);
-        i = i + 1;
+        i += 1;
     }
-    i = 0;
-    while i < right_n {
+    for i in 0..right_n {
         wr_leaf_entry(inout p, right_pid, i, lk[left_n + i], lv[left_n + i]);
-        i = i + 1;
     }
     wr_u16(inout p, leaf_pid, 6, left_n as u32);
     wr_u16(inout p, right_pid, 6, right_n as u32);
@@ -450,12 +432,12 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         var q: usize = 0;
         while q < pn {
             pk[q] = int_key(in p, ppid, q);
-            q = q + 1;
+            q += 1;
         }
         q = 0;
         while q < pn + 1 {
             pc[q] = int_child(in p, ppid, q);
-            q = q + 1;
+            q += 1;
         }
         if pc[slot] != cur_left {
             return BPT_CORRUPT;
@@ -463,13 +445,13 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         var a: usize = pn;
         while a > slot {
             pk[a] = pk[a - 1];
-            a = a - 1;
+            a -= 1;
         }
         pk[slot] = promo;
         var b: usize = pn + 1;
         while b > slot + 1 {
             pc[b] = pc[b - 1];
-            b = b - 1;
+            b -= 1;
         }
         pc[slot + 1] = cur_right;
         let new_n: usize = pn + 1;
@@ -477,12 +459,12 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
             q = 0;
             while q < new_n {
                 wr_int_key(inout p, ppid, q, pk[q]);
-                q = q + 1;
+                q += 1;
             }
             q = 0;
             while q < new_n + 1 {
                 wr_int_child(inout p, ppid, q, pc[q]);
-                q = q + 1;
+                q += 1;
             }
             wr_u16(inout p, ppid, 6, new_n as u32);
             page_seal(inout p, ppid);
@@ -502,12 +484,12 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         q = 0;
         while q < left_kn {
             wr_int_key(inout p, ppid, q, pk[q]);
-            q = q + 1;
+            q += 1;
         }
         q = 0;
         while q < left_kn + 1 {
             wr_int_child(inout p, ppid, q, pc[q]);
-            q = q + 1;
+            q += 1;
         }
         wr_u16(inout p, ppid, 6, left_kn as u32);
         page_seal(inout p, ppid);
@@ -515,12 +497,10 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         q = 0;
         while q < right_kn {
             wr_int_key(inout p, right_ipid, q, pk[mid + 1 + q]);
-            q = q + 1;
+            q += 1;
         }
-        q = 0;
-        while q < right_kn + 1 {
+        for q in 0..(right_kn + 1) {
             wr_int_child(inout p, right_ipid, q, pc[mid + 1 + q]);
-            q = q + 1;
         }
         wr_u16(inout p, right_ipid, 6, right_kn as u32);
         wr_u16(inout p, right_ipid, 8, NO_PAGE);
@@ -528,7 +508,7 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
         page_seal(inout p, right_ipid);
         cur_left = ppid;
         cur_right = right_ipid;
-        level = level - 1;
+        level -= 1;
     }
 
     let nr: i32 = alloc_page(inout p, 2);
@@ -568,17 +548,17 @@ export "C" fn bpt_delete(inout p: Pager, key: u64) -> i64 {
         } else {
             var idx: usize = 0;
             while idx < n && key >= int_key(in p, pid, idx) {
-                idx = idx + 1;
+                idx += 1;
             }
             if depth >= 64 {
                 return BPT_INVALID;
             }
-            depth = depth + 1;
+            depth += 1;
             pid = int_child(in p, pid, idx);
             if pid == NO_PAGE {
                 return BPT_CORRUPT;
             }
-            guard = guard + 1;
+            guard += 1;
         }
     }
     if leaf_pid == NO_PAGE {
@@ -593,7 +573,7 @@ export "C" fn bpt_delete(inout p: Pager, key: u64) -> i64 {
             idx_found = i;
             i = n0;
         } else {
-            i = i + 1;
+            i += 1;
         }
     }
     if idx_found >= n0 {
@@ -604,7 +584,7 @@ export "C" fn bpt_delete(inout p: Pager, key: u64) -> i64 {
         let nk: u64 = leaf_key(in p, leaf_pid, j + 1);
         let nv: u64 = leaf_val(in p, leaf_pid, j + 1);
         wr_leaf_entry(inout p, leaf_pid, j, nk, nv);
-        j = j + 1;
+        j += 1;
     }
     let rem: usize = n0 - 1;
     wr_u16(inout p, leaf_pid, 6, rem as u32);
@@ -651,13 +631,13 @@ export "C" fn bpt_range_scan(
         } else {
             var idx: usize = 0;
             while idx < n && lo >= int_key(in p, pid, idx) {
-                idx = idx + 1;
+                idx += 1;
             }
             pid = int_child(in p, pid, idx);
             if pid == NO_PAGE {
                 return BPT_CORRUPT;
             }
-            guard = guard + 1;
+            guard += 1;
         }
     }
     if !page_valid(in p, pid) || rd_u8(in p, pid, 4) != 1 {
@@ -671,8 +651,7 @@ export "C" fn bpt_range_scan(
             return BPT_CORRUPT;
         }
         let n: usize = rd_u16(in p, cur, 6) as usize;
-        var i: usize = 0;
-        while i < n {
+        for i in 0..n {
             let k: u64 = leaf_key(in p, cur, i);
             if k >= lo {
                 if k > hi {
@@ -683,12 +662,11 @@ export "C" fn bpt_range_scan(
                 }
                 out_keys[count] = k;
                 out_vals[count] = leaf_val(in p, cur, i);
-                count = count + 1;
+                count += 1;
             }
-            i = i + 1;
         }
         cur = rd_u16(in p, cur, 8);
-        steps = steps + 1;
+        steps += 1;
     }
     if cur != NO_PAGE {
         return BPT_CORRUPT;
@@ -697,9 +675,7 @@ export "C" fn bpt_range_scan(
 }
 
 @no_recursion
-export "C" fn bpt_page_count(in p: Pager) -> u32 {
-    return p.page_count;
-}
+export "C" fn bpt_page_count(in p: Pager) -> u32 => p.page_count;
 
 @no_recursion
 export "C" fn bpt_tree_height(in p: Pager) -> i64 {
@@ -720,8 +696,8 @@ export "C" fn bpt_tree_height(in p: Pager) -> i64 {
         if pid == NO_PAGE {
             return -1;
         }
-        h = h + 1;
-        guard = guard + 1;
+        h += 1;
+        guard += 1;
     }
     return -1;
 }
@@ -734,7 +710,7 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
         if !page_crc_ok(in p, i as u32) {
             return 1;
         }
-        i = i + 1;
+        i += 1;
     }
     if p.root < 0 {
         if p.first_leaf != NO_PAGE {
@@ -745,7 +721,7 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
             if rd_u8(in p, i as u32, 4) != 0 {
                 return 3;
             }
-            i = i + 1;
+            i += 1;
         }
     }
 
@@ -776,7 +752,7 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
     var leaf_count: u32 = 0;
 
     while top > 0 {
-        top = top - 1;
+        top -= 1;
         let pid: u32 = spid[top];
         let depth: u32 = sdepth[top];
         let has_lo: u8 = shas_lo[top];
@@ -827,18 +803,17 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
                 prev_k = k;
                 chain_last_key = k;
                 has_prev_key = 1;
-                j = j + 1;
+                j += 1;
             }
             chain_prev = pid;
             chain_cursor = rd_u16(in p, pid, 8);
-            leaf_count = leaf_count + 1;
+            leaf_count += 1;
         } else {
             if n == 0 || n > INT_CAP {
                 return 14;
             }
             var keys: [u64; 16] = @zeroed();
-            var j: usize = 0;
-            while j < n {
+            for j in 0..n {
                 keys[j] = int_key(in p, pid, j);
                 if j > 0 && keys[j] <= keys[j - 1] {
                     return 15;
@@ -849,11 +824,10 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
                 if has_hi != 0 && keys[j] >= hi {
                     return 17;
                 }
-                j = j + 1;
             }
             var c: usize = n + 1;
             while c > 0 {
-                c = c - 1;
+                c -= 1;
                 if top >= 128 {
                     return 18;
                 }
@@ -873,7 +847,7 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
                     shas_hi[top] = 1;
                     shi[top] = keys[c];
                 }
-                top = top + 1;
+                top += 1;
             }
         }
     }
@@ -898,11 +872,10 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
             return 22;
         }
         cur_free = rd_u16(in p, cur_free, 8);
-        free_steps = free_steps + 1;
+        free_steps += 1;
     }
 
-    i = 0;
-    while i < p.page_count as usize {
+    for i in 0..(p.page_count as usize) {
         let kind: u8 = rd_u8(in p, i as u32, 4);
         if kind == 0 {
             if free_seen[i] == 0 {
@@ -913,7 +886,6 @@ export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
                 return 24;
             }
         }
-        i = i + 1;
     }
 
     // leaf_count is intentionally implied by DFS+chain match.

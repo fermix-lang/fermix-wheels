@@ -88,17 +88,11 @@ fn compiler_barrier() using (Asm) {
     }
 }
 
-export "C" fn sync_ticket_lock_size() -> u64 {
-    return @sizeof.[TicketLock]() as u64;
-}
+export "C" fn sync_ticket_lock_size() -> u64 => @sizeof.[TicketLock]() as u64;
 
-export "C" fn sync_ticket_lock_align() -> u64 {
-    return LOCK_ALIGN as u64;
-}
+export "C" fn sync_ticket_lock_align() -> u64 => LOCK_ALIGN as u64;
 
-export "C" fn sync_seq_counter_size() -> u64 {
-    return @sizeof.[SeqCounter]() as u64;
-}
+export "C" fn sync_seq_counter_size() -> u64 => @sizeof.[SeqCounter]() as u64;
 
 export "C" fn sync_hw_layout_check() -> i32 {
     if HW_DESC_SIZE != 11 { return 1; }
@@ -115,12 +109,10 @@ export "C" fn sync_hw_layout_check() -> i32 {
 export "C" fn sync_global_stats_reset() using (Mem) {
     raw(Mem) {
         g_sync_global_ops = 0;
-        var i: usize = 0;
-        while i < 4 {
+        for i in 0..4 {
             g_hw_desc_ring[i].tag = 0;
             g_hw_desc_ring[i].addr = 0;
             g_hw_desc_ring[i].flags = 0;
-            i += 1;
         }
     }
 }

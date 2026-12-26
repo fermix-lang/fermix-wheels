@@ -45,26 +45,24 @@ pub frozen struct WasmState {
 fn read_u32_leb(code: [u8], inout pos: u32) -> i64 {
     var result: u64 = 0;
     var shift: u32 = 0;
-    var count: u32 = 0;
-    while count < 5 {
+    for count in 0..5 {
         if pos >= code.len as u32 {
             return -1;
         }
         let b: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         let low: u64 = (b & 127) as u64;
         if shift == 28 && (b & 240) != 0 {
             return -1;
         }
-        result = result | (low << shift);
+        result |= (low << shift);
         if (b & 128) == 0 {
             if result > 4294967295 {
                 return -1;
             }
             return result as i64;
         }
-        shift = shift + 7;
-        count = count + 1;
+        shift += 7;
     }
     return -1;
 }
@@ -83,14 +81,14 @@ fn read_i32_leb(code: [u8], inout pos: u32, inout out_val: i64) -> i64 {
             return -1;
         }
         let b: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         last = b;
         result = result | (((b & 127) as u64) << shift);
         if (b & 128) == 0 {
             done = true;
         } else {
-            shift = shift + 7;
-            count = count + 1;
+            shift += 7;
+            count += 1;
         }
     }
     if shift == 28 {
@@ -138,7 +136,7 @@ fn read_i64_leb(code: [u8], inout pos: u32, inout out_val: i64) -> i64 {
             return -1;
         }
         let b: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         if shift < 64 {
             result = result | (((b & 127) as u64) << shift);
         }
@@ -151,8 +149,8 @@ fn read_i64_leb(code: [u8], inout pos: u32, inout out_val: i64) -> i64 {
             }
             done = true;
         } else {
-            shift = shift + 7;
-            count = count + 1;
+            shift += 7;
+            count += 1;
         }
     }
     if shift < 63 {
@@ -206,11 +204,11 @@ fn scan_matching_end(code: [u8], body_end: u32, start: u32) -> i64 {
     var depth: u32 = 1;
     while pos < body_end {
         let op: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         if op == 2 || op == 3 || op == 4 {
-            depth = depth + 1;
+            depth += 1;
         } else if op == 11 {
-            depth = depth - 1;
+            depth -= 1;
             if depth == 0 {
                 return pos as i64;
             }
@@ -230,15 +228,15 @@ fn scan_find_else(code: [u8], body_end: u32, start: u32) -> i64 {
     var depth: u32 = 1;
     while pos < body_end {
         let op: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         if op == 2 || op == 3 || op == 4 {
-            depth = depth + 1;
+            depth += 1;
         } else if op == 5 {
             if depth == 1 {
                 return pos as i64;
             }
         } else if op == 11 {
-            depth = depth - 1;
+            depth -= 1;
             if depth == 0 {
                 return -1;
             }
@@ -253,9 +251,7 @@ fn scan_find_else(code: [u8], body_end: u32, start: u32) -> i64 {
 }
 
 @no_recursion
-fn validate_valtype(vt: u32) -> bool {
-    return vt == 0x7F || vt == 0x7E;
-}
+fn validate_valtype(vt: u32) -> bool => vt == 0x7F || vt == 0x7E;
 
 @no_recursion
 fn skip_uleb_in_section(code: [u8], inout pos: u32, sec_end: u32) -> bool {
@@ -288,7 +284,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
 
     while pos < code.len as u32 {
         let id: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         if id > 11 {
             return W_ERR_SECTION;
         }
@@ -319,12 +315,11 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 return W_ERR_LEB;
             }
             type_count = cnt_i as u32;
-            var t: u32 = 0;
-            while t < type_count {
+            for t in 0..type_count {
                 if pos >= sec_end || code[pos as usize] != 96 {
                     return W_ERR_TYPE;
                 }
-                pos = pos + 1;
+                pos += 1;
                 let pcnt_i: i64 = read_u32_leb(code, inout pos);
                 if pcnt_i < 0 || pos > sec_end {
                     return W_ERR_LEB;
@@ -337,8 +332,8 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                     if !validate_valtype(code[pos as usize] as u32) {
                         return W_ERR_TYPE;
                     }
-                    pos = pos + 1;
-                    p = p + 1;
+                    pos += 1;
+                    p += 1;
                 }
                 let rcnt_i: i64 = read_u32_leb(code, inout pos);
                 if rcnt_i < 0 || pos > sec_end {
@@ -352,10 +347,9 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                     if !validate_valtype(code[pos as usize] as u32) {
                         return W_ERR_TYPE;
                     }
-                    pos = pos + 1;
-                    r = r + 1;
+                    pos += 1;
+                    r += 1;
                 }
-                t = t + 1;
             }
             if pos != sec_end {
                 return W_ERR_BOUNDS;
@@ -370,8 +364,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 return W_ERR_LEB;
             }
             func_count = cnt_i as u32;
-            var f: u32 = 0;
-            while f < func_count {
+            for f in 0..func_count {
                 let ti: i64 = read_u32_leb(code, inout pos);
                 if ti < 0 || pos > sec_end {
                     return W_ERR_LEB;
@@ -379,7 +372,6 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 if ti < 0 || ti as u32 >= type_count {
                     return W_ERR_TYPE;
                 }
-                f = f + 1;
             }
             if pos != sec_end {
                 return W_ERR_BOUNDS;
@@ -389,8 +381,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
             if cnt_i < 0 || pos > sec_end {
                 return W_ERR_LEB;
             }
-            var e: u32 = 0;
-            while e < cnt_i as u32 {
+            for e in 0..(cnt_i as u32) {
                 let nlen_i: i64 = read_u32_leb(code, inout pos);
                 if nlen_i < 0 || pos > sec_end {
                     return W_ERR_LEB;
@@ -403,7 +394,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                     return W_ERR_EXPORT;
                 }
                 let kind: u32 = code[pos as usize] as u32;
-                pos = pos + 1;
+                pos += 1;
                 if kind > 3 {
                     return W_ERR_EXPORT;
                 }
@@ -414,7 +405,6 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 if kind == 0 && (idx_i as u32) >= func_count {
                     return W_ERR_INDEX;
                 }
-                e = e + 1;
             }
             if pos != sec_end {
                 return W_ERR_BOUNDS;
@@ -432,8 +422,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 return W_ERR_LEB;
             }
             code_count = cnt_i as u32;
-            var b: u32 = 0;
-            while b < code_count {
+            for b in 0..code_count {
                 let bsz_i: i64 = read_u32_leb(code, inout pos);
                 if bsz_i < 0 || pos > sec_end {
                     return W_ERR_LEB;
@@ -459,7 +448,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                         return W_ERR_BODY;
                     }
                     let vt: u32 = code[pos as usize] as u32;
-                    pos = pos + 1;
+                    pos += 1;
                     if !validate_valtype(vt) {
                         return W_ERR_TYPE;
                     }
@@ -467,7 +456,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                         return W_ERR_BODY;
                     }
                     total_locals = total_locals + (lcount_i as u32);
-                    g = g + 1;
+                    g += 1;
                 }
                 if pos > bend {
                     return W_ERR_BODY;
@@ -476,7 +465,6 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                 if code[(bend - 1) as usize] != 11 {
                     return W_ERR_BODY;
                 }
-                b = b + 1;
             }
             if pos != sec_end {
                 return W_ERR_BOUNDS;
@@ -509,7 +497,7 @@ fn locate_body(code: [u8], func_index: u32, inout out_start: u32, inout out_size
     var pos: u32 = 8;
     while pos < code.len as u32 {
         let id: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         let sz_i: i64 = read_u32_leb(code, inout pos);
         if sz_i < 0 {
             return W_ERR_LEB;
@@ -523,8 +511,7 @@ fn locate_body(code: [u8], func_index: u32, inout out_start: u32, inout out_size
             if func_index >= cnt_i as u32 {
                 return W_TRAP_BAD_FUNC;
             }
-            var b: u32 = 0;
-            while b < cnt_i as u32 {
+            for b in 0..(cnt_i as u32) {
                 let bsz_i: i64 = read_u32_leb(code, inout pos);
                 if bsz_i < 0 {
                     return W_ERR_LEB;
@@ -535,7 +522,6 @@ fn locate_body(code: [u8], func_index: u32, inout out_start: u32, inout out_size
                     return W_OK;
                 }
                 pos = pos + (bsz_i as u32);
-                b = b + 1;
             }
             return W_TRAP_BAD_FUNC;
         }
@@ -545,9 +531,7 @@ fn locate_body(code: [u8], func_index: u32, inout out_start: u32, inout out_size
 }
 
 @no_recursion
-fn mask_u32(v: i64) -> i64 {
-    return v & 4294967295;
-}
+fn mask_u32(v: i64) -> i64 => v & 4294967295;
 
 @no_recursion
 fn s32_of(v: i64) -> i64 {
@@ -565,7 +549,7 @@ fn stack_push(inout st: WasmState, v: i64) -> i64 {
         return W_TRAP_STACK_OVERFLOW;
     }
     st.stack[st.sp as usize] = v;
-    st.sp = st.sp + 1;
+    st.sp += 1;
     return W_OK;
 }
 
@@ -575,7 +559,7 @@ fn stack_pop(inout st: WasmState, inout out_v: i64) -> i64 {
         st.trap = W_TRAP_STACK_UNDERFLOW;
         return W_TRAP_STACK_UNDERFLOW;
     }
-    st.sp = st.sp - 1;
+    st.sp -= 1;
     out_v = st.stack[st.sp as usize];
     return W_OK;
 }
@@ -590,7 +574,7 @@ fn i32_shr_s(a: i64, b: i64) -> i64 {
     let sign: bool = (ua & 2147483648) != 0;
     var v: u64 = ua;
     if sign {
-        v = v | 18446744069414584320;
+        v |= 18446744069414584320;
     }
     return (v >> sh) & 4294967295;
 }
@@ -653,14 +637,13 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
         return W_ERR_LEB;
     }
     var total_locals: u32 = 0;
-    var g: u32 = 0;
-    while g < lcnt_i as u32 {
+    for g in 0..(lcnt_i as u32) {
         let lcount_i: i64 = read_u32_leb(code, inout pos);
         if lcount_i < 0 || pos >= body_end {
             return W_ERR_BODY;
         }
         let vt: u32 = code[pos as usize] as u32;
-        pos = pos + 1;
+        pos += 1;
         if !validate_valtype(vt) {
             return W_ERR_TYPE;
         }
@@ -670,10 +653,9 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
                 return W_ERR_BODY;
             }
             st.locals[total_locals as usize] = 0;
-            total_locals = total_locals + 1;
-            k = k + 1;
+            total_locals += 1;
+            k += 1;
         }
-        g = g + 1;
     }
     st.nlocals = total_locals;
     st.sp = 0;
@@ -683,7 +665,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
 
     while st.pc < body_end {
         let op: u32 = code[st.pc as usize] as u32;
-        st.pc = st.pc + 1;
+        st.pc += 1;
 
         if op == 0 {
             // unreachable
@@ -697,7 +679,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
                 return W_TRAP_CONTROL;
             }
             let bt: u32 = code[st.pc as usize] as u32;
-            st.pc = st.pc + 1;
+            st.pc += 1;
             if bt != 0x40 && bt != 0x7F && bt != 0x7E {
                 return W_TRAP_BAD_TYPE;
             }
@@ -721,7 +703,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
             }
             st.ctrl_height[idx] = st.sp;
             st.ctrl_start[idx] = st.pc;
-            st.ctrl_sp = st.ctrl_sp + 1;
+            st.ctrl_sp += 1;
             if op == 4 && cond == 0 {
                 let else_pc: i64 = scan_find_else(code, body_end, st.pc);
                 if else_pc >= 0 {
@@ -731,7 +713,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
                     if end_pc < 0 {
                         return W_TRAP_CONTROL;
                     }
-                    st.ctrl_sp = st.ctrl_sp - 1;
+                    st.ctrl_sp -= 1;
                     st.pc = end_pc as u32;
                 }
             }
@@ -748,7 +730,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
             if end_pc < 0 {
                 return W_TRAP_CONTROL;
             }
-            st.ctrl_sp = st.ctrl_sp - 1;
+            st.ctrl_sp -= 1;
             st.pc = end_pc as u32;
         } else if op == 11 {
             // end
@@ -763,7 +745,7 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
                 out_result = res;
                 return W_OK;
             }
-            st.ctrl_sp = st.ctrl_sp - 1;
+            st.ctrl_sp -= 1;
         } else if op == 12 {
             // br
             let d_i: i64 = read_u32_leb(code, inout st.pc);

@@ -66,7 +66,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let m: i64 = month as i64;
     let d: i64 = day as i64;
     if m <= 2 {
-        y = y - 1;
+        y -= 1;
     }
     let era: i64 = y / 400;
     let yoe: u64 = (y - era * 400) as u64;
@@ -106,7 +106,7 @@ export "C" fn time_from_unix(epoch_secs: i64, inout out_dt: DateTimeUtc) -> i64 
         m = mp - 9;
     }
     if m <= 2 {
-        y = y + 1;
+        y += 1;
     }
 
     out_dt.year = y;

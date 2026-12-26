@@ -67,9 +67,7 @@ export "C" fn ring_clear(inout ring: VarintRing) -> u64 {
     return 0 as u64;
 }
 
-export "C" fn ring_len(in ring: VarintRing) -> u64 {
-    return ring.len;
-}
+export "C" fn ring_len(in ring: VarintRing) -> u64 => ring.len;
 
 export "C" fn ring_free(in ring: VarintRing) -> u64 {
     if ring.len >= CAP_U64 {
@@ -85,7 +83,7 @@ export "C" fn ring_push_byte(inout ring: VarintRing, byte: u8) -> u64 ! CodecErr
     let idx: i64 = (ring.tail as i64) & MASK;
     ring_write_masked(inout ring, idx, byte);
     ring.tail = (ring.tail + (1 as u64)) & MASK_U64;
-    ring.len = ring.len + (1 as u64);
+    ring.len += (1 as u64);
     return ring.len;
 }
 
@@ -96,7 +94,7 @@ export "C" fn ring_pop_byte(inout ring: VarintRing) -> u8 ! CodecErr {
     let idx: i64 = (ring.head as i64) & MASK;
     let b: u8 = ring_read_masked(in ring, idx);
     ring.head = (ring.head + (1 as u64)) & MASK_U64;
-    ring.len = ring.len - (1 as u64);
+    ring.len -= (1 as u64);
     return b;
 }
 
@@ -130,8 +128,8 @@ export "C" fn varint_encoded_len_u64(val: u64) -> u64 {
     var v: u64 = val;
     var n: u64 = 1 as u64;
     while v >= (128 as u64) {
-        v = v >> (7 as u64);
-        n = n + (1 as u64);
+        v >>= (7 as u64);
+        n += (1 as u64);
     }
     return n;
 }
@@ -150,18 +148,18 @@ export "C" fn varint_encode_u64(inout ring: VarintRing, val: u64) -> u64 ! Codec
         if v >= (128 as u64) {
             let b: u8 = ((v & (0x7F as u64)) | (0x80 as u64)) as u8;
             ring_write_masked(inout ring, pos, b);
-            v = v >> (7 as u64);
-            written = written + (1 as u64);
+            v >>= (7 as u64);
+            written += (1 as u64);
         } else {
             let b: u8 = (v & (0x7F as u64)) as u8;
             ring_write_masked(inout ring, pos, b);
-            written = written + (1 as u64);
+            written += (1 as u64);
             done = 1;
         }
     }
 
     ring.tail = (ring.tail + written) & MASK_U64;
-    ring.len = ring.len + written;
+    ring.len += written;
     return written;
 }
 
@@ -190,16 +188,16 @@ export "C" fn varint_decode_u64(inout ring: VarintRing) -> u64 ! CodecErr {
         }
 
         let payload: u64 = (b & (0x7F as u8)) as u64;
-        acc = acc | (payload << shift);
-        count = count + (1 as u64);
+        acc |= (payload << shift);
+        count += (1 as u64);
 
         if cont == (0 as u8) {
             ring.head = (ring.head + count) & MASK_U64;
-            ring.len = ring.len - count;
+            ring.len -= count;
             return acc;
         }
 
-        shift = shift + (7 as u64);
+        shift += (7 as u64);
     }
 
     fail CodecErr.Overlong;
@@ -246,16 +244,16 @@ export "C" fn varint_decode_u32(inout ring: VarintRing) -> u32 ! CodecErr {
         }
 
         let payload: u32 = (b & (0x7F as u8)) as u32;
-        acc = acc | (payload << shift);
-        count = count + (1 as u64);
+        acc |= (payload << shift);
+        count += (1 as u64);
 
         if cont == (0 as u8) {
             ring.head = (ring.head + count) & MASK_U64;
-            ring.len = ring.len - count;
+            ring.len -= count;
             return acc;
         }
 
-        shift = shift + (7 as u32);
+        shift += (7 as u32);
     }
 
     fail CodecErr.Overlong;

@@ -39,9 +39,7 @@ pub frozen struct PidQ16State {
 }
 
 @no_recursion
-fn sat_i32(v: i64) -> i32 {
-    return @sat_clamp.[i64](v, I32_MIN_64, I32_MAX_64) as i32;
-}
+fn sat_i32(v: i64) -> i32 => @sat_clamp.[i64](v, I32_MIN_64, I32_MAX_64) as i32;
 
 @no_recursion
 export "C" fn pid_q16_mul_sat(a: i32, b: i32) -> i32 {

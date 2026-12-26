@@ -51,8 +51,7 @@ pub frozen struct TarOctalParse {
 
 @no_recursion
 fn cstr_len_bounded(buf: [u8], start: u32, max_len: u32) -> u32 {
-    var i: u32 = 0;
-    while i < max_len {
+    for i in 0..max_len {
         let pos: u32 = start + i;
         if pos >= (buf.len as u32) {
             return i;
@@ -60,7 +59,6 @@ fn cstr_len_bounded(buf: [u8], start: u32, max_len: u32) -> u32 {
         if buf[pos] == 0 {
             return i;
         }
-        i = i + 1;
     }
     return max_len;
 }
@@ -81,7 +79,7 @@ fn parse_octal_field(buf: [u8], start: u32, field_len: u32) -> TarOctalParse {
         if b != 0x20 && b != 0x00 {
             break;
         }
-        i = i + 1;
+        i += 1;
     }
 
     var acc: u64 = 0;
@@ -107,7 +105,7 @@ fn parse_octal_field(buf: [u8], start: u32, field_len: u32) -> TarOctalParse {
             return out;
         }
         acc = next_acc;
-        i = i + 1;
+        i += 1;
     }
 
     // Reject trailing non-terminator garbage; allow any mix of NUL (0x00) and space (0x20)
@@ -121,7 +119,7 @@ fn parse_octal_field(buf: [u8], start: u32, field_len: u32) -> TarOctalParse {
         if tb != 0x00 && tb != 0x20 {
             return out;
         }
-        i = i + 1;
+        i += 1;
     }
 
     out.val = acc;
@@ -140,11 +138,11 @@ fn compute_header_checksum(buf: [u8], offset: u32) -> u32 {
             return 0;
         }
         if i >= 148 && i < 156 {
-            sum = sum + 0x20;
+            sum += 0x20;
         } else {
             sum = sum + (buf[pos] as u32);
         }
-        i = i + 1;
+        i += 1;
     }
     return sum;
 }
@@ -161,7 +159,7 @@ fn is_zero_block(buf: [u8], offset: u32) -> bool {
         if buf[pos] != 0 {
             return false;
         }
-        i = i + 1;
+        i += 1;
     }
     return true;
 }
@@ -201,7 +199,7 @@ fn validate_tar_path_component(
                 return false;
             }
         }
-        i = i + 1;
+        i += 1;
     }
 
     if eff_len == 0 {
@@ -238,7 +236,7 @@ fn validate_tar_path_component(
             }
             seg_start = i + 1;
         }
-        i = i + 1;
+        i += 1;
     }
     return true;
 }
@@ -397,9 +395,9 @@ fn write_octal_field(inout block: [u8], start: u32, width: u32, value: u64) {
     var v: u64 = value;
     var idx: u32 = width - 1;
     while idx > 0 {
-        idx = idx - 1;
+        idx -= 1;
         block[start + idx] = (0x30 + ((v & 7) as u8));
-        v = v >> 3;
+        v >>= 3;
     }
 }
 
@@ -425,13 +423,13 @@ export "C" fn tar_build_ustar_header(
     var i: usize = 0;
     while i < 512 {
         block[i] = 0;
-        i = i + 1;
+        i += 1;
     }
 
     i = 0;
     while i < name.len {
         block[i] = name[i];
-        i = i + 1;
+        i += 1;
     }
 
     write_octal_field(inout block, 100, 8, mode as u64);
@@ -444,7 +442,7 @@ export "C" fn tar_build_ustar_header(
     var ci: usize = 148;
     while ci < 156 {
         block[ci] = 0x20;
-        ci = ci + 1;
+        ci += 1;
     }
 
     block[156] = typeflag;
@@ -460,10 +458,8 @@ export "C" fn tar_build_ustar_header(
     block[264] = 0x30;
 
     var cksum: u32 = 0;
-    i = 0;
-    while i < 512 {
+    for i in 0..512 {
         cksum = cksum + (block[i] as u32);
-        i = i + 1;
     }
     write_octal_field(inout block, 148, 7, cksum as u64);
     block[155] = 0x20;
