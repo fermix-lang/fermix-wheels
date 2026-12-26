@@ -81,6 +81,9 @@ void fermix_trap_code(uint32_t code) {
 static DagArena arena;
 static WorkStack stack;
 static PairCache cache;
+static DagArena bad_arena;
+static WorkStack bad_stack;
+static PairCache bad_cache;
 static uint32_t out_ids[17000];
 static uint8_t visited[16384];
 static uint32_t pos_of[16384];
@@ -442,6 +445,190 @@ int main(void) {
     pair_cache_clear(&cache);
     assert(pair_cache_len(&cache) == 0);
     assert(pair_cache_hits(&cache) == 0 && pair_cache_misses(&cache) == 0);
+
+    /* 8. Tampered C-ABI structs must fail closed without traps, wrap, or UB */
+    dag_reset(&arena);
+    NodeId ta = 0;
+    NodeId tb = 0;
+    NodeId tapp = 0;
+    NodeId tbind = 0;
+    uint32_t tc = 0;
+    OK_NODE(dag_intern(&arena, K_ATOM, 3, 4), ta);
+    OK_NODE(dag_intern(&arena, K_ATOM, 5, 6), tb);
+    OK_NODE(dag_intern(&arena, K_APP, ta, tb), tapp);
+    OK_NODE(dag_intern(&arena, K_BIND, ta, 42), tbind);
+    assert(dag_len(&arena) == 4);
+
+    /* 8a. Corrupted arena.count beyond capacity: handles fail closed, len clamps */
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.count = ARENA_CAP + 1;
+    assert(dag_len(&bad_arena) == ARENA_CAP);
+    assert(!dag_is_valid(&bad_arena, 1));
+    assert(!dag_is_valid(&bad_arena, ARENA_CAP));
+    EXPECT_ERR_U8(dag_node_kind(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_U32(dag_node_left(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_U32(dag_node_right(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_U64(dag_node_hash(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_U8(dag_node_eq(&bad_arena, 1, 2), DagErr_InvalidHandle);
+    EXPECT_ERR_U32(dag_child_count(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_child_at(&bad_arena, 1, 0), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_ATOM, 9, 9), DagErr_CapacityExhausted);
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_APP, 1, 2), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_BIND, 1, 2), DagErr_InvalidHandle);
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, 1, &stack, out_ids, 17000, &out_len),
+        DagErr_InvalidHandle
+    );
+    pair_cache_init(&cache);
+    EXPECT_ERR_PAIR(pair_cache_get(&cache, &bad_arena, 1, 2), DagErr_InvalidHandle);
+    EXPECT_ERR_U32(pair_cache_put(&cache, &bad_arena, 1, 2, true), DagErr_InvalidHandle);
+
+    bad_arena.count = UINT32_MAX;
+    assert(dag_len(&bad_arena) == ARENA_CAP);
+    assert(!dag_is_valid(&bad_arena, 1));
+    assert(!dag_is_valid(&bad_arena, ARENA_CAP));
+    EXPECT_ERR_U8(dag_node_kind(&bad_arena, 1), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_ATOM, 1, 2), DagErr_CapacityExhausted);
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_APP, 1, 2), DagErr_InvalidHandle);
+
+    /* 8b. Tampered hash buckets pointing out of range never index or trap */
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    for (uint32_t bi = 0; bi < bc; ++bi) {
+        bad_arena.buckets[bi] = UINT32_MAX;
+    }
+    EXPECT_ERR_NODE(dag_intern(&bad_arena, K_ATOM, 11, 22), DagErr_CapacityExhausted);
+
+    /* 8c. Tampered node kind / child handles fail closed in every entry point */
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.kinds[tapp - 1] = 255;
+    EXPECT_ERR_U8(dag_node_kind(&bad_arena, tapp), DagErr_InvalidKind);
+    EXPECT_ERR_U32(dag_node_left(&bad_arena, tapp), DagErr_InvalidKind);
+    EXPECT_ERR_U32(dag_node_right(&bad_arena, tapp), DagErr_InvalidKind);
+    EXPECT_ERR_U32(dag_child_count(&bad_arena, tapp), DagErr_InvalidKind);
+    EXPECT_ERR_NODE(dag_child_at(&bad_arena, tapp, 0), DagErr_InvalidKind);
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, tapp, &stack, out_ids, 17000, &out_len),
+        DagErr_InvalidKind
+    );
+
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.left[tapp - 1] = UINT32_MAX;
+    EXPECT_ERR_U32(dag_node_left(&bad_arena, tapp), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_child_at(&bad_arena, tapp, 0), DagErr_InvalidHandle);
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, tapp, &stack, out_ids, 17000, &out_len),
+        DagErr_InvalidHandle
+    );
+    bad_arena.left[tapp - 1] = 0;
+    EXPECT_ERR_U32(dag_node_left(&bad_arena, tapp), DagErr_InvalidHandle);
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, tapp, &stack, out_ids, 17000, &out_len),
+        DagErr_InvalidHandle
+    );
+
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.right[tapp - 1] = ARENA_CAP + 5;
+    EXPECT_ERR_U32(dag_node_right(&bad_arena, tapp), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_child_at(&bad_arena, tapp, 1), DagErr_InvalidHandle);
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, tapp, &stack, out_ids, 17000, &out_len),
+        DagErr_InvalidHandle
+    );
+
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.left[tbind - 1] = 0;
+    EXPECT_ERR_U32(dag_node_left(&bad_arena, tbind), DagErr_InvalidHandle);
+    EXPECT_ERR_NODE(dag_child_at(&bad_arena, tbind, 0), DagErr_InvalidHandle);
+    uint32_t bind_right = 0;
+    OK_U32(dag_node_right(&bad_arena, tbind), bind_right);
+    assert(bind_right == 42);
+
+    /* 8d. Tampered self-cycle is still rejected deterministically */
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    bad_arena.left[tapp - 1] = tapp;
+    workstack_init(&stack);
+    EXPECT_ERR_U32(
+        dag_postorder(&bad_arena, tapp, &stack, out_ids, 17000, &out_len),
+        DagErr_CycleDetected
+    );
+
+    /* 8e. Tampered WorkStack len/max_depth/counters clamp or saturate */
+    workstack_init(&stack);
+    OK_U32(workstack_push(&stack, 7, 0), tc);
+    memcpy(&bad_stack, &stack, sizeof(bad_stack));
+    bad_stack.len = UINT32_MAX;
+    assert(workstack_len(&bad_stack) == WS_CAP);
+    EXPECT_ERR_U32(workstack_push(&bad_stack, 8, 0), DagErr_CapacityExhausted);
+    NodeId pn = 0;
+    uint8_t ps = 0;
+    EXPECT_ERR_U32(workstack_pop(&bad_stack, &pn, &ps), DagErr_InvalidValue);
+    assert(bad_stack.len == UINT32_MAX);
+    bad_stack.len = WS_CAP + 1;
+    assert(workstack_len(&bad_stack) == WS_CAP);
+    EXPECT_ERR_U32(workstack_pop(&bad_stack, &pn, &ps), DagErr_InvalidValue);
+    EXPECT_ERR_U32(workstack_push(&bad_stack, 8, 0), DagErr_CapacityExhausted);
+    bad_stack.len = 1;
+    bad_stack.max_depth = UINT32_MAX;
+    assert(workstack_max_depth(&bad_stack) == WS_CAP);
+    bad_stack.len = 0;
+    bad_stack.max_depth = 0;
+    bad_stack.pushes = UINT64_MAX;
+    bad_stack.pops = UINT64_MAX;
+    OK_U32(workstack_push(&bad_stack, 9, 0), tc);
+    assert(tc == 1);
+    assert(workstack_push_count(&bad_stack) == UINT64_MAX);
+    OK_U32(workstack_pop(&bad_stack, &pn, &ps), tc);
+    assert(tc == 0 && pn == 9 && ps == 0);
+    assert(workstack_pop_count(&bad_stack) == UINT64_MAX);
+
+    /* dag_postorder sanitizes a tampered stack len/max_depth before reuse */
+    memcpy(&bad_stack, &stack, sizeof(bad_stack));
+    bad_stack.len = UINT32_MAX;
+    bad_stack.max_depth = UINT32_MAX;
+    memcpy(&bad_arena, &arena, sizeof(bad_arena));
+    OK_U32(dag_postorder(&bad_arena, tapp, &bad_stack, out_ids, 17000, &out_len), tc);
+    assert(tc == 3 && out_len == 3);
+
+    /* 8f. Tampered PairCache count/states/counters fail closed or saturate */
+    pair_cache_init(&cache);
+    OK_U32(pair_cache_put(&cache, &arena, ta, tb, true), tc);
+    assert(tc == 1);
+    memcpy(&bad_cache, &cache, sizeof(bad_cache));
+    bad_cache.count = UINT32_MAX;
+    assert(pair_cache_len(&bad_cache) == PAIR_CAP);
+    EXPECT_ERR_PAIR(pair_cache_get(&bad_cache, &arena, ta, tb), DagErr_InvalidValue);
+    EXPECT_ERR_U32(pair_cache_put(&bad_cache, &arena, ta, tb, false), DagErr_InvalidValue);
+    bad_cache.count = PAIR_CAP + 1;
+    assert(pair_cache_len(&bad_cache) == PAIR_CAP);
+    EXPECT_ERR_PAIR(pair_cache_get(&bad_cache, &arena, ta, tb), DagErr_InvalidValue);
+    EXPECT_ERR_U32(pair_cache_put(&bad_cache, &arena, ta, tb, false), DagErr_InvalidValue);
+
+    memcpy(&bad_cache, &cache, sizeof(bad_cache));
+    bad_cache.count = PAIR_CAP;
+    EXPECT_ERR_U32(pair_cache_put(&bad_cache, &arena, ta, ta, true), DagErr_CapacityExhausted);
+
+    memcpy(&bad_cache, &cache, sizeof(bad_cache));
+    memset(bad_cache.states, 1, sizeof(bad_cache.states));
+    memset(bad_cache.keys_a, 0, sizeof(bad_cache.keys_a));
+    memset(bad_cache.keys_b, 0, sizeof(bad_cache.keys_b));
+    bad_cache.count = 0;
+    EXPECT_ERR_PAIR(pair_cache_get(&bad_cache, &arena, ta, tb), DagErr_CapacityExhausted);
+    EXPECT_ERR_U32(pair_cache_put(&bad_cache, &arena, ta, tb, true), DagErr_CapacityExhausted);
+
+    memcpy(&bad_cache, &cache, sizeof(bad_cache));
+    bad_cache.hits = UINT64_MAX;
+    bad_cache.misses = UINT64_MAX;
+    lr = pair_cache_get(&bad_cache, &arena, ta, tb);
+    assert(lr.is_ok && lr.u.ok.hit && lr.u.ok.value);
+    assert(pair_cache_hits(&bad_cache) == UINT64_MAX);
+    lr = pair_cache_get(&bad_cache, &arena, ta, ta);
+    assert(lr.is_ok && !lr.u.ok.hit && !lr.u.ok.value);
+    assert(pair_cache_misses(&bad_cache) == UINT64_MAX);
 
     printf(
         "[fmx_dag_arena] PASS: hash-consing dedup + collision probing + "
