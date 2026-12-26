@@ -2,7 +2,7 @@ module fmx_modbus;
 
 // Pure-Fermix zero-alloc freestanding C89/C99/C23 Modbus RTU & MBAP TCP parser.
 // Drop-in safe replacement for industrial PLC/MCU nanoMODBUS / libmodbus frame layers:
-// - Bounded loop(max = 256) + loop(max = 8) CRC-16 (poly 0xA001)
+// - Bounded for-range CRC-16 (poly 0xA001, ≤256 bytes)
 // - @bf_get.[u8] exception bit extraction & function-code validation
 // - @checked_add.[u16] / @checked_mul.[u16] preventing register-range wraparound OOB
 
@@ -45,18 +45,12 @@ pub frozen struct ModbusTcpHeader {
 @no_recursion
 fn read_be16(buf: [u8], pos: u32) -> u16
 where requires(pos + 2 <= buf.len)
-{
-    let hi: u16 = (buf[pos] as u16) << 8;
-    let lo: u16 = buf[pos + 1] as u16;
-    return hi | lo;
-}
+=> ((buf[pos] as u16) << 8) | (buf[pos + 1] as u16);
 
 @no_recursion
 export "C" fn modbus_qty_in_spec(qty: u16) -> u16
 where requires(qty >= 1 && qty <= 125), ensures(result <= 125)
-{
-    return qty;
-}
+=> qty;
 
 @no_recursion
 export "C" fn modbus_crc16(buf: [u8], length: u16) -> u16 {
@@ -70,23 +64,15 @@ export "C" fn modbus_crc16(buf: [u8], length: u16) -> u16 {
     }
 
     var crc: u16 = 65535;
-    var i: u32 = 0;
-
-    loop(max = 256) {
-        if i >= n {
-            break;
-        }
-        crc = crc ^ (buf[i] as u16);
-        var bit: u8 = 0;
-        loop(max = 8) {
+    for i in 0..n {
+        crc ^= buf[i] as u16;
+        for _ in 0..8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 40961;
             } else {
-                crc = crc >> 1;
+                crc >>= 1;
             }
-            bit = bit + 1;
         }
-        i = i + 1;
     }
     return crc;
 }
