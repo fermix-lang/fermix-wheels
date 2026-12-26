@@ -217,6 +217,93 @@ int main(void) {
     Lz4Outcome tiny_co = lz4_compress(c, 18, 4);
     assert(tiny_co.is_ok == 0 && tiny_co.err_code == 1);
 
+    // 6a. Deterministic fixed-seed roundtrip corpus (32 cases, modes: random/periodic/RLE/alternating)
+    uint64_t fz_state = 0xA5A5F00DCAFEBABEULL;
+    uint8_t fz_buf[1024];
+    for (int fz_case = 0; fz_case < 32; ++fz_case) {
+        fz_state ^= fz_state >> 12;
+        fz_state ^= fz_state << 25;
+        fz_state ^= fz_state >> 27;
+        uint64_t fz_word = fz_state * 0x2545F4914F6CDD1DULL;
+        size_t fz_len = (size_t)(fz_word >> 54);
+        uint64_t fz_mode = (fz_word >> 48) & 3u;
+        if (fz_mode == 0) {
+            for (size_t i = 0; i < fz_len; ++i) {
+                fz_state ^= fz_state >> 12;
+                fz_state ^= fz_state << 25;
+                fz_state ^= fz_state >> 27;
+                fz_buf[i] = (uint8_t)((fz_state * 0x2545F4914F6CDD1DULL) >> 56);
+            }
+        } else if (fz_mode == 1) {
+            size_t period = (size_t)((fz_word >> 44) % 17u) + 1u;
+            for (size_t i = 0; i < fz_len; ++i) {
+                fz_buf[i] = (uint8_t)('a' + (i % period));
+            }
+        } else if (fz_mode == 2) {
+            for (size_t i = 0; i < fz_len; ++i) {
+                fz_buf[i] = (uint8_t)((i / 7u) % 5u == 0u ? 'R' : (uint8_t)(i % 7u));
+            }
+        } else {
+            for (size_t i = 0; i < fz_len; ++i) {
+                fz_buf[i] = (uint8_t)((i & 1u) ? 0x00 : 0xFF);
+            }
+        }
+        verify_roundtrip(c, fz_buf, fz_len, 0.0);
+    }
+
+    // 6b. Proper prefixes of every wire vector must be rejected (no OOB read under ASan)
+    const uint8_t *const fz_wires[] = { wire, wire_ov4, wire_w16 };
+    const size_t fz_wire_lens[] = { sizeof(wire), sizeof(wire_ov4), sizeof(wire_w16) };
+    for (size_t wi = 0; wi < 3; ++wi) {
+        for (size_t cut = 1; cut < fz_wire_lens[wi]; ++cut) {
+            memcpy(c->src, fz_wires[wi], cut);
+            Lz4Outcome tr = lz4_decompress(c, (int64_t)cut, 256);
+            if (wi == 0 && cut == 5) {
+                /* Prefix ends at a literals-only sequence boundary (token low nibble 0). */
+                assert(tr.is_ok == 1 && tr.bytes == 4);
+                assert(memcmp(c->dst, "abcd", 4) == 0);
+            } else {
+                assert(tr.is_ok == 0);
+                assert(tr.err_code >= 1 && tr.err_code <= 4);
+            }
+        }
+    }
+
+    // 6c. Extended literal length 15+255+1 = 271 exact boundary and one-byte truncation
+    uint8_t fz_ext[3 + 271];
+    fz_ext[0] = 0xF0;
+    fz_ext[1] = 0xFF;
+    fz_ext[2] = 0x01;
+    for (size_t i = 0; i < 271; ++i) {
+        fz_ext[3 + i] = (uint8_t)('A' + (i % 26));
+    }
+    memcpy(c->src, fz_ext, sizeof(fz_ext));
+    Lz4Outcome fz_ok = lz4_decompress(c, (int64_t)sizeof(fz_ext), 512);
+    assert(fz_ok.is_ok == 1 && fz_ok.bytes == 271);
+    assert(memcmp(c->dst, fz_ext + 3, 271) == 0);
+    expect_decompress_err(c, fz_ext, sizeof(fz_ext) - 1, 512, 2);
+
+    // 6d. Offset boundary sweep: offset == produced bytes is valid; 0/oob rejected
+    const uint8_t fz_off_eq[] = { 0x40, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x00 };
+    memcpy(c->src, fz_off_eq, sizeof(fz_off_eq));
+    Lz4Outcome fz_oe = lz4_decompress(c, (int64_t)sizeof(fz_off_eq), 64);
+    assert(fz_oe.is_ok == 1 && fz_oe.bytes == 8);
+    assert(memcmp(c->dst, "abcdabcd", 8) == 0);
+    const uint8_t fz_off_tpl[] = { 0x40, 'a', 'b', 'c', 'd', 0x01, 0x00, 0x00 };
+    for (uint32_t off = 1; off <= 4; ++off) {
+        uint8_t fz_vec[sizeof(fz_off_tpl)];
+        memcpy(fz_vec, fz_off_tpl, sizeof(fz_vec));
+        fz_vec[5] = (uint8_t)off;
+        fz_vec[6] = (uint8_t)(off >> 8);
+        memcpy(c->src, fz_vec, sizeof(fz_vec));
+        Lz4Outcome r = lz4_decompress(c, (int64_t)sizeof(fz_vec), 64);
+        assert(r.is_ok == 1 && r.bytes == 8);
+    }
+    const uint8_t fz_off5[] = { 0x40, 'a', 'b', 'c', 'd', 0x05, 0x00, 0x00 };
+    expect_decompress_err(c, fz_off5, sizeof(fz_off5), 64, 3);
+    const uint8_t fz_off_max[] = { 0x40, 'a', 'b', 'c', 'd', 0xFF, 0xFF, 0x00 };
+    expect_decompress_err(c, fz_off_max, sizeof(fz_off_max), 64, 3);
+
     // 7. Throughput benchmark (64 KiB structured logs x 25 iters)
     const int iters = 25;
     int64_t b_cap = lz4_compress_bound((int64_t)log_size);
