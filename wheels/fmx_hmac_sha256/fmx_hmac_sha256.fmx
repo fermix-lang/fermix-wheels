@@ -36,9 +36,7 @@ pub frozen struct HmacSha256State {
     phase: i64,
 }
 
-fn mask32(x: i64) -> i64 {
-    return x & 4294967295;
-}
+fn mask32(x: i64) -> i64 => x & 4294967295;
 
 fn rotr32(x: i64, n: i64) -> i64 {
     let v: i64 = x & 4294967295;
@@ -135,7 +133,7 @@ fn sha_feed_byte(inout st: HmacSha256State, byte_val: i64) {
     let idx: i64 = st.buf_len & 63;
     st.buf[idx] = byte_val & 255;
     st.buf_len = idx + 1;
-    st.total_bytes = st.total_bytes + 1;
+    st.total_bytes += 1;
     if st.buf_len == 64 {
         sha_compress(inout st);
         st.buf_len = 0;
@@ -207,13 +205,13 @@ export "C" fn hmac_sha256_key_byte(inout st: HmacSha256State, byte_val: i64) -> 
     let b: i64 = byte_val & 255;
     if st.key_hashed == 1 {
         sha_feed_byte(inout st, b);
-        st.key_len = st.key_len + 1;
+        st.key_len += 1;
         return 0;
     }
     if st.key_len < 64 {
         let pos: i64 = st.key_len & 63;
         st.key_block[pos] = b;
-        st.key_len = st.key_len + 1;
+        st.key_len += 1;
         return 0;
     }
     // Key exceeds 64-byte block size: switch to SHA-256(K) per RFC 2104 §2.
@@ -224,7 +222,7 @@ export "C" fn hmac_sha256_key_byte(inout st: HmacSha256State, byte_val: i64) -> 
     }
     sha_feed_byte(inout st, b);
     st.key_hashed = 1;
-    st.key_len = st.key_len + 1;
+    st.key_len += 1;
     return 0;
 }
 

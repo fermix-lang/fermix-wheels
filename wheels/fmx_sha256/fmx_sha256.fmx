@@ -27,9 +27,7 @@ pub frozen struct Sha256State {
     total_bytes: i64,
 }
 
-fn mask32(x: i64) -> i64 {
-    return x & 4294967295;
-}
+fn mask32(x: i64) -> i64 => x & 4294967295;
 
 fn rotr32(x: i64, n: i64) -> i64 {
     let v: i64 = x & 4294967295;
@@ -174,7 +172,7 @@ export "C" fn sha256_update_byte(inout st: Sha256State, byte_val: i64) {
     let idx: i64 = st.buf_len & 63;
     st.buf[idx] = byte_val & 255;
     st.buf_len = idx + 1;
-    st.total_bytes = st.total_bytes + 1;
+    st.total_bytes += 1;
     if st.buf_len == 64 {
         sha256_compress(inout st);
         st.buf_len = 0;
