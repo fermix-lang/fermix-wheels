@@ -76,9 +76,7 @@ fn store_le32_slice(inout buf: [u8], off: usize, v: u32) {
 }
 
 @no_recursion
-fn rotl32(v: u32, shift: u32) -> u32 {
-    return (v << shift) | (v >> (32 - shift));
-}
+fn rotl32(v: u32, shift: u32) -> u32 => (v << shift) | (v >> (32 - shift));
 
 @no_recursion
 fn quarter_round(inout s: [u32], a: usize, b: usize, c: usize, d: usize) {
@@ -128,20 +126,11 @@ export "C" fn chacha20_block(
     init[15] = load_le32_slice(nonce, 8);
 
     var s: [u32; 16] = @zeroed();
-    var i: usize = 0;
-    loop(max = 16) {
-        if i >= 16 {
-            break;
-        }
+    for i in 0..16 {
         s[i] = init[i];
-        i = i + 1;
     }
 
-    var round: usize = 0;
-    loop(max = 10) {
-        if round >= 10 {
-            break;
-        }
+    for round in 0..10 {
         quarter_round(inout s, 0, 4, 8, 12);
         quarter_round(inout s, 1, 5, 9, 13);
         quarter_round(inout s, 2, 6, 10, 14);
@@ -150,17 +139,11 @@ export "C" fn chacha20_block(
         quarter_round(inout s, 1, 6, 11, 12);
         quarter_round(inout s, 2, 7, 8, 13);
         quarter_round(inout s, 3, 4, 9, 14);
-        round = round + 1;
     }
 
-    var j: usize = 0;
-    loop(max = 16) {
-        if j >= 16 {
-            break;
-        }
+    for j in 0..16 {
         let w: u32 = @wrap_add.[u32](s[j], init[j]);
         store_le32_slice(inout out_block, j * 4, w);
-        j = j + 1;
     }
     return AeadError.Ok;
 }
@@ -198,9 +181,9 @@ export "C" fn chacha20_xor(
                 break;
             }
             output[off + k] = input[off + k] ^ block[k];
-            k = k + 1;
+            k += 1;
         }
-        off = off + 64;
+        off += 64;
     }
     return AeadError.Ok;
 }
@@ -263,22 +246,22 @@ fn poly1305_block(inout st: Poly1305State, hibit: u64) {
 
     var c: u64 = d0 >> 26;
     var nh0: u64 = d0 & 0x03FFFFFF;
-    d1 = d1 + c;
+    d1 += c;
     c = d1 >> 26;
     var nh1: u64 = d1 & 0x03FFFFFF;
-    d2 = d2 + c;
+    d2 += c;
     c = d2 >> 26;
     let nh2: u64 = d2 & 0x03FFFFFF;
-    d3 = d3 + c;
+    d3 += c;
     c = d3 >> 26;
     let nh3: u64 = d3 & 0x03FFFFFF;
-    d4 = d4 + c;
+    d4 += c;
     c = d4 >> 26;
     let nh4: u64 = d4 & 0x03FFFFFF;
     nh0 = nh0 + c * 5;
     c = nh0 >> 26;
-    nh0 = nh0 & 0x03FFFFFF;
-    nh1 = nh1 + c;
+    nh0 &= 0x03FFFFFF;
+    nh1 += c;
 
     st.h0 = nh0;
     st.h1 = nh1;
@@ -290,7 +273,7 @@ fn poly1305_block(inout st: Poly1305State, hibit: u64) {
 @no_recursion
 fn poly1305_update_byte(inout st: Poly1305State, b: u8) {
     st.buf[st.leftover] = b;
-    st.leftover = st.leftover + 1;
+    st.leftover += 1;
     if st.leftover == 16 {
         poly1305_block(inout st, 1 << 24);
         st.leftover = 0;
@@ -299,10 +282,8 @@ fn poly1305_update_byte(inout st: Poly1305State, b: u8) {
 
 @no_recursion
 fn poly1305_update_slice(inout st: Poly1305State, data: [u8]) {
-    var i: usize = 0;
-    while i < data.len {
+    for i in 0..data.len {
         poly1305_update_byte(inout st, data[i]);
-        i = i + 1;
     }
 }
 
@@ -317,21 +298,16 @@ fn poly1305_pad16(inout st: Poly1305State, n: usize) {
                 break;
             }
             poly1305_update_byte(inout st, 0);
-            i = i + 1;
+            i += 1;
         }
     }
 }
 
 @no_recursion
 fn poly1305_update_le64(inout st: Poly1305State, v: u64) {
-    var i: usize = 0;
-    loop(max = 8) {
-        if i >= 8 {
-            break;
-        }
+    for i in 0..8 {
         let shift: u64 = (i as u64) * 8;
         poly1305_update_byte(inout st, ((v >> shift) & 0xFF) as u8);
-        i = i + 1;
     }
 }
 
@@ -340,13 +316,13 @@ fn poly1305_finish(inout st: Poly1305State, inout out_tag: [u8]) {
     if st.leftover > 0 {
         var i: usize = st.leftover;
         st.buf[i] = 1;
-        i = i + 1;
+        i += 1;
         loop(max = 16) {
             if i >= 16 {
                 break;
             }
             st.buf[i] = 0;
-            i = i + 1;
+            i += 1;
         }
         poly1305_block(inout st, 0);
         st.leftover = 0;
@@ -359,34 +335,34 @@ fn poly1305_finish(inout st: Poly1305State, inout out_tag: [u8]) {
     var h4: u64 = st.h4;
 
     var c: u64 = h1 >> 26;
-    h1 = h1 & 0x03FFFFFF;
-    h2 = h2 + c;
+    h1 &= 0x03FFFFFF;
+    h2 += c;
     c = h2 >> 26;
-    h2 = h2 & 0x03FFFFFF;
-    h3 = h3 + c;
+    h2 &= 0x03FFFFFF;
+    h3 += c;
     c = h3 >> 26;
-    h3 = h3 & 0x03FFFFFF;
-    h4 = h4 + c;
+    h3 &= 0x03FFFFFF;
+    h4 += c;
     c = h4 >> 26;
-    h4 = h4 & 0x03FFFFFF;
+    h4 &= 0x03FFFFFF;
     h0 = h0 + c * 5;
     c = h0 >> 26;
-    h0 = h0 & 0x03FFFFFF;
-    h1 = h1 + c;
+    h0 &= 0x03FFFFFF;
+    h1 += c;
 
     // Compute h + 5 - 2^130
     var g0: u64 = h0 + 5;
     c = g0 >> 26;
-    g0 = g0 & 0x03FFFFFF;
+    g0 &= 0x03FFFFFF;
     var g1: u64 = h1 + c;
     c = g1 >> 26;
-    g1 = g1 & 0x03FFFFFF;
+    g1 &= 0x03FFFFFF;
     var g2: u64 = h2 + c;
     c = g2 >> 26;
-    g2 = g2 & 0x03FFFFFF;
+    g2 &= 0x03FFFFFF;
     var g3: u64 = h3 + c;
     c = g3 >> 26;
-    g3 = g3 & 0x03FFFFFF;
+    g3 &= 0x03FFFFFF;
     let g4: u64 = h4 + c;
 
     // Constant-time select: if g4 >= (1 << 26), pick g; else keep h.
@@ -517,13 +493,8 @@ export "C" fn chacha20_poly1305_open(
 
     // Constant-time 16-byte tag verification before revealing any plaintext.
     var diff: u8 = 0;
-    var i: usize = 0;
-    loop(max = 16) {
-        if i >= 16 {
-            break;
-        }
-        diff = diff | (expected_tag[i] ^ tag[i]);
-        i = i + 1;
+    for i in 0..16 {
+        diff |= (expected_tag[i] ^ tag[i]);
     }
     if diff != 0 {
         return AeadError.AuthFailed;
