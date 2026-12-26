@@ -13,13 +13,9 @@ pub resilient struct Crc32State {
     bytes: i64,
 }
 
-export "C" fn crc32_state_size() -> u64 {
-    return sizeof(Crc32State);
-}
+export "C" fn crc32_state_size() -> u64 => sizeof(Crc32State);
 
-export "C" fn crc32_state_align() -> u64 {
-    return 8;
-}
+export "C" fn crc32_state_align() -> u64 => 8;
 
 export "C" fn crc32_init_ieee(inout st: Crc32State) {
     st = Crc32State.{
@@ -40,26 +36,20 @@ export "C" fn crc32_init_castagnoli(inout st: Crc32State) {
 export "C" fn crc32_update_byte(inout st: Crc32State, byte_val: i64) {
     var c: i64 = (st.crc ^ (byte_val & 255)) & MASK32;
     let poly: i64 = st.poly;
-    var bit: i64 = 0;
-    while bit < 8 {
+    for _ in 0..8 {
         if (c & 1) != 0 {
             c = ((c >> 1) ^ poly) & MASK32;
         } else {
             c = (c >> 1) & MASK32;
         }
-        bit = bit + 1;
     }
     st.crc = c;
-    st.bytes = st.bytes + 1;
+    st.bytes += 1;
 }
 
-export "C" fn crc32_finalize(inout st: Crc32State) -> i64 {
-    return (st.crc ^ MASK32) & MASK32;
-}
+export "C" fn crc32_finalize(inout st: Crc32State) -> i64 => (st.crc ^ MASK32) & MASK32;
 
-export "C" fn crc32_bytes_processed(inout st: Crc32State) -> i64 {
-    return st.bytes;
-}
+export "C" fn crc32_bytes_processed(inout st: Crc32State) -> i64 => st.bytes;
 
 export "C" fn crc32_reset(inout st: Crc32State) {
     st.crc = MASK32;

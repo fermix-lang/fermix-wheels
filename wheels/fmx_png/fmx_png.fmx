@@ -58,16 +58,14 @@ fn crc32_range(data: [u8], start: usize, end: usize) -> u32 {
     var i: usize = start;
     while i < end {
         c = c ^ (data[i] as u32);
-        var b: u32 = 0;
-        while b < 8 {
+        for b in 0..8 {
             if (c & 1) != 0 {
                 c = (c >> 1) ^ 3988292384;
             } else {
-                c = c >> 1;
+                c >>= 1;
             }
-            b = b + 1;
         }
-        i = i + 1;
+        i += 1;
     }
     return c ^ 4294967295;
 }
@@ -76,11 +74,9 @@ fn crc32_range(data: [u8], start: usize, end: usize) -> u32 {
 fn adler32_range(data: [u8], end: usize) -> u32 {
     var s1: u32 = 1;
     var s2: u32 = 0;
-    var i: usize = 0;
-    while i < end {
+    for i in 0..end {
         s1 = (s1 + (data[i] as u32)) % 65521;
         s2 = (s2 + s1) % 65521;
-        i = i + 1;
     }
     return (s2 << 16) | s1;
 }
@@ -95,10 +91,10 @@ fn br_read_bit(inout br: BitReader, data: [u8], limit: usize) -> i64 {
         return -1;
     }
     let v: u32 = ((data[br.pos] as u32) >> br.bit) & 1;
-    br.bit = br.bit + 1;
+    br.bit += 1;
     if br.bit == 8 {
         br.bit = 0;
-        br.pos = br.pos + 1;
+        br.pos += 1;
     }
     return v as i64;
 }
@@ -106,14 +102,12 @@ fn br_read_bit(inout br: BitReader, data: [u8], limit: usize) -> i64 {
 @no_recursion
 fn br_read_n(inout br: BitReader, data: [u8], limit: usize, n: u32) -> i64 {
     var v: u32 = 0;
-    var i: u32 = 0;
-    while i < n {
+    for i in 0..n {
         let b: i64 = br_read_bit(inout br, data, limit);
         if b < 0 {
             return -1;
         }
         v = v | ((b as u32) << i);
-        i = i + 1;
     }
     return v as i64;
 }
@@ -125,7 +119,7 @@ fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codel
         tbl.count[i] = 0;
         tbl.next_code[i] = 0;
         tbl.group_start[i] = 0;
-        i = i + 1;
+        i += 1;
     }
     tbl.max_len = 0;
     tbl.empty = 0;
@@ -138,12 +132,12 @@ fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codel
         }
         if l > 0 {
             let lu: usize = l as usize;
-            tbl.count[lu] = tbl.count[lu] + 1;
+            tbl.count[lu] += 1;
             if l > max_len {
                 max_len = l;
             }
         }
-        i = i + 1;
+        i += 1;
     }
     tbl.max_len = max_len;
     if max_len == 0 {
@@ -160,7 +154,7 @@ fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codel
         if left < 0 {
             return -4;
         }
-        len = len + 1;
+        len += 1;
     }
     if left > 0 {
         if is_codelen != 0 {
@@ -175,23 +169,22 @@ fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codel
     while len <= 15 {
         code = (code + (tbl.count[len - 1] as u32)) << 1;
         tbl.next_code[len] = code as u16;
-        len = len + 1;
+        len += 1;
     }
     var acc: u16 = 0;
     len = 1;
     while len <= 15 {
         tbl.group_start[len] = acc;
-        acc = acc + tbl.count[len];
-        len = len + 1;
+        acc += tbl.count[len];
+        len += 1;
     }
     var cursor: [u16; 16] = @zeroed();
     len = 1;
     while len <= 15 {
         cursor[len] = tbl.group_start[len];
-        len = len + 1;
+        len += 1;
     }
-    i = 0;
-    while i < n {
+    for i in 0..n {
         let l: u8 = lens[i];
         if l > 0 {
             let li: usize = l as usize;
@@ -200,9 +193,8 @@ fn build_huff(inout tbl: HuffTable, lens: [u8], n: usize, is_dist: u32, is_codel
                 return -4;
             }
             tbl.syms[p] = i as u16;
-            cursor[li] = cursor[li] + 1;
+            cursor[li] += 1;
         }
-        i = i + 1;
     }
     return 0;
 }
@@ -231,7 +223,7 @@ fn huff_decode(inout br: BitReader, data: [u8], limit: usize, inout tbl: HuffTab
             }
             return tbl.syms[p] as i64;
         }
-        len = len + 1;
+        len += 1;
     }
     return -4;
 }
@@ -283,14 +275,12 @@ fn read_dynamic(
     order[17] = 1;
     order[18] = 15;
     var cl_lens: [u8; 19] = [0; 19];
-    var ci: usize = 0;
-    while ci < ncode {
+    for ci in 0..ncode {
         let v: i64 = br_read_n(inout br, data, limit, 3);
         if v < 0 {
             return -1;
         }
         cl_lens[order[ci] as usize] = v as u8;
-        ci = ci + 1;
     }
     var cl_tbl: HuffTable = @zeroed();
     let crc: i64 = build_huff(inout cl_tbl, cl_lens, 19, 0, 1);
@@ -307,7 +297,7 @@ fn read_dynamic(
         }
         if sym <= 15 {
             lengths[i] = sym as u8;
-            i = i + 1;
+            i += 1;
         } else if sym == 16 {
             if i == 0 {
                 return -9;
@@ -324,8 +314,8 @@ fn read_dynamic(
             var k: usize = 0;
             while k < rep {
                 lengths[i] = prev;
-                i = i + 1;
-                k = k + 1;
+                i += 1;
+                k += 1;
             }
         } else if sym == 17 {
             let ex: i64 = br_read_n(inout br, data, limit, 3);
@@ -339,8 +329,8 @@ fn read_dynamic(
             var k: usize = 0;
             while k < rep {
                 lengths[i] = 0;
-                i = i + 1;
-                k = k + 1;
+                i += 1;
+                k += 1;
             }
         } else if sym == 18 {
             let ex: i64 = br_read_n(inout br, data, limit, 7);
@@ -351,11 +341,9 @@ fn read_dynamic(
             if i + rep > total {
                 return -9;
             }
-            var k: usize = 0;
-            while k < rep {
+            for k in 0..rep {
                 lengths[i] = 0;
-                i = i + 1;
-                k = k + 1;
+                i += 1;
             }
         } else {
             return -4;
@@ -368,13 +356,11 @@ fn read_dynamic(
     i = 0;
     while i < nlen {
         lit_lens[i] = lengths[i];
-        i = i + 1;
+        i += 1;
     }
     var dist_lens: [u8; 32] = [0; 32];
-    i = 0;
-    while i < ndist {
+    for i in 0..ndist {
         dist_lens[i] = lengths[nlen + i];
-        i = i + 1;
     }
     let lrc: i64 = build_huff(inout lit_tbl, lit_lens, 288, 0, 0);
     if lrc != 0 {
@@ -393,25 +379,23 @@ fn build_fixed(inout lit_tbl: HuffTable, inout dist_tbl: HuffTable) -> i64 {
     var i: usize = 0;
     while i < 144 {
         ll[i] = 8;
-        i = i + 1;
+        i += 1;
     }
     while i < 256 {
         ll[i] = 9;
-        i = i + 1;
+        i += 1;
     }
     while i < 280 {
         ll[i] = 7;
-        i = i + 1;
+        i += 1;
     }
     while i < 288 {
         ll[i] = 8;
-        i = i + 1;
+        i += 1;
     }
     var dl: [u8; 32] = [0; 32];
-    i = 0;
-    while i < 32 {
+    for i in 0..32 {
         dl[i] = 5;
-        i = i + 1;
     }
     let rc: i64 = build_huff(inout lit_tbl, ll, 288, 0, 0);
     if rc != 0 {
@@ -509,7 +493,7 @@ fn inflate_raw(inout out: [u8], src: [u8], start: usize, limit: usize) -> i64 {
         if btype == 0 {
             if br.bit != 0 {
                 br.bit = 0;
-                br.pos = br.pos + 1;
+                br.pos += 1;
             }
             if br.pos > limit || br.pos + 4 > limit {
                 return -1;
@@ -520,20 +504,18 @@ fn inflate_raw(inout out: [u8], src: [u8], start: usize, limit: usize) -> i64 {
             if (lenv ^ 65535) != nlenv {
                 return -3;
             }
-            br.pos = br.pos + 4;
+            br.pos += 4;
             if lenv > limit - br.pos {
                 return -1;
             }
             if lenv > out.len - out_pos {
                 return -8;
             }
-            var k: usize = 0;
-            while k < lenv {
+            for k in 0..lenv {
                 out[out_pos + k] = src[br.pos + k];
-                k = k + 1;
             }
-            out_pos = out_pos + lenv;
-            br.pos = br.pos + lenv;
+            out_pos += lenv;
+            br.pos += lenv;
         } else {
             var lit_tbl: HuffTable = @zeroed();
             var dist_tbl: HuffTable = @zeroed();
@@ -559,7 +541,7 @@ fn inflate_raw(inout out: [u8], src: [u8], start: usize, limit: usize) -> i64 {
                         return -8;
                     }
                     out[out_pos] = sym as u8;
-                    out_pos = out_pos + 1;
+                    out_pos += 1;
                 } else if sym == 256 {
                     block_done = true;
                 } else if sym <= 285 {
@@ -596,11 +578,9 @@ fn inflate_raw(inout out: [u8], src: [u8], start: usize, limit: usize) -> i64 {
                     if length > out.len - out_pos {
                         return -8;
                     }
-                    var k2: usize = 0;
-                    while k2 < length {
+                    for k2 in 0..length {
                         out[out_pos] = out[out_pos - dist];
-                        out_pos = out_pos + 1;
-                        k2 = k2 + 1;
+                        out_pos += 1;
                     }
                 } else {
                     return -5;
@@ -750,12 +730,10 @@ export "C" fn png_decode(
             if clen > 4096 - idat_len {
                 return PNG_ERR_OUTPUT;
             }
-            var k: usize = 0;
-            while k < clen {
+            for k in 0..clen {
                 idat[idat_len + k] = data[data_off + k];
-                k = k + 1;
             }
-            idat_len = idat_len + clen;
+            idat_len += clen;
             info.idat_bytes = idat_len as u32;
         } else if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
             // IEND
@@ -826,8 +804,7 @@ export "C" fn png_decode(
 
     // Reconstruct all 5 scanline filter types in place.
     var bpp: usize = info.channels as usize;
-    var y: usize = 0;
-    while y < info.height as usize {
+    for y in 0..(info.height as usize) {
         let row_start: usize = y * (stride + 1);
         let ftype: u32 = rawbuf[row_start] as u32;
         if ftype > 4 {
@@ -861,16 +838,15 @@ export "C" fn png_decode(
                 recon = (cur + pred) & 255;
             }
             rawbuf[row_body + i] = recon as u8;
-            i = i + 1;
+            i += 1;
         }
         // Copy reconstructed scanline into output pixels.
         var j: usize = 0;
         let out_off: usize = y * stride;
         while j < stride {
             pixels[out_off + j] = rawbuf[row_body + j];
-            j = j + 1;
+            j += 1;
         }
-        y = y + 1;
     }
     return PNG_OK;
 }

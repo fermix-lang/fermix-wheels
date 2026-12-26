@@ -95,12 +95,16 @@ export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 {
             var target: usize = idx;
             if first_tomb < HMAP_CAP {
                 target = first_tomb;
-                m.tombstones = m.tombstones - 1;
+                if m.tombstones > 0 {
+                    m.tombstones = m.tombstones - 1;
+                }
             }
             m.keys[target] = key;
             m.vals[target] = val;
             m.states[target] = SLOT_OCCUPIED;
-            m.count = m.count + 1;
+            if m.count < (HMAP_CAP as u32) {
+                m.count = m.count + 1;
+            }
             return HMAP_OK;
         }
         if st == SLOT_OCCUPIED {
@@ -119,8 +123,12 @@ export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 {
         m.keys[first_tomb] = key;
         m.vals[first_tomb] = val;
         m.states[first_tomb] = SLOT_OCCUPIED;
-        m.tombstones = m.tombstones - 1;
-        m.count = m.count + 1;
+        if m.tombstones > 0 {
+            m.tombstones = m.tombstones - 1;
+        }
+        if m.count < (HMAP_CAP as u32) {
+            m.count = m.count + 1;
+        }
         return HMAP_OK;
     }
     return HMAP_ERR_FULL;
@@ -174,8 +182,12 @@ export "C" fn hmap_remove(inout m: HashMap64, key: u64) -> i64 {
             m.states[idx] = SLOT_TOMBSTONE;
             m.keys[idx] = 0;
             m.vals[idx] = 0;
-            m.count = m.count - 1;
-            m.tombstones = m.tombstones + 1;
+            if m.count > 0 {
+                m.count = m.count - 1;
+            }
+            if m.tombstones < (HMAP_CAP as u32) {
+                m.tombstones = m.tombstones + 1;
+            }
             return HMAP_OK;
         }
         step = step + 1;

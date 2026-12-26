@@ -41,7 +41,8 @@ enum {
     ERR_INVALID_LENGTH = 3,
     ERR_INVALID_INTEGER = 4,
     ERR_MISSING_CRLF = 5,
-    ERR_NESTING_TOO_DEEP = 6
+    ERR_NESTING_TOO_DEEP = 6,
+    ERR_TOO_MANY_TOKENS = 7
 };
 
 static RespParser *alloc_parser(void) {
@@ -264,6 +265,40 @@ int main(void) {
         feed_bytes(p, ":1\r\n", 4);
         RespTokenInfo r = resp_parser_parse_frame(p);
         assert(r.kind == KIND_ERR && r.err_code == ERR_NESTING_TOO_DEEP);
+        free(p);
+        malformed_passed++;
+    }
+
+    // Token-table boundary: exactly 256 tokens (array + 255 elements) succeeds
+    {
+        RespParser *p = alloc_parser();
+        char msg[1100];
+        int off = snprintf(msg, sizeof(msg), "*255\r\n");
+        for (int i = 0; i < 255; i++) {
+            off += snprintf(msg + off, sizeof(msg) - (size_t)off, ":1\r\n");
+        }
+        feed_bytes(p, msg, (size_t)off);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_ARRAY && r.int_val == 255);
+        assert(resp_parser_token_count(p) == 256);
+        free(p);
+        valid_passed++;
+    }
+
+    // Token-table overflow: 257th token must fail deterministically, never be dropped
+    {
+        RespParser *p = alloc_parser();
+        char msg[1100];
+        int off = snprintf(msg, sizeof(msg), "*256\r\n");
+        for (int i = 0; i < 256; i++) {
+            off += snprintf(msg + off, sizeof(msg) - (size_t)off, ":1\r\n");
+        }
+        feed_bytes(p, msg, (size_t)off);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.kind == KIND_ERR && r.err_code == ERR_TOO_MANY_TOKENS);
+        assert(resp_parser_cursor(p) == 0);
+        assert(resp_parser_token_count(p) == 0);
+        assert(resp_parser_frames_parsed(p) == 0);
         free(p);
         malformed_passed++;
     }

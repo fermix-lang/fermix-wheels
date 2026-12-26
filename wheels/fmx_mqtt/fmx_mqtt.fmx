@@ -35,6 +35,7 @@ pub enum MqttError {
     InvalidQos,
     InvalidTopicLen,
     BufferTooSmall,
+    InvalidPacketId,
 }
 
 pub frozen struct MqttFixedHeader {
@@ -58,31 +59,29 @@ pub frozen struct MqttPublishView {
 }
 
 @no_recursion
-fn decode_packet_type(raw_type: u8) -> MqttPacketType {
-    if raw_type == 1 { return MqttPacketType.Connect; }
-    if raw_type == 2 { return MqttPacketType.Connack; }
-    if raw_type == 3 { return MqttPacketType.Publish; }
-    if raw_type == 4 { return MqttPacketType.Puback; }
-    if raw_type == 5 { return MqttPacketType.Pubrec; }
-    if raw_type == 6 { return MqttPacketType.Pubrel; }
-    if raw_type == 7 { return MqttPacketType.Pubcomp; }
-    if raw_type == 8 { return MqttPacketType.Subscribe; }
-    if raw_type == 9 { return MqttPacketType.Suback; }
-    if raw_type == 10 { return MqttPacketType.Unsubscribe; }
-    if raw_type == 11 { return MqttPacketType.Unsuback; }
-    if raw_type == 12 { return MqttPacketType.Pingreq; }
-    if raw_type == 13 { return MqttPacketType.Pingresp; }
-    if raw_type == 14 { return MqttPacketType.Disconnect; }
-    if raw_type == 15 { return MqttPacketType.Auth; }
-    return MqttPacketType.Reserved0;
-}
+fn decode_packet_type(raw_type: u8) -> MqttPacketType => match raw_type {
+    1 => MqttPacketType.Connect,
+    2 => MqttPacketType.Connack,
+    3 => MqttPacketType.Publish,
+    4 => MqttPacketType.Puback,
+    5 => MqttPacketType.Pubrec,
+    6 => MqttPacketType.Pubrel,
+    7 => MqttPacketType.Pubcomp,
+    8 => MqttPacketType.Subscribe,
+    9 => MqttPacketType.Suback,
+    10 => MqttPacketType.Unsubscribe,
+    11 => MqttPacketType.Unsuback,
+    12 => MqttPacketType.Pingreq,
+    13 => MqttPacketType.Pingresp,
+    14 => MqttPacketType.Disconnect,
+    15 => MqttPacketType.Auth,
+    _ => MqttPacketType.Reserved0,
+};
 
 @no_recursion
 export "C" fn mqtt_remaining_len_in_spec(len: u32) -> u32
 where requires(len <= 268435455), ensures(result <= 268435455)
-{
-    return len;
-}
+=> len;
 
 @no_recursion
 export "C" fn mqtt_decode_remaining_len(
@@ -144,7 +143,7 @@ export "C" fn mqtt_decode_remaining_len(
             return MqttError.VarintOverflow;
         }
         mult = next_mult;
-        i = i + 1;
+        i += 1;
     }
 
     return MqttError.MalformedVarint;
@@ -172,11 +171,11 @@ where requires(len <= 268435455)
             return MqttError.BufferTooSmall;
         }
         var encoded: u8 = (x & 127) as u8;
-        x = x >> 7;
+        x >>= 7;
         if x > 0 {
             encoded = @bf_set.[u8](encoded, 7, 1, 1);
             out[idx] = encoded;
-            idx = idx + 1;
+            idx += 1;
         } else {
             out[idx] = encoded;
             out_written = (idx + 1) as u8;
@@ -227,16 +226,9 @@ export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
     var rem_len: u32 = 0;
     var consumed: u8 = 0;
     let derr: MqttError = mqtt_decode_remaining_len(buf, 1, inout rem_len, inout consumed);
-    match derr {
-        MqttError.Ok => {},
-        MqttError.NeedMore => { hdr.err = MqttError.NeedMore; return hdr; },
-        MqttError.MalformedVarint => { hdr.err = MqttError.MalformedVarint; return hdr; },
-        MqttError.VarintOverflow => { hdr.err = MqttError.VarintOverflow; return hdr; },
-        MqttError.TruncatedPayload => { hdr.err = MqttError.TruncatedPayload; return hdr; },
-        MqttError.InvalidPacketType => { hdr.err = MqttError.InvalidPacketType; return hdr; },
-        MqttError.InvalidQos => { hdr.err = MqttError.InvalidQos; return hdr; },
-        MqttError.InvalidTopicLen => { hdr.err = MqttError.InvalidTopicLen; return hdr; },
-        MqttError.BufferTooSmall => { hdr.err = MqttError.BufferTooSmall; return hdr; },
+    if derr != MqttError.Ok {
+        hdr.err = derr;
+        return hdr;
     }
 
     let header_bytes: u8 = (consumed + 1) as u8;
@@ -251,7 +243,7 @@ export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
     }
 
     hdr.packet_type = decode_packet_type(raw_type);
-    hdr.dup = @bf_get.[u8](b0, 3, 1);
+    hdr.dup = dup;
     hdr.qos = qos;
     hdr.retain = @bf_get.[u8](b0, 0, 1);
     hdr.remaining_len = rem_len;
@@ -264,40 +256,17 @@ export "C" fn mqtt_parse_fixed_header(buf: [u8]) -> MqttFixedHeader {
 export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
     var view: MqttPublishView = @zeroed();
     let hdr: MqttFixedHeader = mqtt_parse_fixed_header(buf);
-    match hdr.err {
-        MqttError.Ok => {},
-        MqttError.NeedMore => { view.err = MqttError.NeedMore; return view; },
-        MqttError.MalformedVarint => { view.err = MqttError.MalformedVarint; return view; },
-        MqttError.VarintOverflow => { view.err = MqttError.VarintOverflow; return view; },
-        MqttError.TruncatedPayload => { view.err = MqttError.TruncatedPayload; return view; },
-        MqttError.InvalidPacketType => { view.err = MqttError.InvalidPacketType; return view; },
-        MqttError.InvalidQos => { view.err = MqttError.InvalidQos; return view; },
-        MqttError.InvalidTopicLen => { view.err = MqttError.InvalidTopicLen; return view; },
-        MqttError.BufferTooSmall => { view.err = MqttError.BufferTooSmall; return view; },
+    if hdr.err != MqttError.Ok {
+        view.err = hdr.err;
+        return view;
     }
 
-    var is_pub: u8 = 0;
     match hdr.packet_type {
-        MqttPacketType.Publish => { is_pub = 1; },
-        MqttPacketType.Reserved0 => {},
-        MqttPacketType.Connect => {},
-        MqttPacketType.Connack => {},
-        MqttPacketType.Puback => {},
-        MqttPacketType.Pubrec => {},
-        MqttPacketType.Pubrel => {},
-        MqttPacketType.Pubcomp => {},
-        MqttPacketType.Subscribe => {},
-        MqttPacketType.Suback => {},
-        MqttPacketType.Unsubscribe => {},
-        MqttPacketType.Unsuback => {},
-        MqttPacketType.Pingreq => {},
-        MqttPacketType.Pingresp => {},
-        MqttPacketType.Disconnect => {},
-        MqttPacketType.Auth => {},
-    }
-    if is_pub == 0 {
-        view.err = MqttError.InvalidPacketType;
-        return view;
+        MqttPacketType.Publish => {},
+        _ => {
+            view.err = MqttError.InvalidPacketType;
+            return view;
+        },
     }
 
     var pos: u32 = hdr.header_bytes as u32;
@@ -350,6 +319,10 @@ export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
         let pid_hi: u16 = (buf[pos] as u16) << 8;
         let pid_lo: u16 = buf[pos + 1] as u16;
         pkt_id = pid_hi | pid_lo;
+        if pkt_id == 0 {
+            view.err = MqttError.InvalidPacketId;
+            return view;
+        }
         pos = pid_end;
     }
 

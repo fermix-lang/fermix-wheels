@@ -15,7 +15,7 @@ export "C" fn is_sorted_i64(arr: [i64]) -> i64 {
         if arr[i] < arr[i - 1] {
             return 0;
         }
-        i = i + 1;
+        i += 1;
     }
     return 1;
 }
@@ -31,10 +31,10 @@ export "C" fn sort_i64_insertion(inout arr: [i64]) -> i64 {
         var j: usize = i;
         while j > 0 && arr[j - 1] > key {
             arr[j] = arr[j - 1];
-            j = j - 1;
+            j -= 1;
         }
         arr[j] = key;
-        i = i + 1;
+        i += 1;
     }
     return 0;
 }
@@ -70,13 +70,13 @@ export "C" fn sort_i64_heap(inout arr: [i64]) -> i64 {
     // Build max-heap bottom-up
     var start: usize = n / 2;
     while start > 0 {
-        start = start - 1;
+        start -= 1;
         sift_down(inout arr, start, n);
     }
     // Extract max elements to the tail
     var end: usize = n;
     while end > 1 {
-        end = end - 1;
+        end -= 1;
         let tmp: i64 = arr[end];
         arr[end] = arr[0];
         arr[0] = tmp;
