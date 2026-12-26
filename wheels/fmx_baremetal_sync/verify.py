@@ -49,6 +49,20 @@ static uint64_t host_add_cb(void *env_raw, uint64_t v) {
     return v + env->addend;
 }
 
+static uint32_t ref_xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static uint32_t ref_bswap32(uint32_t v) {
+    return (v >> 24) | ((v >> 8) & 0x0000FF00U) |
+           ((v << 8) & 0x00FF0000U) | (v << 24);
+}
+
 
 #define CONTENTION_THREADS 4
 #define CONTENTION_ITERS 4000
@@ -202,6 +216,170 @@ int main(void) {
     // 8. Concurrent ticket contention (blocking acquire + CAS try_acquire)
     run_ticket_contention_test(lock, 0);
     run_ticket_contention_test(lock, 1);
+
+    // 9. HW ring slot bounds + full-slot descriptor round-trip + stats wrap
+    {
+        sync_global_stats_reset();
+        for (uint64_t slot = 4; slot <= 7; ++slot) {
+            assert(sync_hw_ring_write(slot, 0x5A, 0x1234, 0xABCD) == -3);
+            assert(sync_hw_ring_read_addr(slot) == 0);
+            assert(sync_hw_ring_read_flags(slot) == 0);
+        }
+        assert(sync_hw_ring_write(UINT64_MAX, 0, 0, 0) == -3);
+        assert(sync_hw_ring_read_addr(UINT64_MAX) == 0);
+        assert(sync_hw_ring_read_flags(UINT64_MAX) == 0);
+        for (uint64_t slot = 0; slot < 4; ++slot) {
+            uint8_t tag = (uint8_t)(0x10 + slot);
+            uint64_t addr = 0xA000000000000000ULL + slot * 0x1111ULL;
+            uint16_t flags = (uint16_t)(0x1200 + slot);
+            assert(sync_hw_ring_write(slot, tag, (PhysAddr)addr, flags) == 0);
+            assert(sync_hw_ring_read_addr(slot) == (PhysAddr)addr);
+            assert(sync_hw_ring_read_flags(slot) == flags);
+        }
+        assert(sync_global_stats_record(0) == 4);
+        for (uint64_t slot = 0; slot < 4; ++slot) {
+            uint64_t addr2 = 0xB000000000000000ULL + slot;
+            assert(sync_hw_ring_write(slot, 0xFF, (PhysAddr)addr2, 0xFFFF) == 0);
+            assert(sync_hw_ring_read_addr(slot) == (PhysAddr)addr2);
+            assert(sync_hw_ring_read_flags(slot) == 0xFFFF);
+        }
+        assert(sync_global_stats_record(0) == 8);
+        sync_global_stats_reset();
+        assert(sync_global_stats_record(UINT64_MAX) == UINT64_MAX);
+        assert(sync_global_stats_record(2) == 1);
+        sync_global_stats_reset();
+        assert(sync_global_stats_record(0) == 0);
+    }
+
+    // 10. Ticket lock init reset, zero-spin busy, sequential epochs & callbacks
+    {
+        memset(lock, 0xEE, lsz);
+        sync_ticket_lock_init(lock);
+        assert(sync_ticket_lock_serving(lock) == 0);
+        assert(sync_ticket_lock_spins(lock) == 0);
+        assert(sync_ticket_lock_try_acquire(lock, 0) == 0);
+        assert(sync_ticket_lock_serving(lock) == 0);
+        assert(sync_ticket_lock_spins(lock) == 0);
+        sync_ticket_lock_release(lock);
+        assert(sync_ticket_lock_serving(lock) == 1);
+
+        // Zero-spin try while held fails without touching contention_spins
+        Ticket held = sync_ticket_lock_acquire(lock);
+        assert(held == 1);
+        assert(sync_ticket_lock_try_acquire(lock, 0) == -1);
+        assert(sync_ticket_lock_spins(lock) == 0);
+        sync_ticket_lock_release(lock);
+        assert(sync_ticket_lock_serving(lock) == 2);
+
+        // 1000 uncontended acquire/release epochs
+        for (int i = 0; i < 1000; ++i) {
+            Ticket got = sync_ticket_lock_acquire(lock);
+            assert(got == (Ticket)(2 + i));
+            assert(sync_ticket_lock_serving(lock) == (Ticket)(2 + i));
+            sync_ticket_lock_release(lock);
+            assert(sync_ticket_lock_serving(lock) == (Ticket)(3 + i));
+        }
+        assert(sync_ticket_lock_spins(lock) == 0);
+
+        // Boundary callbacks: scale 0, bias wrap, marker stats increment
+        uint64_t ops_before = sync_global_stats_record(0);
+        assert(sync_run_scaled_critical(lock, UINT64_MAX, 0, 7) == 7);
+        assert(sync_global_stats_record(0) == ops_before + 1);
+        assert(sync_run_scaled_critical(lock, UINT64_MAX, 2, 3) == 1);
+        assert(sync_global_stats_record(0) == ops_before + 2);
+        HostEnv env2 = { .addend = 19 };
+        FmxClosure cb2 = { .fn = (FmxClosureFn)host_add_cb, .env = &env2 };
+        assert(sync_with_ticket_lock(lock, 5, cb2) == 24);
+        assert(sync_global_stats_record(0) == ops_before + 3);
+    }
+
+    // 11. SeqCounter init epoch reset, repeated publishes, odd-epoch publish
+    {
+        memset(sc, 0xFF, ssz);
+        sync_seq_init(sc, 0);
+        uint64_t rv = 99;
+        assert(sync_seq_try_read(sc, &rv) == 0);
+        assert(rv == 0);
+        for (int i = 1; i <= 8; ++i) {
+            sync_seq_publish(sc, (uint64_t)i * 1000ULL);
+            assert(sync_seq_try_read(sc, &rv) == 0);
+            assert(rv == (uint64_t)i * 1000ULL);
+        }
+        assert(sc->seq == 16);
+        sync_seq_force_odd_for_test(sc);
+        assert(sync_seq_try_read(sc, &rv) == -2);
+        sync_seq_force_odd_for_test(sc);
+        assert(sc->seq == 17);
+        sync_seq_publish(sc, 0x5555ULL);
+        assert((sc->seq & 1) == 1);
+        rv = 0x1234;
+        assert(sync_seq_try_read(sc, &rv) == -2);
+        assert(rv == 0x1234);
+        sync_seq_init(sc, 0xFACEULL);
+        assert(sc->seq == 0);
+        assert(sync_seq_try_read(sc, &rv) == 0);
+        assert(rv == 0xFACEULL);
+    }
+
+    // 12. Seeded bswap32 differential over edge and random words
+    {
+        const uint32_t edges[8] = {0U, 1U, 0x80000000U, 0xFFFFFFFFU,
+                                   0x12345678U, 0xA5A5A5A5U,
+                                   0x0000FF00U, 0xFF0000FFU};
+        for (int i = 0; i < 8; ++i) {
+            assert(sync_asm_bswap32(edges[i]) == ref_bswap32(edges[i]));
+        }
+        uint32_t rng = 0xB5A91001U;
+        for (int iter = 0; iter < 5000; ++iter) {
+            uint32_t v = ref_xorshift32(&rng);
+            assert(sync_asm_bswap32(v) == ref_bswap32(v));
+            assert(sync_asm_bswap32(ref_bswap32(v)) == v);
+        }
+    }
+
+    // 13. Seeded single-thread ticket-lock / spin model differential
+    {
+        memset(lock, 0x33, lsz);
+        sync_ticket_lock_init(lock);
+        uint64_t m_next = 0, m_serving = 0, m_spins = 0;
+        int m_held = 0;
+        uint32_t rng = 0x71C4E700U;
+        for (int iter = 0; iter < 2000; ++iter) {
+            uint32_t op = ref_xorshift32(&rng) % 3U;
+            if (m_held == 0 && op == 0) {
+                Ticket got = sync_ticket_lock_acquire(lock);
+                assert(got == (Ticket)m_next);
+                assert(sync_ticket_lock_serving(lock) == (Ticket)m_serving);
+                m_next += 1;
+                m_held = 1;
+            } else if (m_held == 0) {
+                uint64_t max_spins = ref_xorshift32(&rng) % 4U;
+                int64_t rc = sync_ticket_lock_try_acquire(lock, max_spins);
+                assert(rc == 0);
+                assert(sync_ticket_lock_spins(lock) == m_spins);
+                m_next += 1;
+                m_held = 1;
+            } else if (op == 1) {
+                uint64_t max_spins = ref_xorshift32(&rng) % 6U;
+                int64_t rc = sync_ticket_lock_try_acquire(lock, max_spins);
+                assert(rc == -1);
+                m_spins += max_spins;
+                assert(sync_ticket_lock_spins(lock) == m_spins);
+            } else {
+                sync_ticket_lock_release(lock);
+                m_serving += 1;
+                assert(sync_ticket_lock_serving(lock) == (Ticket)m_serving);
+                m_held = 0;
+            }
+        }
+        if (m_held != 0) {
+            sync_ticket_lock_release(lock);
+            m_serving += 1;
+        }
+        assert(sync_ticket_lock_serving(lock) == (Ticket)m_serving);
+        assert(sync_ticket_lock_spins(lock) == m_spins);
+        assert(sync_ticket_lock_serving(lock) == (Ticket)m_next);
+    }
 
     free(lock);
     free(sc);

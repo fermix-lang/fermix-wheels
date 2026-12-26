@@ -20,6 +20,87 @@ HOST_C_SOURCE = r"""
 
 #include "fmx_dsp_filter_lib.h"
 
+static int64_t ref_sat_add64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) {
+        return INT64_MAX;
+    }
+    if (b < 0 && a < INT64_MIN - b) {
+        return INT64_MIN;
+    }
+    return a + b;
+}
+
+static int64_t ref_sat_mul64(int64_t a, int64_t b) {
+    __int128 p = (__int128)a * (__int128)b;
+    if (p > (__int128)INT64_MAX) {
+        return INT64_MAX;
+    }
+    if (p < (__int128)INT64_MIN) {
+        return INT64_MIN;
+    }
+    return (int64_t)p;
+}
+
+static int16_t ref_clamp16(int64_t v) {
+    if (v < -32768) {
+        return -32768;
+    }
+    if (v > 32767) {
+        return 32767;
+    }
+    return (int16_t)v;
+}
+
+static int32_t ref_clamp32(int64_t v) {
+    if (v < INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v > INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)v;
+}
+
+static int16_t ref_q15_round_shift(int64_t acc) {
+    return ref_clamp16(ref_sat_add64(acc, 16384) >> 15);
+}
+
+static int32_t ref_q31_round_shift(int64_t acc) {
+    return ref_clamp32(ref_sat_add64(acc, 1073741824) >> 31);
+}
+
+static int16_t ref_q15_add(int16_t a, int16_t b) {
+    return ref_clamp16((int64_t)a + (int64_t)b);
+}
+
+static int32_t ref_q31_add(int32_t a, int32_t b) {
+    return ref_clamp32((int64_t)a + (int64_t)b);
+}
+
+static int16_t ref_q15_mul(int16_t a, int16_t b) {
+    return ref_q15_round_shift(ref_sat_mul64(a, b));
+}
+
+static int32_t ref_q31_mul(int32_t a, int32_t b) {
+    return ref_q31_round_shift(ref_sat_mul64(a, b));
+}
+
+static uint32_t ref_xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static int64_t ref_pow2_scale(uint32_t shift) {
+    if (shift > 8) {
+        shift = 8;
+    }
+    return ((int64_t)1) << shift;
+}
+
 int main(void) {
     // 1. Q15 / Q31 saturating arithmetic edge cases
     assert(dsp_q15_add_sat(30000, 10000) == 32767);
@@ -98,6 +179,255 @@ int main(void) {
     assert(bq_out31[1] == 805306368);
     assert(bq_out31[2] == 939524096);
     assert(bq_out31[3] == 1006632960);
+
+    // 6. Seeded saturating Q15/Q31 add/mul differential against C reference
+    {
+        const int16_t edge15[10] = {0, 1, -1, 16384, -16384, 32767,
+                                    -32768, 2, -2, 12345};
+        for (int i = 0; i < 10; ++i) {
+            for (int j = 0; j < 10; ++j) {
+                int16_t a = edge15[i], b = edge15[j];
+                assert(dsp_q15_add_sat(a, b) == ref_q15_add(a, b));
+                assert(dsp_q15_mul_sat(a, b) == ref_q15_mul(a, b));
+            }
+        }
+        const int32_t edge31[10] = {0, 1, -1, 1073741824, -1073741824,
+                                    INT32_MAX, INT32_MIN, 2, -2, 123456789};
+        for (int i = 0; i < 10; ++i) {
+            for (int j = 0; j < 10; ++j) {
+                int32_t a = edge31[i], b = edge31[j];
+                assert(dsp_q31_add_sat(a, b) == ref_q31_add(a, b));
+                assert(dsp_q31_mul_sat(a, b) == ref_q31_mul(a, b));
+            }
+        }
+        uint32_t rng = 0xD5F11E01U;
+        for (int iter = 0; iter < 5000; ++iter) {
+            int16_t a = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            int16_t b = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            assert(dsp_q15_add_sat(a, b) == ref_q15_add(a, b));
+            assert(dsp_q15_mul_sat(a, b) == ref_q15_mul(a, b));
+            int32_t c = (int32_t)ref_xorshift32(&rng);
+            int32_t d = (int32_t)ref_xorshift32(&rng);
+            assert(dsp_q31_add_sat(c, d) == ref_q31_add(c, d));
+            assert(dsp_q31_mul_sat(c, d) == ref_q31_mul(c, d));
+        }
+    }
+
+    // 7. Init / block / shift parameter gates, reset and zero-tap states
+    {
+        static int16_t big15_in[1025];
+        static int16_t big15_out[1025];
+        static int32_t big31_in[1025];
+        static int32_t big31_out[1025];
+        int16_t taps_fir15[64] = {0};
+        int32_t taps_fir31[64] = {0};
+        int16_t in15[2] = {1, 2};
+        int16_t out15g[2] = {0};
+        int32_t in31[2] = {1, 2};
+        int32_t out31g[2] = {0};
+
+        FirQ15State f15 = {0};
+        assert(dsp_fir_q15_init(&f15, taps_fir15, 0) == -1);
+        assert(dsp_fir_q15_init(&f15, taps_fir15, 65) == -1);
+        assert(dsp_fir_q15_init(&f15, taps_fir15, 64) == 0);
+        assert(dsp_fir_q15_block(&f15, in15, 2, out15g, 0) == -2);
+        assert(dsp_fir_q15_block(&f15, big15_in, 1025, big15_out, 1025) == -4);
+        assert(dsp_fir_q15_block(&f15, in15, 0, out15g, 0) == 0);
+        assert(dsp_fir_q15_block(&f15, in15, 1, out15g, 1) == 1);
+        dsp_fir_q15_reset(&f15);
+        assert(f15.head == 0);
+        for (int i = 0; i < 64; ++i) {
+            assert(f15.delay[i] == 0);
+        }
+        FirQ15State f15z = {0};
+        assert(dsp_fir_q15_block(&f15z, in15, 1, out15g, 1) == -1);
+        assert(dsp_fir_q15_step(&f15z, 123) == 0);
+
+        FirQ31State f31 = {0};
+        assert(dsp_fir_q31_init(&f31, taps_fir31, 0) == -1);
+        assert(dsp_fir_q31_init(&f31, taps_fir31, 65) == -1);
+        assert(dsp_fir_q31_init(&f31, taps_fir31, 64) == 0);
+        assert(dsp_fir_q31_block(&f31, in31, 2, out31g, 0) == -2);
+        assert(dsp_fir_q31_block(&f31, big31_in, 1025, big31_out, 1025) == -4);
+        assert(dsp_fir_q31_block(&f31, in31, 0, out31g, 0) == 0);
+        assert(dsp_fir_q31_block(&f31, in31, 1, out31g, 1) == 1);
+        dsp_fir_q31_reset(&f31);
+        assert(f31.head == 0);
+        for (int i = 0; i < 64; ++i) {
+            assert(f31.delay[i] == 0);
+        }
+        FirQ31State f31z = {0};
+        assert(dsp_fir_q31_block(&f31z, in31, 1, out31g, 1) == -1);
+        assert(dsp_fir_q31_step(&f31z, 123) == 0);
+
+        BiquadQ15State bq15g = {0};
+        assert(dsp_biquad_q15_init(&bq15g, 16384, 0, 0, 0, 0, 9) == -3);
+        assert(dsp_biquad_q15_init(&bq15g, 16384, 0, 0, 0, 0, 8) == 0);
+        assert(dsp_biquad_q15_block(&bq15g, in15, 2, out15g, 1) == -2);
+        assert(dsp_biquad_q15_block(&bq15g, big15_in, 1025, big15_out, 1025) == -4);
+        assert(dsp_biquad_q15_block(&bq15g, in15, 0, out15g, 0) == 0);
+
+        BiquadQ31State bq31g = {0};
+        assert(dsp_biquad_q31_init(&bq31g, 1073741824, 0, 0, 0, 0, 9) == -3);
+        assert(dsp_biquad_q31_init(&bq31g, 1073741824, 0, 0, 0, 0, 8) == 0);
+        assert(dsp_biquad_q31_block(&bq31g, in31, 2, out31g, 1) == -2);
+        assert(dsp_biquad_q31_block(&bq31g, big31_in, 1025, big31_out, 1025) == -4);
+        assert(dsp_biquad_q31_block(&bq31g, in31, 0, out31g, 0) == 0);
+    }
+
+    // 8. Seeded FIR Q15 differential against direct-form reference model
+    {
+        uint32_t rng = 0xF1F15EEDU;
+        const size_t tap_choices[6] = {1, 2, 7, 16, 63, 64};
+        for (int cfg = 0; cfg < 24; ++cfg) {
+            size_t taps = tap_choices[cfg % 6];
+            int16_t coeffs[64] = {0};
+            for (size_t k = 0; k < taps; ++k) {
+                coeffs[k] = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            }
+            FirQ15State st = {0};
+            assert(dsp_fir_q15_init(&st, coeffs, taps) == 0);
+            FirQ15State st_step = {0};
+            assert(dsp_fir_q15_init(&st_step, coeffs, taps) == 0);
+            int16_t delay[64] = {0};
+            size_t head = 0;
+            int16_t in[48];
+            int16_t out[48] = {0};
+            for (int i = 0; i < 48; ++i) {
+                in[i] = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            }
+            assert(dsp_fir_q15_block(&st, in, 48, out, 48) == 48);
+            for (int i = 0; i < 48; ++i) {
+                size_t wr = head & 63U;
+                delay[wr] = in[i];
+                int64_t acc = 0;
+                size_t idx = wr;
+                for (size_t k = 0; k < taps; ++k) {
+                    acc = ref_sat_add64(
+                        acc,
+                        ref_sat_mul64((int64_t)delay[idx & 63U], (int64_t)coeffs[k]));
+                    idx = (idx + 63U) & 63U;
+                }
+                head = (wr + 1U) & 63U;
+                int16_t want = ref_q15_round_shift(acc);
+                assert(out[i] == want);
+                assert(dsp_fir_q15_step(&st_step, in[i]) == want);
+            }
+        }
+    }
+
+    // 9. Seeded FIR Q31 differential against direct-form reference model
+    {
+        uint32_t rng = 0xF31F31EDU;
+        const size_t tap_choices[6] = {1, 2, 7, 16, 63, 64};
+        for (int cfg = 0; cfg < 24; ++cfg) {
+            size_t taps = tap_choices[cfg % 6];
+            int32_t coeffs[64] = {0};
+            for (size_t k = 0; k < taps; ++k) {
+                coeffs[k] = (int32_t)ref_xorshift32(&rng);
+            }
+            FirQ31State st = {0};
+            assert(dsp_fir_q31_init(&st, coeffs, taps) == 0);
+            FirQ31State st_step = {0};
+            assert(dsp_fir_q31_init(&st_step, coeffs, taps) == 0);
+            int32_t delay[64] = {0};
+            size_t head = 0;
+            int32_t in[32];
+            int32_t out[32] = {0};
+            for (int i = 0; i < 32; ++i) {
+                in[i] = (int32_t)ref_xorshift32(&rng);
+            }
+            assert(dsp_fir_q31_block(&st, in, 32, out, 32) == 32);
+            for (int i = 0; i < 32; ++i) {
+                size_t wr = head & 63U;
+                delay[wr] = in[i];
+                int64_t acc = 0;
+                size_t idx = wr;
+                for (size_t k = 0; k < taps; ++k) {
+                    acc = ref_sat_add64(
+                        acc,
+                        ref_sat_mul64((int64_t)delay[idx & 63U], (int64_t)coeffs[k]));
+                    idx = (idx + 63U) & 63U;
+                }
+                head = (wr + 1U) & 63U;
+                int32_t want = ref_q31_round_shift(acc);
+                assert(out[i] == want);
+                assert(dsp_fir_q31_step(&st_step, in[i]) == want);
+            }
+        }
+    }
+
+    // 10. Seeded biquad Q15 differential against Direct Form I reference
+    {
+        uint32_t rng = 0xB1A0D15U;
+        for (int cfg = 0; cfg < 32; ++cfg) {
+            int16_t b0 = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            int16_t b1 = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            int16_t b2 = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            int16_t a1 = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            int16_t a2 = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            uint16_t shift = (uint16_t)(ref_xorshift32(&rng) % 9U);
+            BiquadQ15State st = {0};
+            assert(dsp_biquad_q15_init(&st, b0, b1, b2, a1, a2, shift) == 0);
+            int16_t x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+            int16_t in[32];
+            int16_t out[32] = {0};
+            for (int i = 0; i < 32; ++i) {
+                in[i] = (int16_t)(ref_xorshift32(&rng) & 0xFFFFU);
+            }
+            assert(dsp_biquad_q15_block(&st, in, 32, out, 32) == 32);
+            for (int i = 0; i < 32; ++i) {
+                int64_t acc = ref_sat_mul64((int64_t)b0, (int64_t)in[i]);
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b1, (int64_t)x1));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b2, (int64_t)x2));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a1, (int64_t)y1));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a2, (int64_t)y2));
+                int64_t scaled = ref_sat_mul64(acc, ref_pow2_scale(shift));
+                int16_t y = ref_q15_round_shift(scaled);
+                x2 = x1;
+                x1 = in[i];
+                y2 = y1;
+                y1 = y;
+                assert(out[i] == y);
+            }
+        }
+    }
+
+    // 11. Seeded biquad Q31 differential against Direct Form I reference
+    {
+        uint32_t rng = 0xB31A0D31U;
+        for (int cfg = 0; cfg < 24; ++cfg) {
+            int32_t b0 = (int32_t)ref_xorshift32(&rng);
+            int32_t b1 = (int32_t)ref_xorshift32(&rng);
+            int32_t b2 = (int32_t)ref_xorshift32(&rng);
+            int32_t a1 = (int32_t)ref_xorshift32(&rng);
+            int32_t a2 = (int32_t)ref_xorshift32(&rng);
+            uint32_t shift = ref_xorshift32(&rng) % 9U;
+            BiquadQ31State st = {0};
+            assert(dsp_biquad_q31_init(&st, b0, b1, b2, a1, a2, shift) == 0);
+            int32_t x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+            int32_t in[32];
+            int32_t out[32] = {0};
+            for (int i = 0; i < 32; ++i) {
+                in[i] = (int32_t)ref_xorshift32(&rng);
+            }
+            assert(dsp_biquad_q31_block(&st, in, 32, out, 32) == 32);
+            for (int i = 0; i < 32; ++i) {
+                int64_t acc = ref_sat_mul64((int64_t)b0, (int64_t)in[i]);
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b1, (int64_t)x1));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b2, (int64_t)x2));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a1, (int64_t)y1));
+                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a2, (int64_t)y2));
+                int64_t scaled = ref_sat_mul64(acc, ref_pow2_scale(shift));
+                int32_t y = ref_q31_round_shift(scaled);
+                x2 = x1;
+                x1 = in[i];
+                y2 = y1;
+                y1 = y;
+                assert(out[i] == y);
+            }
+        }
+    }
 
     printf(
         "[fmx_dsp_filter] PASS: Q15/Q31 @sat_mul/@sat_add FIR & IIR biquad "
