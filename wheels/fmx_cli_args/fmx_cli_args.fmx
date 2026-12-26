@@ -33,9 +33,7 @@ pub frozen struct CliToken {
 }
 
 @no_recursion
-fn is_ws(b: u8) -> bool {
-    return b == 32 || b == 9 || b == 10 || b == 13;
-}
+fn is_ws(b: u8) -> bool => b == 32 || b == 9 || b == 10 || b == 13;
 
 @no_recursion
 export "C" fn cli_parser_init(inout p: CliParser) -> i64 {
@@ -52,7 +50,7 @@ fn skip_ws(src: [u8], start: usize) -> usize {
         if !is_ws(src[i]) {
             break;
         }
-        i = i + 1;
+        i += 1;
     }
     return i;
 }
@@ -67,13 +65,13 @@ fn scan_quoted(src: [u8], open_idx: usize, quote: u8) -> i64 {
             if i + 1 >= src.len {
                 return CLI_ERR_UNCLOSED_QUOTE;
             }
-            i = i + 2;
+            i += 2;
             continue;
         }
         if b == quote {
             return i as i64;
         }
-        i = i + 1;
+        i += 1;
     }
     return CLI_ERR_UNCLOSED_QUOTE;
 }
@@ -121,7 +119,7 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
     if p.after_terminator != 0 {
         var end: usize = start;
         while end < src.len && !is_ws(src[end]) {
-            end = end + 1;
+            end += 1;
         }
         out_tok.kind = CLI_TOK_POSITIONAL;
         out_tok.key_start = start as u64;
@@ -150,7 +148,7 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
                 has_eq = true;
                 break;
             }
-            k = k + 1;
+            k += 1;
         }
         if k == key_s {
             return CLI_ERR_EMPTY_KEY;
@@ -186,7 +184,7 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
         }
         var val_e: usize = val_s;
         while val_e < src.len && !is_ws(src[val_e]) {
-            val_e = val_e + 1;
+            val_e += 1;
         }
         out_tok.kind = CLI_TOK_LONG_OPT;
         out_tok.key_start = key_s as u64;
@@ -201,7 +199,7 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
     if first == 45 && start + 1 < src.len && !is_ws(src[start + 1]) {
         var end: usize = start + 1;
         while end < src.len && !is_ws(src[end]) {
-            end = end + 1;
+            end += 1;
         }
         out_tok.kind = CLI_TOK_SHORT_FLAG;
         out_tok.key_start = (start + 1) as u64;
@@ -213,7 +211,7 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
     // Plain positional argument
     var end: usize = start;
     while end < src.len && !is_ws(src[end]) {
-        end = end + 1;
+        end += 1;
     }
     out_tok.kind = CLI_TOK_POSITIONAL;
     out_tok.key_start = start as u64;
@@ -242,7 +240,7 @@ export "C" fn cli_count_tokens(src: [u8], inout out_count: u32) -> i64 {
         if rc == CLI_EOF {
             break;
         }
-        count = count + 1;
+        count += 1;
     }
     out_count = count;
     return 0;
