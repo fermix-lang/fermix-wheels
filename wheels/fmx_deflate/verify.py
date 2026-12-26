@@ -266,7 +266,74 @@ def build_adversarial() -> list[tuple[str, bytes, int]]:
         )
     )
 
+    # 17. Dynamic block with an empty distance tree but a match symbol:
+    # must report invalid distance symbol (-6), not invalid literal/length (-5).
+    lit = [0] * 258
+    lit[ord("A")] = 2
+    lit[ord("B")] = 2
+    lit[256] = 2
+    lit[257] = 2
+    dist = [0]
+    cl = two_symbol_cl(0, 2)
+    w = BitWriter()
+    w.write_bits(1, 1)  # final
+    w.write_bits(2, 2)  # dynamic
+    w.write_bits(len(lit) - 257, 5)
+    w.write_bits(len(dist) - 1, 5)
+    max_idx = 0
+    for sym in range(19):
+        if cl[sym]:
+            max_idx = max(max_idx, ORDER.index(sym))
+    ncode = max(4, max_idx + 1)
+    w.write_bits(ncode - 4, 4)
+    for i in range(ncode):
+        w.write_bits(cl[ORDER[i]], 3)
+    cl_codes = make_codes(cl)
+    for ln in lit + dist:
+        c, nb = cl_codes[ln]
+        w.write_huff(c, nb)
+    dyn_lit_codes = make_codes(lit)
+    w.write_huff(*dyn_lit_codes[ord("A")])
+    w.write_huff(*dyn_lit_codes[257])
+    w.align()
+    adv.append(("dynamic_empty_dist_table_match", w.to_bytes(), -6))
+
+    # 18. Non-final invalid block type 3
+    adv.append(("invalid_block_type_nonfinal", bytes([0x06]), -2))
+
+    # 19. Stored block with zero LEN and zero NLEN (complement must be 0xFFFF)
+    adv.append(("stored_zero_len_bad_nlen", bytes([0x01, 0x00, 0x00, 0x00, 0x00]), -3))
+
+    # 20. Dynamic HDIST too large (>30 distance codes)
+    w = BitWriter()
+    w.write_bits(1, 1)
+    w.write_bits(2, 2)
+    w.write_bits(0, 5)
+    w.write_bits(31, 5)
+    w.write_bits(0, 4)
+    adv.append(("dynamic_hdist_too_large", w.to_bytes(), -10))
+
+    # 21. Truncated dynamic header (HLIT present, HDIST/HCLEN missing)
+    w = BitWriter()
+    w.write_bits(1, 1)
+    w.write_bits(2, 2)
+    w.write_bits(0, 5)
+    w.align()
+    adv.append(("dynamic_truncated_header", w.to_bytes(), -1))
+
     return adv
+
+
+def build_truncation_corpus(valid: list[tuple[str, bytes, bytes]]) -> list[tuple[str, bytes]]:
+    """Every proper byte-prefix of a single-block stream must be rejected."""
+    by_name = {name: comp for name, _plain, comp in valid}
+    out: list[tuple[str, bytes]] = []
+    for name in ("fixed_text", "fixed_repeat", "stored_900_bytes", "dynamic_logs"):
+        stream = by_name[name]
+        cuts = {0, 1, 2, 3, 5, len(stream) // 2, len(stream) - 1}
+        for cut in sorted(c for c in cuts if 0 <= c < len(stream)):
+            out.append((f"trunc_{name}_{cut}", stream[:cut]))
+    return out
 
 
 def build_valid_vectors() -> list[tuple[str, bytes, bytes]]:
@@ -321,6 +388,68 @@ def build_valid_vectors() -> list[tuple[str, bytes, bytes]]:
     stream.append(0x00)
     vectors.append(("dynamic_singleton_eob", b"", bytes(stream)))
 
+    # Deep multi-block chain: 256 non-final empty stored blocks + final empty block.
+    chain = bytes([0x00, 0x00, 0x00, 0xFF, 0xFF]) * 256 + bytes([0x01, 0x00, 0x00, 0xFF, 0xFF])
+    vectors.append(("stored_256_block_chain", b"", chain))
+
+    # High-ratio compression bomb payload (also exercised with too-small output).
+    bomb_plain = b"\x00" * 4096
+    bomb_stream = raw(bomb_plain, 9)
+    assert zlib.decompress(bomb_stream, -15) == bomb_plain
+    vectors.append(("bomb_zeroes_4096", bomb_plain, bomb_stream))
+
+    # Fixed-seed differential corpus against Python zlib across levels/strategies.
+    corpus_sizes = [0, 1, 2, 3, 7, 15, 31, 64, 127, 255, 511, 1024]
+    corpus_levels = [0, 1, 6, 9]
+    corpus_strats = [
+        zlib.Z_DEFAULT_STRATEGY,
+        zlib.Z_FIXED,
+        zlib.Z_HUFFMAN_ONLY,
+        zlib.Z_RLE,
+    ]
+    for idx, size in enumerate(corpus_sizes):
+        rng = random.Random(0xDEF1A7E5 + idx)
+        shape = idx % 4
+        if shape == 0:
+            payload = bytes(rng.randrange(256) for _ in range(size))
+        elif shape == 1:
+            unit = bytes(rng.randrange(32, 127) for _ in range(1 + (idx % 7)))
+            payload = (unit * (size // len(unit) + 1))[:size]
+        elif shape == 2:
+            out = bytearray()
+            while len(out) < size:
+                out.extend([rng.randrange(256)] * (1 + rng.randrange(1, 25)))
+            payload = bytes(out[:size])
+        else:
+            payload = bytes((0x41 + ((i * (idx + 1)) % 26)) for i in range(size))
+        level = corpus_levels[idx % len(corpus_levels)]
+        strategy = corpus_strats[(idx // 2) % len(corpus_strats)]
+        stream = raw(payload, level, strategy)
+        assert zlib.decompress(stream, -15) == payload
+        vectors.append((f"diff_seed_{idx:02d}_l{level}_s{strategy}", payload, stream))
+
+    # Single-bit mutations accepted by zlib must decode identically.
+    added_mut = 0
+    for tag, base in (
+        ("bitflip_fixed", fixed_small),
+        ("bitflip_repeat", fixed_repeat),
+        ("bitflip_dynamic", dynamic_logs),
+    ):
+        for byte_idx in range(min(len(base), 48)):
+            for bit in range(8):
+                if added_mut >= 24:
+                    break
+                mut = bytearray(base)
+                mut[byte_idx] ^= 1 << bit
+                try:
+                    dec = zlib.decompress(bytes(mut), -15)
+                except zlib.error:
+                    continue
+                if len(dec) <= 4096:
+                    vectors.append((f"{tag}_{byte_idx}_{bit}", dec, bytes(mut)))
+                    added_mut += 1
+    assert added_mut > 0
+
     return vectors
 
 
@@ -357,6 +486,8 @@ static uint8_t *hex_decode(const char *hex, size_t *out_len) {
 
 typedef struct { const char *name; const char *comp_hex; const char *plain_hex; } ValidVec;
 typedef struct { const char *name; const char *stream_hex; int64_t want_err; } AdvVec;
+typedef struct { const char *name; const char *stream_hex; } TruncVec;
+typedef struct { const char *name; const char *stream_hex; } MutVec;
 
 static const ValidVec VALID[] = {
 __VALID_VECTORS__
@@ -364,6 +495,14 @@ __VALID_VECTORS__
 
 static const AdvVec ADV[] = {
 __ADV_VECTORS__
+};
+
+static const TruncVec TRUNC[] = {
+__TRUNC_VECTORS__
+};
+
+static const MutVec MUT[] = {
+__MUT_VECTORS__
 };
 
 int main(void) {
@@ -403,8 +542,93 @@ int main(void) {
         free(out);
     }
 
-    printf("[fmx_deflate] PASS: stored/fixed/dynamic zlib vectors + %zu malformed streams rejected",
-        sizeof(ADV) / sizeof(ADV[0]));
+    for (size_t i = 0; i < sizeof(TRUNC) / sizeof(TRUNC[0]); ++i) {
+        size_t len = 0;
+        uint8_t *stream = hex_decode(TRUNC[i].stream_hex, &len);
+        uint8_t *out = (uint8_t *)malloc(4096);
+        assert(out != nullptr);
+        int64_t got = deflate_decompress(out, 4096, stream, len);
+        if (!(got < 0 && got >= -10)) {
+            fprintf(stderr, "%s: truncated prefix must be rejected, got %lld\n",
+                TRUNC[i].name, (long long)got);
+            abort();
+        }
+        free(stream);
+        free(out);
+    }
+
+    {
+        const size_t guard = 32;
+        uint8_t *mout = (uint8_t *)malloc(4096 + guard);
+        assert(mout != nullptr);
+        for (size_t i = 0; i < sizeof(MUT) / sizeof(MUT[0]); ++i) {
+            size_t len = 0;
+            uint8_t *base = hex_decode(MUT[i].stream_hex, &len);
+            size_t limit = len < 24 ? len : 24;
+            for (size_t byte_idx = 0; byte_idx < limit; ++byte_idx) {
+                for (int bit = 0; bit < 8; ++bit) {
+                    uint8_t *mut = (uint8_t *)malloc(len == 0 ? 1 : len);
+                    assert(mut != nullptr);
+                    memcpy(mut, base, len);
+                    mut[byte_idx] ^= (uint8_t)(1u << bit);
+                    memset(mout, 0xA5, 4096 + guard);
+                    int64_t got = deflate_decompress(mout, 4096, mut, len);
+                    if (!(got >= -10 && got <= 4096)) {
+                        fprintf(stderr, "%s mut %zu/%d: bogus result %lld\n",
+                            MUT[i].name, byte_idx, bit, (long long)got);
+                        abort();
+                    }
+                    for (size_t g = 0; g < guard; ++g) {
+                        if (mout[4096 + g] != 0xA5) {
+                            fprintf(stderr, "%s mut wrote past capacity\n", MUT[i].name);
+                            abort();
+                        }
+                    }
+                    free(mut);
+                }
+            }
+            free(base);
+        }
+        free(mout);
+    }
+
+    {
+        uint64_t st = 0x9E3779B97F4A7C15ULL;
+        uint8_t inbuf[96];
+        const size_t guard = 32;
+        uint8_t *fout = (uint8_t *)malloc(2048 + guard);
+        assert(fout != nullptr);
+        for (int iter = 0; iter < 512; ++iter) {
+            st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+            uint64_t word = st * 0x2545F4914F6CDD1DULL;
+            size_t slen = (size_t)(word % 97);
+            for (size_t j = 0; j < slen; ++j) {
+                st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                uint64_t w2 = st * 0x2545F4914F6CDD1DULL;
+                inbuf[j] = (uint8_t)(w2 >> 56);
+            }
+            size_t cap = (size_t)((word >> 16) % 2049);
+            memset(fout, 0x5A, 2048 + guard);
+            int64_t got = deflate_decompress(fout, cap, inbuf, slen);
+            if (!(got >= -10 && got <= (int64_t)cap)) {
+                fprintf(stderr, "fuzz %d: bogus result %lld cap %zu\n",
+                    iter, (long long)got, cap);
+                abort();
+            }
+            for (size_t g = 0; g < guard; ++g) {
+                if (fout[cap + g] != 0x5A) {
+                    fprintf(stderr, "fuzz %d: wrote past capacity %zu\n", iter, cap);
+                    abort();
+                }
+            }
+        }
+        free(fout);
+    }
+
+    printf("[fmx_deflate] PASS: %zu zlib differential vectors + %zu malformed streams + "
+        "%zu truncated prefixes + deterministic fuzz",
+        sizeof(VALID) / sizeof(VALID[0]), sizeof(ADV) / sizeof(ADV[0]),
+        sizeof(TRUNC) / sizeof(TRUNC[0]));
     return 0;
 }
 """
@@ -428,6 +652,12 @@ def main() -> int:
 
     valid = build_valid_vectors()
     adv = build_adversarial()
+    trunc = build_truncation_corpus(valid)
+    mut = [
+        (name, comp)
+        for name, _plain, comp in valid
+        if name in ("fixed_text", "fixed_repeat", "dynamic_logs") and len(comp) <= 1024
+    ]
     valid_rows = "\n".join(
         f'    {{ "{name}", "{comp.hex()}", "{plain.hex()}" }},'
         for name, plain, comp in valid
@@ -436,8 +666,17 @@ def main() -> int:
         f'    {{ "{name}", "{stream.hex()}", {err} }},'
         for name, stream, err in adv
     )
-    host_source = HOST_C_TEMPLATE.replace("__VALID_VECTORS__", valid_rows).replace(
-        "__ADV_VECTORS__", adv_rows
+    trunc_rows = "\n".join(
+        f'    {{ "{name}", "{stream.hex()}" }},' for name, stream in trunc
+    )
+    mut_rows = "\n".join(
+        f'    {{ "{name}", "{stream.hex()}" }},' for name, stream in mut
+    )
+    host_source = (
+        HOST_C_TEMPLATE.replace("__VALID_VECTORS__", valid_rows)
+        .replace("__ADV_VECTORS__", adv_rows)
+        .replace("__TRUNC_VECTORS__", trunc_rows)
+        .replace("__MUT_VECTORS__", mut_rows)
     )
 
     cc = shlex.split(args.cc)

@@ -244,6 +244,9 @@ export "C" fn lz4_decompress_safe(src: [u8], inout dst: [u8]) -> i64 {
 export "C" fn lz4_compress_default(src: [u8], inout dst: [u8]) -> i64 {
     let slen: usize = src.len;
     let dst_cap: usize = dst.len;
+    if slen > (MAX_INPUT_SIZE as usize) {
+        return -1;
+    }
     if slen == 0 {
         return 0;
     }

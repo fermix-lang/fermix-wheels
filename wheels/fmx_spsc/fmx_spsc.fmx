@@ -7,6 +7,7 @@ module fmx_spsc;
 
 const CAP: u64 = 64;
 const MASK: i64 = 63;
+const U64_MAX: u64 = 18446744073709551615;
 
 const OK: i64 = 0;
 const ERR_FULL: i64 = -1;
@@ -36,20 +37,26 @@ fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)
 
 @flatten
 fn ring_used(in q: SpscRing64) -> u64 {
-    return q.tail - q.head;
+    if q.tail >= q.head {
+        return q.tail - q.head;
+    }
+    // Monotonic u64 cursors may wrap past UINT64_MAX exactly once, but only
+    // states reachable within CAP increments after the wrap are valid.
+    let head_gap: u64 = U64_MAX - q.head;
+    if head_gap >= CAP {
+        return CAP + 1;
+    }
+    if q.tail > (CAP - 1) - head_gap {
+        return CAP + 1;
+    }
+    return head_gap + 1 + q.tail;
 }
 
-export "C" fn spsc_state_size() -> u64 {
-    return sizeof(SpscRing64);
-}
+export "C" fn spsc_state_size() -> u64 => sizeof(SpscRing64);
 
-export "C" fn spsc_state_align() -> u64 {
-    return 8;
-}
+export "C" fn spsc_state_align() -> u64 => 8;
 
-export "C" fn spsc_capacity() -> u64 {
-    return CAP;
-}
+export "C" fn spsc_capacity() -> u64 => CAP;
 
 export "C" fn spsc_init(inout q: SpscRing64) {
     q = SpscRing64.{
@@ -96,9 +103,7 @@ export "C" fn spsc_is_full(inout q: SpscRing64) -> i64 {
     return 0;
 }
 
-export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 {
-    return q.dropped;
-}
+export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 => q.dropped;
 
 export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
     let used: u64 = ring_used(in q);
@@ -106,12 +111,14 @@ export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
         return ERR_CORRUPT;
     }
     if used == CAP {
-        q.dropped = q.dropped + 1;
+        if q.dropped != U64_MAX {
+            q.dropped += 1;
+        }
         return ERR_FULL;
     }
-    let idx: i64 = (q.tail as i64) & MASK;
+    let idx: i64 = (q.tail & (CAP - 1)) as i64;
     slot_write(inout q, idx, val);
-    q.tail = q.tail + 1;
+    q.tail += 1;
     return OK;
 }
 
@@ -123,9 +130,9 @@ export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
     if used == 0 {
         return ERR_EMPTY;
     }
-    let idx: i64 = (q.head as i64) & MASK;
+    let idx: i64 = (q.head & (CAP - 1)) as i64;
     out_val = slot_read(in q, idx);
-    q.head = q.head + 1;
+    q.head += 1;
     return OK;
 }
 
@@ -137,7 +144,7 @@ export "C" fn spsc_peek(inout q: SpscRing64, offset: u64, inout out_val: u64) ->
     if offset >= used {
         return ERR_OOB;
     }
-    let idx: i64 = ((q.head + offset) as i64) & MASK;
+    let idx: i64 = (((q.head & (CAP - 1)) + offset) as i64) & MASK;
     out_val = slot_read(in q, idx);
     return OK;
 }

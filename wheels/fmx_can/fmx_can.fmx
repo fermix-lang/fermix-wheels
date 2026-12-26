@@ -11,6 +11,7 @@ pub enum CanError {
     BufferTooSmall,
     PayloadTooLong,
     CrcMismatch,
+    MalformedHeader,
 }
 
 @bitfield(u32)
@@ -78,31 +79,28 @@ export "C" fn can_len_to_dlc(payload_len: u8, is_fd: u8) -> u8 {
     return 0xFF;
 }
 
+@no_recursion
+fn crc15_update(crc_in: u16, byte_val: u8) -> u16 {
+    var crc: u16 = crc_in;
+    for bit in 0..8 {
+        let shift: u8 = 7 - bit;
+        let in_bit: u16 = ((byte_val >> shift) & 1) as u16;
+        let crc_msb: u16 = (crc >> 14) & 1;
+        crc = (crc << 1) & 0x7FFF;
+        if (crc_msb ^ in_bit) != 0 {
+            crc ^= 0x4599;
+        }
+    }
+    return crc;
+}
+
 // ISO 11898-1 CAN 2.0 CRC-15 (polynomial x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1 = 0x4599).
 @no_recursion
 export "C" fn can_crc15(data: [u8]) -> u16 {
     var crc: u16 = 0;
-    var i: usize = 0;
-    loop(max = 128) {
-        if i >= data.len {
-            break;
-        }
-        let byte_val: u8 = data[i];
-        var bit: u8 = 0;
-        loop(max = 8) {
-            if bit >= 8 {
-                break;
-            }
-            let shift: u8 = 7 - bit;
-            let in_bit: u16 = ((byte_val >> shift) & 1) as u16;
-            let crc_msb: u16 = (crc >> 14) & 1;
-            crc = (crc << 1) & 0x7FFF;
-            if (crc_msb ^ in_bit) != 0 {
-                crc = crc ^ 0x4599;
-            }
-            bit = bit + 1;
-        }
-        i = i + 1;
+    let n: usize = if data.len > 128 { 128 } else { data.len };
+    for i in 0..n {
+        crc = crc15_update(crc, data[i]);
     }
     return crc & 0x7FFF;
 }
@@ -141,10 +139,7 @@ export "C" fn can_encode_frame(
     if eff != 0 && id > 0x1FFFFFFF {
         return -1;
     }
-    var max_len: usize = 8;
-    if fdf != 0 {
-        max_len = 64;
-    }
+    let max_len: usize = if fdf != 0 { 64 } else { 8 };
     if payload.len > max_len {
         return -2;
     }
@@ -172,39 +167,15 @@ export "C" fn can_encode_frame(
     out_buf[6] = 0;
     out_buf[7] = 0;
 
-    var i: usize = 0;
-    loop(max = 64) {
-        if i >= payload.len {
-            break;
-        }
+    for i in 0..payload.len {
         out_buf[8 + i] = payload[i];
-        i = i + 1;
     }
 
     // Compute CRC-15 over header + payload [0..8+payload.len)
     var crc: u16 = 0;
     let body_len: usize = 8 + payload.len;
-    var bi: usize = 0;
-    loop(max = 72) {
-        if bi >= body_len {
-            break;
-        }
-        let bv: u8 = out_buf[bi];
-        var bit: u8 = 0;
-        loop(max = 8) {
-            if bit >= 8 {
-                break;
-            }
-            let shift: u8 = 7 - bit;
-            let in_bit: u16 = ((bv >> shift) & 1) as u16;
-            let crc_msb: u16 = (crc >> 14) & 1;
-            crc = (crc << 1) & 0x7FFF;
-            if (crc_msb ^ in_bit) != 0 {
-                crc = crc ^ 0x4599;
-            }
-            bit = bit + 1;
-        }
-        bi = bi + 1;
+    for bi in 0..body_len {
+        crc = crc15_update(crc, out_buf[bi]);
     }
 
     out_buf[body_len] = ((crc >> 8) & 0xFF) as u8;
@@ -234,9 +205,18 @@ export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader {
     }
 
     let fl: u8 = wire[4];
+    if (fl & 0xF8) != 0 || wire[6] != 0 || wire[7] != 0 {
+        hdr.err = CanError.MalformedHeader;
+        return hdr;
+    }
     let fdf: u8 = @bf_get.[u8](fl, 0, 1);
     let brs: u8 = @bf_get.[u8](fl, 1, 1);
     let esi: u8 = @bf_get.[u8](fl, 2, 1);
+    // ISO 11898-1: BRS/ESI are CAN-FD only, and RTR is illegal in CAN-FD (RRS dominant).
+    if (fdf == 0 && (brs != 0 || esi != 0)) || (fdf != 0 && rtr != 0) {
+        hdr.err = CanError.MalformedHeader;
+        return hdr;
+    }
     let dlc: u8 = wire[5];
     if dlc > 15 || (fdf == 0 && dlc > 8) {
         hdr.err = CanError.InvalidDlc;
@@ -252,27 +232,8 @@ export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader {
 
     let body_len: usize = 8 + actual_payload;
     var crc: u16 = 0;
-    var bi: usize = 0;
-    loop(max = 72) {
-        if bi >= body_len {
-            break;
-        }
-        let bv: u8 = wire[bi];
-        var bit: u8 = 0;
-        loop(max = 8) {
-            if bit >= 8 {
-                break;
-            }
-            let shift: u8 = 7 - bit;
-            let in_bit: u16 = ((bv >> shift) & 1) as u16;
-            let crc_msb: u16 = (crc >> 14) & 1;
-            crc = (crc << 1) & 0x7FFF;
-            if (crc_msb ^ in_bit) != 0 {
-                crc = crc ^ 0x4599;
-            }
-            bit = bit + 1;
-        }
-        bi = bi + 1;
+    for bi in 0..body_len {
+        crc = crc15_update(crc, wire[bi]);
     }
 
     let wire_crc: u16 = ((wire[body_len] as u16) << 8) | (wire[body_len + 1] as u16);

@@ -69,14 +69,10 @@ pub frozen struct BiquadQ31State {
 }
 
 @no_recursion
-fn q15_sat_from_i64(v: i64) -> i16 {
-    return @sat_clamp.[i64](v, Q15_MIN, Q15_MAX) as i16;
-}
+fn q15_sat_from_i64(v: i64) -> i16 => @sat_clamp.[i64](v, Q15_MIN, Q15_MAX) as i16;
 
 @no_recursion
-fn q31_sat_from_i64(v: i64) -> i32 {
-    return @sat_clamp.[i64](v, Q31_MIN, Q31_MAX) as i32;
-}
+fn q31_sat_from_i64(v: i64) -> i32 => @sat_clamp.[i64](v, Q31_MIN, Q31_MAX) as i32;
 
 @no_recursion
 fn pow2_scale(shift: u32) -> i64 {
@@ -100,9 +96,7 @@ fn q31_round_shift(acc: i64) -> i32 {
 }
 
 @no_recursion
-export "C" fn dsp_q15_add_sat(a: i16, b: i16) -> i16 {
-    return @sat_add.[i16](a, b);
-}
+export "C" fn dsp_q15_add_sat(a: i16, b: i16) -> i16 => @sat_add.[i16](a, b);
 
 @no_recursion
 export "C" fn dsp_q15_mul_sat(a: i16, b: i16) -> i16 {
@@ -111,9 +105,7 @@ export "C" fn dsp_q15_mul_sat(a: i16, b: i16) -> i16 {
 }
 
 @no_recursion
-export "C" fn dsp_q31_add_sat(a: i32, b: i32) -> i32 {
-    return @sat_add.[i32](a, b);
-}
+export "C" fn dsp_q31_add_sat(a: i32, b: i32) -> i32 => @sat_add.[i32](a, b);
 
 @no_recursion
 export "C" fn dsp_q31_mul_sat(a: i32, b: i32) -> i32 {

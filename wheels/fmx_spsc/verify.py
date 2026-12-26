@@ -258,6 +258,125 @@ int main(int argc, char **argv) {
     assert(fn_pop(q, &out) == 0 && out == 42);
     cases += 4;
 
+    // 10. Tampered struct: head > tail with non-wrappable span -> fail-closed
+    fn_set_cursors(q, 100, 0);
+    assert(fn_len(q) == cap);
+    assert(fn_free(q) == 0);
+    assert(fn_is_full(q) == 1);
+    assert(fn_is_empty(q) == 0);
+    out = 0xA1A2A3A4ULL;
+    assert(fn_push(q, 1) == -4);
+    assert(fn_dropped(q) == 0);
+    assert(fn_pop(q, &out) == -4 && out == 0xA1A2A3A4ULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0xA1A2A3A4ULL);
+    assert(fn_peek(q, UINT64_MAX, &out) == -4 && out == 0xA1A2A3A4ULL);
+    cases += 5;
+
+    // 11. Tampered struct: span just beyond the CAP-wide wraparound window
+    fn_set_cursors(q, UINT64_MAX - 64, 0);
+    assert(fn_len(q) == cap);
+    assert(fn_free(q) == 0);
+    assert(fn_is_full(q) == 1);
+    assert(fn_is_empty(q) == 0);
+    out = 0xB1B2B3B4ULL;
+    assert(fn_push(q, 7) == -4);
+    assert(fn_pop(q, &out) == -4 && out == 0xB1B2B3B4ULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0xB1B2B3B4ULL);
+    fn_set_cursors(q, UINT64_MAX, cap);
+    assert(fn_len(q) == cap);
+    assert(fn_free(q) == 0);
+    assert(fn_is_full(q) == 1);
+    assert(fn_is_empty(q) == 0);
+    out = 0xC1C2C3C4ULL;
+    assert(fn_push(q, 8) == -4);
+    assert(fn_pop(q, &out) == -4 && out == 0xC1C2C3C4ULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0xC1C2C3C4ULL);
+    cases += 7;
+
+    // 12. Valid wraparound states at the exact CAP boundary stay functional
+    fn_reset(q);
+    fn_set_cursors(q, UINT64_MAX, UINT64_MAX);
+    assert(fn_is_empty(q) == 1 && fn_len(q) == 0 && fn_free(q) == cap);
+    assert(fn_push(q, 0xFEEDF00DULL) == 0);
+    assert(fn_len(q) == 1 && fn_free(q) == cap - 1);
+    assert(fn_is_empty(q) == 0 && fn_is_full(q) == 0);
+    assert(fn_push(q, 0x0D15EA5EULL) == 0);
+    assert(fn_len(q) == 2 && fn_free(q) == cap - 2);
+    assert(fn_peek(q, 0, &out) == 0 && out == 0xFEEDF00DULL);
+    assert(fn_peek(q, 1, &out) == 0 && out == 0x0D15EA5EULL);
+    out = 0x5151ULL;
+    assert(fn_peek(q, 2, &out) == -3 && out == 0x5151ULL);
+    assert(fn_pop(q, &out) == 0 && out == 0xFEEDF00DULL);
+    assert(fn_pop(q, &out) == 0 && out == 0x0D15EA5EULL);
+    assert(fn_is_empty(q) == 1 && fn_len(q) == 0 && fn_free(q) == cap);
+    cases += 6;
+
+    fn_reset(q);
+    fn_set_cursors(q, UINT64_MAX - 63, UINT64_MAX - 63);
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_push(q, 0xABCD0000ULL + i) == 0);
+    }
+    assert(fn_len(q) == cap && fn_free(q) == 0);
+    assert(fn_is_full(q) == 1 && fn_is_empty(q) == 0);
+    assert(fn_push(q, 0ULL) == -1);
+    assert(fn_peek(q, 0, &out) == 0 && out == 0xABCD0000ULL);
+    assert(fn_peek(q, 63, &out) == 0 && out == 0xABCD0000ULL + 63);
+    out = 0x7777ULL;
+    assert(fn_peek(q, 64, &out) == -3 && out == 0x7777ULL);
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_pop(q, &out) == 0 && out == 0xABCD0000ULL + i);
+    }
+    assert(fn_is_empty(q) == 1 && fn_pop(q, &out) == -2);
+    cases += 5;
+
+    // 13. Direct struct memory tamper (head/tail) fail-closed + reset recovery
+    assert(sz == cap * sizeof(uint64_t) + 3 * sizeof(uint64_t));
+    fn_init(q);
+    uint64_t bad_head = 100;
+    uint64_t bad_tail = 0;
+    memcpy((unsigned char *)q + sz - 3 * sizeof(uint64_t), &bad_head, sizeof(bad_head));
+    memcpy((unsigned char *)q + sz - 2 * sizeof(uint64_t), &bad_tail, sizeof(bad_tail));
+    out = 0x42424242ULL;
+    assert(fn_len(q) == cap && fn_free(q) == 0);
+    assert(fn_is_full(q) == 1 && fn_is_empty(q) == 0);
+    assert(fn_push(q, 9) == -4);
+    assert(fn_pop(q, &out) == -4 && out == 0x42424242ULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0x42424242ULL);
+    fn_reset(q);
+    assert(fn_len(q) == 0 && fn_free(q) == cap);
+    assert(fn_is_empty(q) == 1 && fn_is_full(q) == 0);
+    assert(fn_push(q, 77) == 0);
+    assert(fn_pop(q, &out) == 0 && out == 77);
+    cases += 6;
+
+    fn_init(q);
+    bad_head = 0;
+    bad_tail = UINT64_MAX;
+    memcpy((unsigned char *)q + sz - 3 * sizeof(uint64_t), &bad_head, sizeof(bad_head));
+    memcpy((unsigned char *)q + sz - 2 * sizeof(uint64_t), &bad_tail, sizeof(bad_tail));
+    out = 0x43434343ULL;
+    assert(fn_len(q) == cap && fn_free(q) == 0);
+    assert(fn_is_full(q) == 1 && fn_is_empty(q) == 0);
+    assert(fn_push(q, 1) == -4);
+    assert(fn_pop(q, &out) == -4 && out == 0x43434343ULL);
+    assert(fn_peek(q, 0, &out) == -4 && out == 0x43434343ULL);
+    assert(fn_peek(q, UINT64_MAX, &out) == -4 && out == 0x43434343ULL);
+    cases += 5;
+
+    // 14. Direct struct memory tamper: dropped counter saturates on full push
+    fn_init(q);
+    uint64_t sat_dropped = UINT64_MAX;
+    memcpy((unsigned char *)q + sz - sizeof(uint64_t), &sat_dropped, sizeof(sat_dropped));
+    for (uint64_t i = 0; i < cap; i++) {
+        assert(fn_push(q, i) == 0);
+    }
+    assert(fn_is_full(q) == 1);
+    assert(fn_dropped(q) == UINT64_MAX);
+    assert(fn_push(q, 0xDEADULL) == -1);
+    assert(fn_dropped(q) == UINT64_MAX);
+    assert(fn_pop(q, &out) == 0 && out == 0);
+    cases += 2;
+
     free(q);
     dlclose(handle);
     printf(

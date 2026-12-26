@@ -169,7 +169,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
                 jumped = 1;
             }
 
-            jumps = jumps + 1;
+            jumps += 1;
             if jumps > 16 {
                 res.err = DnsError.CompressionLoop;
                 return res;
@@ -209,7 +209,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
             }
 
             wire_len = new_wire;
-            label_count = label_count + 1;
+            label_count += 1;
             pos = label_end;
         }
     }

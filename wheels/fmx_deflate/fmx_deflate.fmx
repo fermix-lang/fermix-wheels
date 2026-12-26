@@ -444,7 +444,7 @@ export "C" fn deflate_decompress(inout out: [u8], src: [u8]) -> i64 {
                 br.bit = 0;
                 br.pos += 1;
             }
-            if br.pos > src.len || br.pos + 4 > src.len {
+            if br.pos > src.len || src.len - br.pos < 4 {
                 return -1;
             }
             let p: usize = br.pos;
@@ -508,6 +508,9 @@ export "C" fn deflate_decompress(inout out: [u8], src: [u8]) -> i64 {
                         length = length + (eb as usize);
                     }
                     let dsym: i64 = huff_decode(inout br, src, inout dist_tbl);
+                    if dsym == -5 {
+                        return -6;
+                    }
                     if dsym < 0 {
                         return dsym;
                     }

@@ -69,6 +69,252 @@ static void verify_periodic_pattern(size_t period, size_t total_len, double min_
     free(buf);
 }
 
+/* Independent byte-wise reference LZ4 block decoder (no wildcopy) for differential checks. */
+static int64_t ref_lz4_decompress(const uint8_t *src, size_t slen, uint8_t *dst, size_t dcap) {
+    size_t ip = 0;
+    size_t op = 0;
+    while (ip < slen) {
+        unsigned token = src[ip++];
+        size_t lit = (size_t)(token >> 4);
+        if (lit == 15) {
+            unsigned b;
+            do {
+                if (ip >= slen) {
+                    return -1;
+                }
+                b = src[ip++];
+                lit += (size_t)b;
+                if (lit > ((size_t)1 << 20)) {
+                    return -1;
+                }
+            } while (b == 255);
+        }
+        if (lit > slen - ip) {
+            return -1;
+        }
+        if (lit > dcap - op) {
+            return -3;
+        }
+        for (size_t i = 0; i < lit; ++i) {
+            dst[op++] = src[ip++];
+        }
+        if (ip == slen) {
+            if ((token & 15u) != 0) {
+                return -4;
+            }
+            return (int64_t)op;
+        }
+        if (slen - ip < 2) {
+            return -1;
+        }
+        size_t off = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+        ip += 2;
+        if (off == 0 || off > op) {
+            return -2;
+        }
+        size_t ml = (size_t)(token & 15u) + 4;
+        if ((token & 15u) == 15) {
+            unsigned b;
+            do {
+                if (ip >= slen) {
+                    return -1;
+                }
+                b = src[ip++];
+                ml += (size_t)b;
+                if (ml > ((size_t)1 << 20)) {
+                    return -1;
+                }
+            } while (b == 255);
+        }
+        if (ml > dcap - op) {
+            return -3;
+        }
+        for (size_t i = 0; i < ml; ++i) {
+            dst[op] = dst[op - off];
+            op++;
+        }
+        if (ip >= slen) {
+            return -4;
+        }
+    }
+    return (int64_t)op;
+}
+
+/* Independent greedy LZ4 block encoder used as a differential input generator. */
+static int64_t ref_lz4_compress(const uint8_t *src, size_t len, uint8_t *dst, size_t dcap) {
+    if (len == 0) {
+        return 0;
+    }
+    size_t ip = 0;
+    size_t anchor = 0;
+    size_t op = 0;
+    while (len >= 12 && ip <= len - 12) {
+        size_t best_len = 0;
+        size_t best_off = 0;
+        size_t lo = ip > 65535 ? ip - 65535 : 0;
+        for (size_t cand = lo; cand < ip; ++cand) {
+            if (src[cand] != src[ip] || src[cand + 1] != src[ip + 1] ||
+                src[cand + 2] != src[ip + 2] || src[cand + 3] != src[ip + 3]) {
+                continue;
+            }
+            size_t maxlen = len - 5 - ip;
+            size_t mlen = 4;
+            while (mlen < maxlen && src[cand + mlen] == src[ip + mlen]) {
+                mlen++;
+            }
+            if (mlen > best_len) {
+                best_len = mlen;
+                best_off = ip - cand;
+                if (best_len >= 64) {
+                    break;
+                }
+            }
+        }
+        if (best_len < 4) {
+            ip++;
+            continue;
+        }
+        size_t lit = ip - anchor;
+        size_t ml = best_len - 4;
+        size_t need = 1 + (lit >= 15 ? (1 + (lit - 15) / 255) : 0) + lit + 2 +
+                      (ml >= 15 ? (1 + (ml - 15) / 255) : 0);
+        if (op + need > dcap) {
+            return -1;
+        }
+        unsigned token = (unsigned)((lit < 15 ? lit : 15) << 4) |
+                         (unsigned)(ml < 15 ? ml : 15);
+        dst[op++] = (uint8_t)token;
+        if (lit >= 15) {
+            size_t rem = lit - 15;
+            while (rem >= 255) {
+                dst[op++] = 255;
+                rem -= 255;
+            }
+            dst[op++] = (uint8_t)rem;
+        }
+        for (size_t i = 0; i < lit; ++i) {
+            dst[op++] = src[anchor + i];
+        }
+        dst[op++] = (uint8_t)(best_off & 255u);
+        dst[op++] = (uint8_t)(best_off >> 8);
+        if (ml >= 15) {
+            size_t rem = ml - 15;
+            while (rem >= 255) {
+                dst[op++] = 255;
+                rem -= 255;
+            }
+            dst[op++] = (uint8_t)rem;
+        }
+        anchor = ip + best_len;
+        ip = anchor;
+    }
+    size_t lit = len - anchor;
+    size_t need = 1 + (lit >= 15 ? (1 + (lit - 15) / 255) : 0) + lit;
+    if (op + need > dcap) {
+        return -1;
+    }
+    dst[op++] = (uint8_t)((lit < 15 ? lit : 15) << 4);
+    if (lit >= 15) {
+        size_t rem = lit - 15;
+        while (rem >= 255) {
+            dst[op++] = 255;
+            rem -= 255;
+        }
+        dst[op++] = (uint8_t)rem;
+    }
+    for (size_t i = 0; i < lit; ++i) {
+        dst[op++] = src[anchor + i];
+    }
+    return (int64_t)op;
+}
+
+static void verify_roundtrip_differential(const uint8_t *data, size_t len) {
+    int64_t bound = lz4_compress_bound((int64_t)len);
+    assert(bound >= 0);
+    size_t comp_cap = (size_t)(bound > 0 ? bound : 1);
+    uint8_t *comp = (uint8_t *)malloc(comp_cap);
+    uint8_t *fmx_out = (uint8_t *)malloc(len == 0 ? 1 : len);
+    uint8_t *ref_out = (uint8_t *)malloc(len == 0 ? 1 : len);
+    assert(comp != nullptr && fmx_out != nullptr && ref_out != nullptr);
+
+    int64_t csize = lz4_compress_default(data, len, comp, comp_cap);
+    assert(csize >= 0 && csize <= bound);
+    int64_t ref_len = ref_lz4_decompress(comp, (size_t)csize, ref_out, len);
+    assert(ref_len == (int64_t)len);
+    if (len > 0) {
+        assert(memcmp(ref_out, data, len) == 0);
+    }
+
+    size_t rcap = comp_cap + 64;
+    uint8_t *rcomp = (uint8_t *)malloc(rcap);
+    assert(rcomp != nullptr);
+    int64_t rlen = ref_lz4_compress(data, len, rcomp, rcap);
+    assert(rlen >= 0 && rlen <= (int64_t)rcap);
+    int64_t fmx_len = lz4_decompress_safe(rcomp, (size_t)rlen, fmx_out, len);
+    assert(fmx_len == (int64_t)len);
+    if (len > 0) {
+        assert(memcmp(fmx_out, data, len) == 0);
+    }
+
+    free(comp);
+    free(fmx_out);
+    free(ref_out);
+    free(rcomp);
+}
+
+static uint8_t next_fuzz_byte(uint64_t *st) {
+    *st ^= *st >> 12;
+    *st ^= *st << 25;
+    *st ^= *st >> 27;
+    return (uint8_t)((*st * 0x2545F4914F6CDD1DULL) >> 56);
+}
+
+static void fuzz_decompress_invariants(void) {
+    uint64_t st = 0xCAFEBABE12345678ULL;
+    uint8_t in[96];
+    const size_t guard = 16;
+    uint8_t *dst = (uint8_t *)malloc(2048 + guard);
+    assert(dst != nullptr);
+    for (int iter = 0; iter < 384; ++iter) {
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        uint64_t w = st * 0x2545F4914F6CDD1DULL;
+        size_t slen = (size_t)(w % 97);
+        for (size_t j = 0; j < slen; ++j) {
+            in[j] = next_fuzz_byte(&st);
+        }
+        size_t cap = (size_t)((w >> 16) % 2049);
+        memset(dst, 0xA5, cap + guard);
+        int64_t got = lz4_decompress_safe(in, slen, dst, cap);
+        assert(got >= -4 && got <= (int64_t)cap);
+        for (size_t g = 0; g < guard; ++g) {
+            assert(dst[cap + g] == 0xA5);
+        }
+    }
+    free(dst);
+}
+
+static void mutate_wire_invariants(const uint8_t *wire, size_t wlen) {
+    uint8_t mut[64];
+    const size_t cap = 128;
+    const size_t guard = 16;
+    uint8_t dst[128 + 16];
+    assert(wlen <= sizeof(mut));
+    for (size_t i = 0; i < wlen; ++i) {
+        for (int bit = 0; bit < 8; ++bit) {
+            memcpy(mut, wire, wlen);
+            mut[i] ^= (uint8_t)(1u << bit);
+            memset(dst, 0x5A, sizeof(dst));
+            int64_t got = lz4_decompress_safe(mut, wlen, dst, cap);
+            assert(got >= -4 && got <= (int64_t)cap);
+            for (size_t g = 0; g < guard; ++g) {
+                assert(dst[cap + g] == 0x5A);
+            }
+        }
+    }
+}
+
 int main(void) {
     uint8_t dummy[1] = {0};
 
@@ -76,6 +322,11 @@ int main(void) {
     assert(lz4_compress_bound(-1) == -1);
     assert(lz4_compress_bound(0) == 0);
     assert(lz4_compress_bound(65536) == 65536 + 257 + 16);
+    assert(lz4_compress_bound(2113929216LL) == 2113929216LL + (2113929216LL / 255) + 16);
+    assert(lz4_compress_bound(2113929217LL) == -1);
+    /* Oversized input is rejected before src is dereferenced (hash offset u32 guard) */
+    uint8_t dummy_dst[1] = {0};
+    assert(lz4_compress_default(dummy, (size_t)2113929217LL, dummy_dst, sizeof(dummy_dst)) == -1);
 
     verify_roundtrip(dummy, 0, 0.0);
     const size_t boundary_lens[] = {
@@ -236,6 +487,61 @@ int main(void) {
     const uint8_t msg18[] = "Hello, Fermix LZ4!";
     assert(lz4_compress_default(msg18, 18, tiny, sizeof(tiny)) == -3);
 
+    // 7b. Compression bomb: tiny stream expanding far past caller capacity.
+    const uint8_t bomb[] = {
+        0x1F, 'A', 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
+    };
+    assert(lz4_decompress_safe(bomb, sizeof(bomb), out, sizeof(out)) == -3);
+
+    // 7c. Deterministic fixed-seed differential corpus vs independent reference.
+    verify_roundtrip_differential((const uint8_t *)"", 0);
+    {
+        uint64_t fseed = 0x9E3779B97F4A7C15ULL;
+        for (int case_i = 0; case_i < 96; ++case_i) {
+            fseed ^= fseed >> 12;
+            fseed ^= fseed << 25;
+            fseed ^= fseed >> 27;
+            uint64_t w = fseed * 0x2545F4914F6CDD1DULL;
+            size_t n = (size_t)(w % 769);
+            uint8_t *data = (uint8_t *)malloc(n == 0 ? 1 : n);
+            assert(data != nullptr);
+            int shape = case_i % 4;
+            size_t period = (size_t)(1 + (case_i % 13));
+            uint8_t run_cur = 0;
+            size_t run_left = 0;
+            for (size_t j = 0; j < n; ++j) {
+                if (shape == 0) {
+                    data[j] = next_fuzz_byte(&fseed);
+                } else if (shape == 1) {
+                    data[j] = (uint8_t)('A' + (next_fuzz_byte(&fseed) & 3u));
+                } else if (shape == 2) {
+                    data[j] = (uint8_t)(0x30 + ((j % period) * 5u) % 60u);
+                } else {
+                    if (run_left == 0) {
+                        run_cur = next_fuzz_byte(&fseed);
+                        run_left = 1 + (next_fuzz_byte(&fseed) % (uint8_t)9u);
+                    }
+                    data[j] = run_cur;
+                    run_left--;
+                }
+            }
+            verify_roundtrip(data, n, 0.0);
+            verify_roundtrip_differential(data, n);
+            free(data);
+        }
+    }
+
+    // 7d. Deterministic malformed/mutated fuzz with output canaries.
+    fuzz_decompress_invariants();
+    mutate_wire_invariants(wire, sizeof(wire));
+    mutate_wire_invariants(wire_ov1, sizeof(wire_ov1));
+    mutate_wire_invariants(wire_ov2, sizeof(wire_ov2));
+    mutate_wire_invariants(wire_ov3, sizeof(wire_ov3));
+    mutate_wire_invariants(wire_ov4, sizeof(wire_ov4));
+    mutate_wire_invariants(wire_ov7, sizeof(wire_ov7));
+    mutate_wire_invariants(wire_w8, sizeof(wire_w8));
+    mutate_wire_invariants(wire_w16, sizeof(wire_w16));
+
     // 8. Throughput smoke benchmark (256 KiB logs x 20 iters)
     int64_t bcap = lz4_compress_bound((int64_t)log_size);
     uint8_t *cbuf = (uint8_t *)malloc((size_t)bcap);
@@ -264,7 +570,7 @@ int main(void) {
     free(rnd);
     printf(
         "[fmx_lz4_block] PASS: roundtrip (256KiB log_ratio=%.2fx, comp=%.1f MB/s, dec=%.1f MB/s) + "
-        "boundaries + RLE/wildcopy + 12 CVE gates",
+        "boundaries + RLE/wildcopy + 12 CVE gates + diff=96 + fuzz=384+mut",
         log_ratio,
         comp_mb_s,
         dec_mb_s

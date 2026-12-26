@@ -109,9 +109,7 @@ fn is_power_of_two(v: u64) -> bool {
 }
 
 @flatten
-fn is_supported_machine(m: u64) -> bool {
-    return m == EM_X86_64 || m == EM_AARCH64 || m == EM_RISCV;
-}
+fn is_supported_machine(m: u64) -> bool => m == EM_X86_64 || m == EM_AARCH64 || m == EM_RISCV;
 
 @flatten
 fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
@@ -130,13 +128,9 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
     return true;
 }
 
-export "C" fn elf64_state_size() -> u64 {
-    return sizeof(Elf64Parser);
-}
+export "C" fn elf64_state_size() -> u64 => sizeof(Elf64Parser);
 
-export "C" fn elf64_state_align() -> u64 {
-    return 8;
-}
+export "C" fn elf64_state_align() -> u64 => 8;
 
 export "C" fn elf64_init(inout p: Elf64Parser) {
     p = Elf64Parser.{
@@ -251,8 +245,7 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
     // 4. Parse & strictly validate all program headers (extracting PT_LOAD segments)
     var load_cnt: i64 = 0;
     var entry_in_exec: bool = false;
-    var i: u64 = 0;
-    while i < hdr_phnum {
+    for i in 0..hdr_phnum {
         let ph_off: i64 = (hdr_phoff + i * ELF64_PHDR_SIZE) as i64;
         let p_type: u64 = read_u32_le(in p, ph_off);
         let p_flags: u64 = read_u32_le(in p, ph_off + 4);
@@ -297,7 +290,7 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
                 if ranges_overlap(p_vaddr, p_memsz, p.seg_vaddr[j], p.seg_memsz[j]) {
                     return ERR_SEG_OVERLAP;
                 }
-                j = j + 1;
+                j += 1;
             }
 
             let slot: i64 = load_cnt;
@@ -316,7 +309,6 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
                 }
             }
         }
-        i = i + 1;
     }
 
     if load_cnt == 0 {
@@ -336,9 +328,7 @@ export "C" fn elf64_parse(inout p: Elf64Parser) -> i64 {
     return OK;
 }
 
-export "C" fn elf64_is_valid(inout p: Elf64Parser) -> i64 {
-    return p.valid;
-}
+export "C" fn elf64_is_valid(inout p: Elf64Parser) -> i64 => p.valid;
 
 export "C" fn elf64_entry(inout p: Elf64Parser) -> u64 {
     if p.valid != 1 {

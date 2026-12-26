@@ -66,9 +66,7 @@ pub frozen struct HttpRequest {
     pub header_spans: [i64; 256],
 }
 
-fn byte_at(inout req: HttpRequest, pos: i64) -> i64 {
-    return req.buf[pos] as i64;
-}
+fn byte_at(inout req: HttpRequest, pos: i64) -> i64 => req.buf[pos] as i64;
 
 fn to_lower_ascii(b: i64) -> i64 {
     if b >= 65 && b <= 90 {
@@ -91,9 +89,7 @@ fn is_tchar(b: i64) -> bool {
     return false;
 }
 
-fn is_ows(b: i64) -> bool {
-    return b == 32 || b == 9;
-}
+fn is_ows(b: i64) -> bool => b == 32 || b == 9;
 
 fn eq_ci_content_length(inout req: HttpRequest, start: i64, len: i64) -> bool {
     // "content-length" (14 bytes)
@@ -232,16 +228,16 @@ fn parse_transfer_encoding_val(
     while has_more {
         var comma: i64 = pos;
         while comma < end && byte_at(inout req, comma) != 44 {
-            comma = comma + 1;
+            comma += 1;
         }
 
         var tok_start: i64 = pos;
         var tok_end: i64 = comma;
         while tok_start < tok_end && is_ows(byte_at(inout req, tok_start)) {
-            tok_start = tok_start + 1;
+            tok_start += 1;
         }
         while tok_end > tok_start && is_ows(byte_at(inout req, tok_end - 1)) {
-            tok_end = tok_end - 1;
+            tok_end -= 1;
         }
 
         let tok_len: i64 = tok_end - tok_start;
@@ -254,7 +250,7 @@ fn parse_transfer_encoding_val(
             if !is_tchar(byte_at(inout req, ti)) {
                 fail HttpErr.MalformedHeader(ti);
             }
-            ti = ti + 1;
+            ti += 1;
         }
 
         if eq_ci_chunked(inout req, tok_start, tok_len) {
@@ -301,7 +297,7 @@ fn find_line_crlf(inout req: HttpRequest, total_len: i64, start: i64, max_line: 
         if b == 10 {
             fail HttpErr.InvalidCrlf(i);
         }
-        i = i + 1;
+        i += 1;
     }
     fail HttpErr.TruncatedRequest(total_len);
 }
@@ -364,10 +360,10 @@ fn parse_content_length_val(inout req: HttpRequest, start: i64, end: i64) -> i64
     var s: i64 = start;
     var e: i64 = end;
     while s < e && is_ows(byte_at(inout req, s)) {
-        s = s + 1;
+        s += 1;
     }
     while e > s && is_ows(byte_at(inout req, e - 1)) {
-        e = e - 1;
+        e -= 1;
     }
     if s >= e {
         fail HttpErr.InvalidContentLength;
@@ -387,7 +383,7 @@ fn parse_content_length_val(inout req: HttpRequest, start: i64, end: i64) -> i64
             fail HttpErr.InvalidContentLength;
         }
         acc = acc * 10 + digit;
-        i = i + 1;
+        i += 1;
     }
     return acc;
 }
@@ -412,7 +408,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
     // Find first SP
     var sp1: i64 = 0;
     while sp1 < rl_end && byte_at(inout req, sp1) != 32 {
-        sp1 = sp1 + 1;
+        sp1 += 1;
     }
     if sp1 >= rl_end {
         let m_chk: u32 = parse_method_token(inout req, 0, rl_end)?;
@@ -432,7 +428,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
         if tb < 33 || tb > 126 {
             fail HttpErr.InvalidTarget(sp2);
         }
-        sp2 = sp2 + 1;
+        sp2 += 1;
     }
     let t_len: i64 = sp2 - t_start;
     if t_len <= 0 || byte_at(inout req, t_start) != 47 {
@@ -469,7 +465,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
                 if !is_tchar(nb) {
                     fail HttpErr.MalformedHeader(colon);
                 }
-                colon = colon + 1;
+                colon += 1;
             }
             let name_len: i64 = colon - pos;
             if name_len <= 0 || colon >= line_end {
@@ -479,10 +475,10 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
             var val_start: i64 = colon + 1;
             var val_end: i64 = line_end;
             while val_start < val_end && is_ows(byte_at(inout req, val_start)) {
-                val_start = val_start + 1;
+                val_start += 1;
             }
             while val_end > val_start && is_ows(byte_at(inout req, val_end - 1)) {
-                val_end = val_end - 1;
+                val_end -= 1;
             }
             var vi: i64 = val_start;
             while vi < val_end {
@@ -490,7 +486,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
                 if (vb < 32 && vb != 9) || vb == 127 {
                     fail HttpErr.MalformedHeader(vi);
                 }
-                vi = vi + 1;
+                vi += 1;
             }
             let val_len: i64 = val_end - val_start;
 
@@ -519,7 +515,7 @@ export "C" fn http_parse_request(inout req: HttpRequest) -> HttpSummary ! HttpEr
             }
 
             record_header_span(inout req, header_count, pos, name_len, val_start, val_len);
-            header_count = header_count + 1;
+            header_count += 1;
             pos = line_end + 2;
         }
     }
@@ -577,9 +573,7 @@ export "C" fn http_request_method(inout req: HttpRequest) -> HttpMethod ! HttpEr
     fail HttpErr.InvalidMethod;
 }
 
-export "C" fn http_request_header_count(inout req: HttpRequest) -> i64 {
-    return req.header_count;
-}
+export "C" fn http_request_header_count(inout req: HttpRequest) -> i64 => req.header_count;
 
 export "C" fn http_request_header_span(inout req: HttpRequest, idx: i64, field: i64) -> i64 {
     if idx < 0 || idx >= req.header_count || field < 0 || field >= 4 {

@@ -94,7 +94,73 @@ int main(void) {
     // Canary bytes still untouched
     assert(buf[16] == 0xAA && buf[17] == 0xAA);
 
-    printf("[fmx_bloom_filter] PASS: hash/insert/query/union + k/empty/size adversarial gates");
+    // 8. Tampered C-ABI slice lengths (corrupted len fields) fail closed
+    //    without FMX_TRAP_OOB, unsigned wrap-around, or UB.
+    const uint64_t bloom_max_bytes = 2305843009213693951ULL;
+    const size_t tampered_over = (size_t)(bloom_max_bytes + 1ULL);
+
+    uint8_t guard[18];
+    uint8_t src_guard[18];
+    for (int i = 0; i < 18; i++) {
+        guard[i] = 0x5A;
+        src_guard[i] = 0x3C;
+    }
+
+    // 8a. bloom_clear rejects tampered huge lengths (returns -1, no OOB trap)
+    assert(bloom_clear(guard, SIZE_MAX) == -1);
+    assert(bloom_clear(guard, tampered_over) == -1);
+    for (int i = 0; i < 18; i++) assert(guard[i] == 0x5A);
+
+    // 8b. bloom_insert / bloom_query reject tampered bits_len and item_len
+    auto tb1 = bloom_insert(guard, SIZE_MAX, (const uint8_t *)"x", 1, 4);
+    assert(!tb1.is_ok && tb1.u.err == BloomErr_LengthOverflow);
+    auto tb2 = bloom_insert(guard, tampered_over, (const uint8_t *)"x", 1, 4);
+    assert(!tb2.is_ok && tb2.u.err == BloomErr_LengthOverflow);
+    auto tb3 = bloom_insert(guard, 16, (const uint8_t *)"x", SIZE_MAX, 4);
+    assert(!tb3.is_ok && tb3.u.err == BloomErr_LengthOverflow);
+    auto tb4 = bloom_insert(guard, 16, (const uint8_t *)"x", tampered_over, 4);
+    assert(!tb4.is_ok && tb4.u.err == BloomErr_LengthOverflow);
+    auto tq1 = bloom_query(guard, SIZE_MAX, (const uint8_t *)"x", 1, 4);
+    assert(!tq1.is_ok && tq1.u.err == BloomErr_LengthOverflow);
+    auto tq2 = bloom_query(guard, tampered_over, (const uint8_t *)"x", 1, 4);
+    assert(!tq2.is_ok && tq2.u.err == BloomErr_LengthOverflow);
+    auto tq3 = bloom_query(guard, 16, (const uint8_t *)"x", SIZE_MAX, 4);
+    assert(!tq3.is_ok && tq3.u.err == BloomErr_LengthOverflow);
+    auto tq4 = bloom_query(guard, 16, (const uint8_t *)"x", tampered_over, 4);
+    assert(!tq4.is_ok && tq4.u.err == BloomErr_LengthOverflow);
+    auto tbk = bloom_insert(guard, 16, (const uint8_t *)"x", 1, UINT32_MAX);
+    assert(!tbk.is_ok && tbk.u.err == BloomErr_InvalidK);
+    for (int i = 0; i < 18; i++) assert(guard[i] == 0x5A);
+
+    // 8c. bloom_hash_pair clamps tampered item lengths to the empty hash
+    BloomHashes h_empty = bloom_hash_pair((const uint8_t *)"x", 0);
+    assert(h_empty.h1 == 14695981039346656037ULL);
+    BloomHashes h_over = bloom_hash_pair((const uint8_t *)"x", SIZE_MAX);
+    assert(h_over.h1 == h_empty.h1 && h_over.h2 == h_empty.h2);
+    BloomHashes h_over2 = bloom_hash_pair((const uint8_t *)"x", tampered_over);
+    assert(h_over2.h1 == h_empty.h1 && h_over2.h2 == h_empty.h2);
+
+    // 8d. bloom_popcount clamps tampered lengths to 0 (no wrap/trap)
+    assert(bloom_popcount(guard, SIZE_MAX) == 0);
+    assert(bloom_popcount(guard, tampered_over) == 0);
+    assert(bloom_popcount(guard, 0) == 0);
+
+    // 8e. bloom_union_into rejects tampered equal lengths, keeps mismatch gate
+    auto tu1 = bloom_union_into(guard, SIZE_MAX, src_guard, SIZE_MAX);
+    assert(!tu1.is_ok && tu1.u.err == BloomErr_LengthOverflow);
+    auto tu2 = bloom_union_into(guard, tampered_over, src_guard, tampered_over);
+    assert(!tu2.is_ok && tu2.u.err == BloomErr_LengthOverflow);
+    auto tu3 = bloom_union_into(guard, SIZE_MAX, src_guard, 8);
+    assert(!tu3.is_ok && tu3.u.err == BloomErr_SizeMismatch);
+    for (int i = 0; i < 18; i++) {
+        assert(guard[i] == 0x5A);
+        assert(src_guard[i] == 0x3C);
+    }
+
+    printf(
+        "[fmx_bloom_filter] PASS: hash/insert/query/union + "
+        "k/empty/size/tampered-len adversarial gates"
+    );
     return 0;
 }
 """

@@ -34,8 +34,7 @@ pub frozen struct IntervalResult {
 export "C" fn it_init(inout t: IntervalTree) {
     t.root = -1;
     t.count = 0;
-    var i: usize = 0;
-    while i < IT_CAP {
+    for i in 0..IT_CAP {
         t.start[i] = 0;
         t.end[i] = 0;
         t.max_end[i] = 0;
@@ -44,22 +43,15 @@ export "C" fn it_init(inout t: IntervalTree) {
         t.parent[i] = -1;
         t.color[i] = BLACK;
         t.used[i] = 0;
-        i = i + 1;
     }
 }
 
 @no_recursion
-fn color_of(t: IntervalTree, x: i32) -> u8 {
-    if x < 0 {
-        return BLACK;
-    }
-    return t.color[x as usize];
-}
+fn color_of(t: IntervalTree, x: i32) -> u8 => if x < 0 { BLACK } else { t.color[x as usize] };
 
 @no_recursion
 fn alloc_node(inout t: IntervalTree, s: u64, e: u64) -> i32 {
-    var i: usize = 0;
-    while i < IT_CAP {
+    for i in 0..IT_CAP {
         if t.used[i] == 0 {
             t.used[i] = 1;
             t.start[i] = s;
@@ -71,7 +63,6 @@ fn alloc_node(inout t: IntervalTree, s: u64, e: u64) -> i32 {
             t.color[i] = RED;
             return i as i32;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -193,7 +184,7 @@ fn insert_node(inout t: IntervalTree, z: i32) {
         t.root = z;
         t.parent[zi] = -1;
         t.color[zi] = BLACK;
-        t.count = t.count + 1;
+        t.count += 1;
         return;
     }
     var y: i32 = -1;
@@ -214,7 +205,7 @@ fn insert_node(inout t: IntervalTree, z: i32) {
     } else {
         t.right[yi] = z;
     }
-    t.count = t.count + 1;
+    t.count += 1;
     insert_fixup(inout t, z);
 }
 
@@ -409,7 +400,7 @@ fn delete_node(inout t: IntervalTree, z: i32) {
     t.right[zi] = -1;
     t.parent[zi] = -1;
     t.color[zi] = BLACK;
-    t.count = t.count - 1;
+    t.count -= 1;
 }
 
 @no_recursion
@@ -420,28 +411,28 @@ fn recompute_max(inout t: IntervalTree) {
     var on: usize = 0;
     if t.root >= 0 {
         stack[sp] = t.root;
-        sp = sp + 1;
+        sp += 1;
     }
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let u: i32 = stack[sp];
         order[on] = u;
-        on = on + 1;
+        on += 1;
         let ui: usize = u as usize;
         let l: i32 = t.left[ui];
         let r: i32 = t.right[ui];
         if l >= 0 && sp < IT_CAP {
             stack[sp] = l;
-            sp = sp + 1;
+            sp += 1;
         }
         if r >= 0 && sp < IT_CAP {
             stack[sp] = r;
-            sp = sp + 1;
+            sp += 1;
         }
     }
     var k: usize = on;
     while k > 0 {
-        k = k - 1;
+        k -= 1;
         let u: i32 = order[k];
         let ui: usize = u as usize;
         var m: u64 = t.end[ui];
@@ -463,10 +454,10 @@ fn find_merge_node(t: IntervalTree, ns: u64, ne: u64) -> i32 {
     var sp: usize = 0;
     if t.root >= 0 {
         stack[sp] = t.root;
-        sp = sp + 1;
+        sp += 1;
     }
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let x: i32 = stack[sp];
         let xi: usize = x as usize;
         if t.max_end[xi] < ns {
@@ -476,11 +467,11 @@ fn find_merge_node(t: IntervalTree, ns: u64, ne: u64) -> i32 {
         let r: i32 = t.right[xi];
         if l >= 0 && sp < IT_CAP {
             stack[sp] = l;
-            sp = sp + 1;
+            sp += 1;
         }
         if r >= 0 && sp < IT_CAP {
             stack[sp] = r;
-            sp = sp + 1;
+            sp += 1;
         }
         if t.start[xi] <= ne && t.end[xi] >= ns {
             return x;
@@ -495,10 +486,10 @@ fn find_overlap_node(t: IntervalTree, qs: u64, qe: u64) -> i32 {
     var sp: usize = 0;
     if t.root >= 0 {
         stack[sp] = t.root;
-        sp = sp + 1;
+        sp += 1;
     }
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let x: i32 = stack[sp];
         let xi: usize = x as usize;
         if t.max_end[xi] <= qs {
@@ -508,11 +499,11 @@ fn find_overlap_node(t: IntervalTree, qs: u64, qe: u64) -> i32 {
         let r: i32 = t.right[xi];
         if l >= 0 && sp < IT_CAP {
             stack[sp] = l;
-            sp = sp + 1;
+            sp += 1;
         }
         if r >= 0 && sp < IT_CAP {
             stack[sp] = r;
-            sp = sp + 1;
+            sp += 1;
         }
         if t.start[xi] < qe && t.end[xi] > qs {
             return x;
@@ -578,7 +569,7 @@ export "C" fn it_remove(inout t: IntervalTree, s: u64, e: u64) -> i64 {
             return -2;
         }
         delete_node(inout t, z);
-        affected = affected + 1;
+        affected += 1;
         if keep_left {
             let zl: i32 = alloc_node(inout t, os, s);
             if zl < 0 {
@@ -613,9 +604,9 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
     var stack: [i32; 128] = [0; 128];
     var sp: usize = 0;
     stack[sp] = t.root;
-    sp = sp + 1;
+    sp += 1;
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let x: i32 = stack[sp];
         let xi: usize = x as usize;
         if t.max_end[xi] <= qs {
@@ -625,11 +616,11 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
         let r: i32 = t.right[xi];
         if l >= 0 && l < (IT_CAP as i32) && sp < IT_CAP {
             stack[sp] = l;
-            sp = sp + 1;
+            sp += 1;
         }
         if r >= 0 && r < (IT_CAP as i32) && sp < IT_CAP {
             stack[sp] = r;
-            sp = sp + 1;
+            sp += 1;
         }
         if t.start[xi] < qe && t.end[xi] > qs {
             if res.found == 0 {
@@ -637,7 +628,7 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
                 res.start = t.start[xi];
                 res.end = t.end[xi];
             }
-            res.count = res.count + 1;
+            res.count += 1;
         }
     }
     return res;
@@ -656,7 +647,7 @@ export "C" fn it_height(inout t: IntervalTree) -> u32 {
     sp = 1;
     var best: u32 = 0;
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let u: i32 = sn[sp];
         let d: u32 = sd[sp];
         if d > best {
@@ -668,12 +659,12 @@ export "C" fn it_height(inout t: IntervalTree) -> u32 {
         if l >= 0 && l < (IT_CAP as i32) && sp < IT_CAP {
             sn[sp] = l;
             sd[sp] = d + 1;
-            sp = sp + 1;
+            sp += 1;
         }
         if r >= 0 && r < (IT_CAP as i32) && sp < IT_CAP {
             sn[sp] = r;
             sd[sp] = d + 1;
-            sp = sp + 1;
+            sp += 1;
         }
     }
     return best;
@@ -690,8 +681,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
         return 7;
     }
     var used_count: u32 = 0;
-    var i: usize = 0;
-    while i < IT_CAP {
+    for i in 0..IT_CAP {
         let l0: i32 = t.left[i];
         let r0: i32 = t.right[i];
         let p0: i32 = t.parent[i];
@@ -700,7 +690,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
             return 1;
         }
         if t.used[i] != 0 {
-            used_count = used_count + 1;
+            used_count += 1;
             if t.start[i] >= t.end[i] {
                 return 3;
             }
@@ -708,7 +698,6 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
                 return 4;
             }
         }
-        i = i + 1;
     }
     if t.root < 0 {
         if t.count != 0 || used_count != 0 {
@@ -734,10 +723,10 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
                 return 7;
             }
             stack[sp] = cur;
-            sp = sp + 1;
+            sp += 1;
             cur = t.left[cur as usize];
         }
-        sp = sp - 1;
+        sp -= 1;
         let u: i32 = stack[sp];
         let ui: usize = u as usize;
         if t.used[ui] == 0 {
@@ -748,7 +737,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
         }
         prev_start = t.start[ui];
         have_prev = true;
-        visited = visited + 1;
+        visited += 1;
         let l: i32 = t.left[ui];
         let r: i32 = t.right[ui];
         if l >= 0 && t.parent[l as usize] != u {
@@ -776,28 +765,28 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
     dstk[0] = t.root;
     osp = 1;
     while osp > 0 {
-        osp = osp - 1;
+        osp -= 1;
         let u: i32 = dstk[osp];
         if on >= IT_CAP {
             return 7;
         }
         order[on] = u;
-        on = on + 1;
+        on += 1;
         let ui: usize = u as usize;
         let l: i32 = t.left[ui];
         let r: i32 = t.right[ui];
         if l >= 0 && osp < IT_CAP {
             dstk[osp] = l;
-            osp = osp + 1;
+            osp += 1;
         }
         if r >= 0 && osp < IT_CAP {
             dstk[osp] = r;
-            osp = osp + 1;
+            osp += 1;
         }
     }
     var k: usize = on;
     while k > 0 {
-        k = k - 1;
+        k -= 1;
         let u: i32 = order[k];
         let ui: usize = u as usize;
         var m: u64 = t.end[ui];
@@ -823,7 +812,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
     bsp = 1;
     var leaf_bh: i32 = -1;
     while bsp > 0 {
-        bsp = bsp - 1;
+        bsp -= 1;
         let u: i32 = bn[bsp];
         let bc: i32 = bb[bsp];
         let uc: i32 = if t.color[u as usize] == BLACK { 1 } else { 0 };
@@ -839,7 +828,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
         } else if bsp < IT_CAP {
             bn[bsp] = l;
             bb[bsp] = nbc;
-            bsp = bsp + 1;
+            bsp += 1;
         }
         if r < 0 {
             if leaf_bh < 0 {
@@ -850,7 +839,7 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
         } else if bsp < IT_CAP {
             bn[bsp] = r;
             bb[bsp] = nbc;
-            bsp = bsp + 1;
+            bsp += 1;
         }
     }
     return 0;

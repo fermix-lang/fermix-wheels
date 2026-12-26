@@ -25,17 +25,14 @@ frozen struct Fe {
 
 @no_recursion
 fn fe_copy(inout o: Fe, a: Fe) {
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         o.v[i] = a.v[i];
-        i = i + 1;
     }
 }
 
 @no_recursion
 fn fe_car25519(inout o: Fe) {
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         let x: i64 = o.v[i] + 65536;
         let c: i64 = x >> 16;
         if i < 15 {
@@ -44,25 +41,20 @@ fn fe_car25519(inout o: Fe) {
             o.v[0] = o.v[0] + 38 * (c - 1);
         }
         o.v[i] = x - (c * 65536);
-        i = i + 1;
     }
 }
 
 @no_recursion
 fn fe_add(inout out_p: Fe, a: Fe, b: Fe) {
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         out_p.v[i] = a.v[i] + b.v[i];
-        i = i + 1;
     }
 }
 
 @no_recursion
 fn fe_sub(inout out_p: Fe, a: Fe, b: Fe) {
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         out_p.v[i] = a.v[i] - b.v[i];
-        i = i + 1;
     }
 }
 
@@ -72,22 +64,18 @@ fn fe_mul(inout out_p: Fe, a: Fe, b: Fe) {
     var i: usize = 0;
     while i < 16 {
         let ai: i64 = a.v[i];
-        var j: usize = 0;
-        while j < 16 {
+        for j in 0..16 {
             t[i + j] = t[i + j] + ai * b.v[j];
-            j = j + 1;
         }
-        i = i + 1;
+        i += 1;
     }
     i = 0;
     while i < 15 {
         t[i] = t[i] + 38 * t[i + 16];
-        i = i + 1;
+        i += 1;
     }
-    i = 0;
-    while i < 16 {
+    for i in 0..16 {
         out_p.v[i] = t[i];
-        i = i + 1;
     }
     fe_car25519(inout out_p);
     fe_car25519(inout out_p);
@@ -100,19 +88,15 @@ fn fe_sq(inout out_p: Fe, a: Fe) {
 
 @no_recursion
 fn fe_add_assign(inout o: Fe, b: Fe) {
-    var i: usize = 0;
-    while i < 16 {
-        o.v[i] = o.v[i] + b.v[i];
-        i = i + 1;
+    for i in 0..16 {
+        o.v[i] += b.v[i];
     }
 }
 
 @no_recursion
 fn fe_sub_assign(inout o: Fe, b: Fe) {
-    var i: usize = 0;
-    while i < 16 {
-        o.v[i] = o.v[i] - b.v[i];
-        i = i + 1;
+    for i in 0..16 {
+        o.v[i] -= b.v[i];
     }
 }
 
@@ -122,22 +106,18 @@ fn fe_mul_assign(inout o: Fe, b: Fe) {
     var i: usize = 0;
     while i < 16 {
         let oi: i64 = o.v[i];
-        var j: usize = 0;
-        while j < 16 {
+        for j in 0..16 {
             t[i + j] = t[i + j] + oi * b.v[j];
-            j = j + 1;
         }
-        i = i + 1;
+        i += 1;
     }
     i = 0;
     while i < 15 {
         t[i] = t[i] + 38 * t[i + 16];
-        i = i + 1;
+        i += 1;
     }
-    i = 0;
-    while i < 16 {
+    for i in 0..16 {
         o.v[i] = t[i];
-        i = i + 1;
     }
     fe_car25519(inout o);
     fe_car25519(inout o);
@@ -153,25 +133,21 @@ fn fe_sq_assign(inout o: Fe) {
 @no_recursion
 fn fe_sel(inout p: Fe, inout q: Fe, b: i64) {
     let mask: i64 = -b;
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         let t: i64 = mask & (p.v[i] ^ q.v[i]);
-        p.v[i] = p.v[i] ^ t;
-        q.v[i] = q.v[i] ^ t;
-        i = i + 1;
+        p.v[i] ^= t;
+        q.v[i] ^= t;
     }
 }
 
 @no_recursion
 fn fe_unpack(inout out_p: Fe, buf: [u8]) {
-    var i: usize = 0;
-    while i < 16 {
+    for i in 0..16 {
         let lo: i64 = buf[2 * i] as i64;
         let hi: i64 = (buf[2 * i + 1] as i64) << 8;
         out_p.v[i] = lo + hi;
-        i = i + 1;
     }
-    out_p.v[15] = out_p.v[15] & 32767;
+    out_p.v[15] &= 32767;
 }
 
 @no_recursion
@@ -182,32 +158,26 @@ fn fe_pack(inout out_buf: [u8], n: Fe) {
     fe_car25519(inout t);
     fe_car25519(inout t);
 
-    var j: i32 = 0;
-    while j < 2 {
+    for j in 0..2 {
         var m: Fe = @zeroed();
         m.v[0] = t.v[0] - 65517;
-        var i: usize = 1;
-        while i < 15 {
+        for i in 1..15 {
             let borrow: i64 = (m.v[i - 1] >> 16) & 1;
             m.v[i] = t.v[i] - 65535 - borrow;
-            m.v[i - 1] = m.v[i - 1] & 65535;
-            i = i + 1;
+            m.v[i - 1] &= 65535;
         }
         let borrow15: i64 = (m.v[14] >> 16) & 1;
         m.v[15] = t.v[15] - 32767 - borrow15;
         let b: i64 = (m.v[15] >> 16) & 1;
-        m.v[14] = m.v[14] & 65535;
+        m.v[14] &= 65535;
         fe_sel(inout t, inout m, 1 - b);
-        j = j + 1;
     }
 
-    var k: usize = 0;
-    while k < 16 {
+    for k in 0..16 {
         let lo: u8 = (t.v[k] & 255) as u8;
         let hi: u8 = ((t.v[k] >> 8) & 255) as u8;
         out_buf[2 * k] = lo;
         out_buf[2 * k + 1] = hi;
-        k = k + 1;
     }
 }
 
@@ -221,7 +191,7 @@ fn fe_inv(inout out_p: Fe, i: Fe) {
         if a != 2 && a != 4 {
             fe_mul_assign(inout c, i);
         }
-        a = a - 1;
+        a -= 1;
     }
     fe_copy(inout out_p, c);
 }
@@ -229,13 +199,11 @@ fn fe_inv(inout out_p: Fe, i: Fe) {
 @no_recursion
 fn x25519_core(inout out_buf: [u8], scalar: [u8], point: [u8]) {
     var z: [u8; 32] = [0; 32];
-    var zi: usize = 0;
-    while zi < 32 {
+    for zi in 0..32 {
         z[zi] = scalar[zi];
-        zi = zi + 1;
     }
     z[31] = (z[31] & 127) | 64;
-    z[0] = z[0] & 248;
+    z[0] &= 248;
 
     var x: Fe = @zeroed();
     fe_unpack(inout x, point);
@@ -283,7 +251,7 @@ fn x25519_core(inout out_buf: [u8], scalar: [u8], point: [u8]) {
 
         fe_sel(inout a, inout b, r);
         fe_sel(inout c, inout d, r);
-        bit = bit - 1;
+        bit -= 1;
     }
 
     var inv: Fe = @zeroed();
@@ -303,16 +271,14 @@ export "C" fn x25519_scalarmult(inout out: [u8], scalar: [u8], point: [u8]) -> X
     var acc: u8 = 0;
     var i: usize = 0;
     while i < 32 {
-        acc = acc | q[i];
-        i = i + 1;
+        acc |= q[i];
+        i += 1;
     }
     if acc == 0 {
         return X25519Error.WeakPublicKey;
     }
-    i = 0;
-    while i < 32 {
+    for i in 0..32 {
         out[i] = q[i];
-        i = i + 1;
     }
     return X25519Error.Ok;
 }

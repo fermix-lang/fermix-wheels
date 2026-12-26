@@ -147,6 +147,203 @@ int main(void) {
     assert(mqtt_parse_publish(buf, sizeof(poc_pid0_qos2)).err == MqttError_InvalidPacketId);
     free(buf);
 
+    /* Malformed-frame corpus: exhaustive fixed-header flags matrix (16x16) */
+    for (uint8_t raw_type = 0; raw_type < 16; ++raw_type) {
+        for (uint8_t flags = 0; flags < 16; ++flags) {
+            uint8_t hdr2[2];
+            hdr2[0] = (uint8_t)((raw_type << 4) | flags);
+            hdr2[1] = 0x00;
+            MqttFixedHeader fh = mqtt_parse_fixed_header(hdr2, sizeof(hdr2));
+            MqttError want;
+            if (raw_type == 0) {
+                want = MqttError_InvalidPacketType;
+            } else if (raw_type == 3) {
+                uint8_t qos = (uint8_t)((flags >> 1) & 3U);
+                uint8_t dup = (uint8_t)((flags >> 3) & 1U);
+                if (qos == 3U) {
+                    want = MqttError_InvalidQos;
+                } else if (qos == 0 && dup != 0) {
+                    want = MqttError_InvalidPacketType;
+                } else {
+                    want = MqttError_Ok;
+                }
+            } else if (raw_type == 6 || raw_type == 8 || raw_type == 10) {
+                want = (flags == 2U) ? MqttError_Ok : MqttError_InvalidPacketType;
+            } else {
+                want = (flags == 0U) ? MqttError_Ok : MqttError_InvalidPacketType;
+            }
+            assert(fh.err == want);
+        }
+    }
+
+    /* Remaining-length VARINT malformed corpus */
+    {
+        uint8_t empty[1] = { 0 };
+        uint32_t dlen = 0;
+        uint8_t dcons = 0;
+        assert(
+            mqtt_decode_remaining_len(empty, 0, 0, &dlen, &dcons) == MqttError_NeedMore
+        );
+        assert(
+            mqtt_decode_remaining_len(empty, 1, 1, &dlen, &dcons) == MqttError_NeedMore
+        );
+
+        const uint8_t max_varint[] = { 0xFF, 0xFF, 0xFF, 0x7F };
+        buf = heap_copy(max_varint, sizeof(max_varint));
+        assert(
+            mqtt_decode_remaining_len(buf, sizeof(max_varint), 0, &dlen, &dcons) ==
+            MqttError_Ok
+        );
+        assert(dlen == 268435455U && dcons == 4U);
+        free(buf);
+
+        const uint8_t cont5[] = { 0xFF, 0xFF, 0xFF, 0xFF };
+        buf = heap_copy(cont5, sizeof(cont5));
+        assert(
+            mqtt_decode_remaining_len(buf, sizeof(cont5), 0, &dlen, &dcons) ==
+            MqttError_MalformedVarint
+        );
+        free(buf);
+
+        const uint8_t overlong2[] = { 0x80, 0x80, 0x00 };
+        buf = heap_copy(overlong2, sizeof(overlong2));
+        assert(
+            mqtt_decode_remaining_len(buf, sizeof(overlong2), 0, &dlen, &dcons) ==
+            MqttError_MalformedVarint
+        );
+        free(buf);
+
+        const uint8_t overlong3[] = { 0x81, 0x80, 0x80, 0x00 };
+        buf = heap_copy(overlong3, sizeof(overlong3));
+        assert(
+            mqtt_decode_remaining_len(buf, sizeof(overlong3), 0, &dlen, &dcons) ==
+            MqttError_MalformedVarint
+        );
+        free(buf);
+
+        for (uint8_t n = 1; n <= 3; ++n) {
+            uint8_t trunc[4] = { 0x80, 0x80, 0x80, 0x80 };
+            buf = heap_copy(trunc, n);
+            assert(
+                mqtt_decode_remaining_len(buf, n, 0, &dlen, &dcons) == MqttError_NeedMore
+            );
+            free(buf);
+        }
+    }
+
+    /* Encoder buffer-too-small gates */
+    {
+        uint8_t enc[4] = { 0 };
+        uint8_t written = 0;
+        assert(mqtt_encode_remaining_len(0u, enc, 0, &written) == MqttError_BufferTooSmall);
+        assert(mqtt_encode_remaining_len(128u, enc, 1, &written) == MqttError_BufferTooSmall);
+        assert(
+            mqtt_encode_remaining_len(16384u, enc, 2, &written) == MqttError_BufferTooSmall
+        );
+        assert(mqtt_encode_remaining_len(127u, enc, 1, &written) == MqttError_Ok);
+        assert(written == 1 && enc[0] == 127);
+    }
+
+    /* Exact-size truncated PREFIX corpus of a valid PUBLISH frame: ASan catches
+       any read past the logical buffer length */
+    for (size_t plen = 0; plen <= sizeof(valid_pub); ++plen) {
+        uint8_t *exact = (uint8_t *)malloc(plen == 0 ? 1 : plen);
+        assert(exact != NULL);
+        if (plen > 0) {
+            memcpy(exact, valid_pub, plen);
+        }
+        MqttFixedHeader fh = mqtt_parse_fixed_header(exact, plen);
+        MqttPublishView pv = mqtt_parse_publish(exact, plen);
+        assert((unsigned)fh.err <= (unsigned)MqttError_InvalidPacketId);
+        assert((unsigned)pv.err <= (unsigned)MqttError_InvalidPacketId);
+        if (plen == sizeof(valid_pub)) {
+            assert(fh.err == MqttError_Ok && pv.err == MqttError_Ok);
+        }
+        free(exact);
+    }
+
+    /* Handcrafted malformed PUBLISH frames */
+    {
+        const uint8_t p_rem0[] = { 0x30, 0x00 };
+        buf = heap_copy(p_rem0, sizeof(p_rem0));
+        assert(mqtt_parse_publish(buf, sizeof(p_rem0)).err == MqttError_InvalidTopicLen);
+        free(buf);
+
+        const uint8_t p_rem1[] = { 0x30, 0x01, 0x00 };
+        buf = heap_copy(p_rem1, sizeof(p_rem1));
+        assert(mqtt_parse_publish(buf, sizeof(p_rem1)).err == MqttError_InvalidTopicLen);
+        free(buf);
+
+        const uint8_t p_no_pid[] = { 0x32, 0x02, 0x00, 0x00 };
+        buf = heap_copy(p_no_pid, sizeof(p_no_pid));
+        assert(mqtt_parse_publish(buf, sizeof(p_no_pid)).err == MqttError_TruncatedPayload);
+        free(buf);
+
+        const uint8_t p_pid_trunc[] = { 0x32, 0x04, 0x00, 0x01, 'a', 0x12 };
+        buf = heap_copy(p_pid_trunc, sizeof(p_pid_trunc));
+        assert(
+            mqtt_parse_publish(buf, sizeof(p_pid_trunc)).err == MqttError_TruncatedPayload
+        );
+        free(buf);
+
+        const uint8_t p_huge_rem[] = { 0x30, 0xFF, 0xFF, 0xFF, 0x7F };
+        buf = heap_copy(p_huge_rem, sizeof(p_huge_rem));
+        assert(
+            mqtt_parse_fixed_header(buf, sizeof(p_huge_rem)).err == MqttError_TruncatedPayload
+        );
+        assert(
+            mqtt_parse_publish(buf, sizeof(p_huge_rem)).err == MqttError_TruncatedPayload
+        );
+        free(buf);
+
+        const uint8_t p_sub[] = { 0x82, 0x00 };
+        buf = heap_copy(p_sub, sizeof(p_sub));
+        assert(mqtt_parse_publish(buf, sizeof(p_sub)).err == MqttError_InvalidPacketType);
+        free(buf);
+
+        const uint8_t p_conn[] = { 0x10, 0x00 };
+        buf = heap_copy(p_conn, sizeof(p_conn));
+        assert(mqtt_parse_publish(buf, sizeof(p_conn)).err == MqttError_InvalidPacketType);
+        free(buf);
+    }
+
+    /* Bit-flip mutation corpus of a valid PUBLISH frame */
+    for (size_t idx = 0; idx < sizeof(valid_pub); ++idx) {
+        for (int bit = 0; bit < 8; ++bit) {
+            uint8_t *mut = heap_copy(valid_pub, sizeof(valid_pub));
+            mut[idx] ^= (uint8_t)(1U << bit);
+            MqttFixedHeader fh = mqtt_parse_fixed_header(mut, sizeof(valid_pub));
+            MqttPublishView pv = mqtt_parse_publish(mut, sizeof(valid_pub));
+            assert((unsigned)fh.err <= (unsigned)MqttError_InvalidPacketId);
+            assert((unsigned)pv.err <= (unsigned)MqttError_InvalidPacketId);
+            free(mut);
+        }
+    }
+
+    /* Seeded malformed-frame fuzz corpus over exact-sized heap buffers */
+    {
+        uint32_t rng = 0xC0FFEE03U;
+        for (int iter = 0; iter < 1500; ++iter) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            size_t flen = (size_t)(rng % 48U);
+            uint8_t *fzbuf = (uint8_t *)malloc(flen == 0 ? 1 : flen);
+            assert(fzbuf != NULL);
+            for (size_t i = 0; i < flen; ++i) {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                fzbuf[i] = (uint8_t)(rng & 0xFFU);
+            }
+            MqttFixedHeader fh = mqtt_parse_fixed_header(fzbuf, flen);
+            MqttPublishView pv = mqtt_parse_publish(fzbuf, flen);
+            assert((unsigned)fh.err <= (unsigned)MqttError_InvalidPacketId);
+            assert((unsigned)pv.err <= (unsigned)MqttError_InvalidPacketId);
+            free(fzbuf);
+        }
+    }
+
     printf("[fmx_mqtt] PASS: 9 varint roundtrips + QoS=1/AUTH + 14 adversarial PoCs\n");
     return 0;
 }

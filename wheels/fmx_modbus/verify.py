@@ -114,6 +114,175 @@ int main(void) {
     r = modbus_parse_rtu(max_slave, sizeof(max_slave));
     assert(r.err == ModbusError_Ok && r.slave_id == 247);
 
+    /* 10. Malformed-frame corpus for RTU and MBAP TCP */
+    {
+        uint8_t tiny[4] = { 0, 0, 0, 0 };
+        for (size_t len = 0; len < 4; ++len) {
+            assert(modbus_parse_rtu(tiny, len).err == ModbusError_FrameTooShort);
+        }
+        uint8_t big[257];
+        memset(big, 0, sizeof(big));
+        assert(modbus_parse_rtu(big, sizeof(big)).err == ModbusError_FrameTooLong);
+        for (size_t len = 0; len < 8; ++len) {
+            assert(modbus_parse_tcp_header(big, len).err == ModbusError_FrameTooShort);
+        }
+    }
+
+    /* CRC byte-order swap on an otherwise valid frame */
+    {
+        uint8_t swapped[8] = { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0, 0 };
+        append_crc(swapped, 6);
+        uint8_t tmp = swapped[6];
+        swapped[6] = swapped[7];
+        swapped[7] = tmp;
+        assert(modbus_parse_rtu(swapped, sizeof(swapped)).err == ModbusError_CrcMismatch);
+    }
+
+    /* Exception frames with wrong lengths (4 / 6 bytes) */
+    {
+        uint8_t exc4[4] = { 0x01, 0x83, 0x02, 0 };
+        append_crc(exc4, 2);
+        assert(modbus_parse_rtu(exc4, sizeof(exc4)).err == ModbusError_LengthMismatch);
+
+        uint8_t exc6[6] = { 0x01, 0x83, 0x02, 0x00, 0, 0 };
+        append_crc(exc6, 4);
+        assert(modbus_parse_rtu(exc6, sizeof(exc6)).err == ModbusError_LengthMismatch);
+
+        uint8_t exc_max[5] = { 0xFF, 0x83, 0x02, 0, 0 };
+        append_crc(exc_max, 3);
+        assert(modbus_parse_rtu(exc_max, sizeof(exc_max)).err == ModbusError_InvalidSlaveId);
+    }
+
+    /* FC03/FC04 length and quantity boundaries */
+    {
+        uint8_t fc3_short[7] = { 0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0 };
+        append_crc(fc3_short, 5);
+        assert(modbus_parse_rtu(fc3_short, sizeof(fc3_short)).err == ModbusError_LengthMismatch);
+
+        uint8_t fc4_long[9] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0, 0 };
+        append_crc(fc4_long, 7);
+        assert(modbus_parse_rtu(fc4_long, sizeof(fc4_long)).err == ModbusError_LengthMismatch);
+
+        uint8_t qty0[8] = { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0, 0 };
+        append_crc(qty0, 6);
+        assert(modbus_parse_rtu(qty0, sizeof(qty0)).err == ModbusError_InvalidQuantity);
+
+        uint8_t qty126[8] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0x7E, 0, 0 };
+        append_crc(qty126, 6);
+        assert(modbus_parse_rtu(qty126, sizeof(qty126)).err == ModbusError_InvalidQuantity);
+
+        uint8_t qty125[8] = { 0x01, 0x03, 0x7F, 0xFF, 0x00, 0x7D, 0, 0 };
+        append_crc(qty125, 6);
+        r = modbus_parse_rtu(qty125, sizeof(qty125));
+        assert(r.err == ModbusError_Ok && r.quantity == 125);
+
+        uint8_t overflow125[8] = { 0x01, 0x03, 0xFF, 0x83, 0x00, 0x7D, 0, 0 };
+        append_crc(overflow125, 6);
+        assert(
+            modbus_parse_rtu(overflow125, sizeof(overflow125)).err ==
+            ModbusError_RegisterOverflow
+        );
+    }
+
+    /* FC16 short frame / quantity / byte-count / length-check corpus */
+    {
+        uint8_t fc16_short[8] = { 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 0 };
+        append_crc(fc16_short, 6);
+        assert(modbus_parse_rtu(fc16_short, sizeof(fc16_short)).err == ModbusError_FrameTooShort);
+
+        uint8_t fc16_qty0[9] = { 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0 };
+        append_crc(fc16_qty0, 7);
+        assert(modbus_parse_rtu(fc16_qty0, sizeof(fc16_qty0)).err == ModbusError_InvalidQuantity);
+
+        uint8_t fc16_qty124[9] = { 0x01, 0x10, 0x00, 0x00, 0x00, 0x7C, 0xF8, 0, 0 };
+        append_crc(fc16_qty124, 7);
+        assert(
+            modbus_parse_rtu(fc16_qty124, sizeof(fc16_qty124)).err ==
+            ModbusError_InvalidQuantity
+        );
+
+        uint8_t fc16_badbc[10] = { 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x01, 0xAA, 0, 0 };
+        append_crc(fc16_badbc, 8);
+        assert(
+            modbus_parse_rtu(fc16_badbc, sizeof(fc16_badbc)).err ==
+            ModbusError_ByteCountMismatch
+        );
+
+        uint8_t fc16_len[12] = { 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 1, 2, 3, 0, 0 };
+        append_crc(fc16_len, 10);
+        assert(modbus_parse_rtu(fc16_len, sizeof(fc16_len)).err == ModbusError_LengthMismatch);
+
+        uint8_t fc16_ovf[11] = { 0x01, 0x10, 0xFF, 0xFF, 0x00, 0x01, 0x02, 0x12, 0x34, 0, 0 };
+        append_crc(fc16_ovf, 9);
+        assert(modbus_parse_rtu(fc16_ovf, sizeof(fc16_ovf)).err == ModbusError_RegisterOverflow);
+    }
+
+    /* Unsupported (valid-CRC) function codes are rejected */
+    {
+        const uint8_t fcs[3] = { 0x05, 0x06, 0x2B };
+        for (size_t i = 0; i < sizeof(fcs) / sizeof(fcs[0]); ++i) {
+            uint8_t unsup[8] = { 0x01, fcs[i], 0x00, 0x00, 0x00, 0x01, 0, 0 };
+            append_crc(unsup, 6);
+            assert(modbus_parse_rtu(unsup, sizeof(unsup)).err == ModbusError_InvalidFuncCode);
+        }
+    }
+
+    /* MBAP TCP length boundaries and trailing-byte tolerance */
+    {
+        const uint8_t mb_len0[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03 };
+        assert(modbus_parse_tcp_header(mb_len0, sizeof(mb_len0)).err == ModbusError_LengthMismatch);
+
+        const uint8_t mb_len1[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x03 };
+        assert(modbus_parse_tcp_header(mb_len1, sizeof(mb_len1)).err == ModbusError_LengthMismatch);
+
+        const uint8_t mb_len255[8] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0x01, 0x03 };
+        assert(
+            modbus_parse_tcp_header(mb_len255, sizeof(mb_len255)).err ==
+            ModbusError_LengthMismatch
+        );
+
+        uint8_t mb_len254[260];
+        memset(mb_len254, 0, sizeof(mb_len254));
+        mb_len254[5] = 254;
+        mb_len254[6] = 0x01;
+        mb_len254[7] = 0x03;
+        th = modbus_parse_tcp_header(mb_len254, sizeof(mb_len254));
+        assert(th.err == ModbusError_Ok && th.pdu_len == 253);
+
+        assert(modbus_parse_tcp_header(mb_len254, 259).err == ModbusError_FrameTooShort);
+
+        const uint8_t tcp_extra[16] = {
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03,
+            0x00, 0x00, 0x00, 0x02, 0, 0, 0, 0
+        };
+        assert(modbus_parse_tcp_header(tcp_extra, sizeof(tcp_extra)).err == ModbusError_Ok);
+    }
+
+    /* Seeded malformed-frame fuzz corpus: sanitizers must observe zero OOB/UB */
+    {
+        uint32_t rng = 0xC0FFEE02U;
+        uint8_t fzbuf[300];
+        for (int iter = 0; iter < 2000; ++iter) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            size_t flen = (size_t)(rng % 290U);
+            for (size_t i = 0; i < flen; ++i) {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                fzbuf[i] = (uint8_t)(rng & 0xFFU);
+            }
+            if (flen >= 6 && (iter & 1) == 0) {
+                append_crc(fzbuf, (uint16_t)(flen - 2));
+            }
+            ModbusRtuFrame rf = modbus_parse_rtu(fzbuf, flen);
+            assert((unsigned)rf.err <= (unsigned)ModbusError_InvalidSlaveId);
+            ModbusTcpHeader tf = modbus_parse_tcp_header(fzbuf, flen);
+            assert((unsigned)tf.err <= (unsigned)ModbusError_InvalidSlaveId);
+        }
+    }
+
     printf(
         "[fmx_modbus] PASS: RTU CRC-16 + FC03/FC10/Exception + MBAP TCP "
         "+ reserved FC/slave gates\n"

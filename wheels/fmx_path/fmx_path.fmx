@@ -161,6 +161,11 @@ export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
     if has_nul(src) {
         return PATH_ERR_NUL;
     }
+    if src.len > 0 && src[0] == 47 {
+        out_span.start = 0;
+        out_span.len = 0;
+        return PATH_ERR_ABSOLUTE;
+    }
     let end: usize = trim_trailing_slashes(src);
     if end == 0 {
         out_span.start = 0;
