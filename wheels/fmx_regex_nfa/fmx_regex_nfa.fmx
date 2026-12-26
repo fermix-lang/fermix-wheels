@@ -70,7 +70,7 @@ fn rx_new_state(inout n: RegexNfa, k: u8) -> i32 {
     n.ch[ui] = 0;
     n.out1[ui] = -1;
     n.out2[ui] = -1;
-    n.count = n.count + 1;
+    n.count += 1;
     return idx;
 }
 
@@ -87,7 +87,7 @@ fn rx_patch_list(inout n: RegexNfa, head: i32, target: i32) {
             n.out2[s] = target;
         }
         e = nx;
-        guard = guard + 1;
+        guard += 1;
     }
 }
 
@@ -102,7 +102,7 @@ fn rx_push_primary(inout n: RegexNfa, inout st: RxStack, s: i32) -> RegexErr {
     st.fs[fi] = s;
     st.fph[fi] = edge;
     st.fpt[fi] = edge;
-    st.fn = st.fn + 1;
+    st.fn += 1;
     return RegexErr.Ok;
 }
 
@@ -118,7 +118,7 @@ fn rx_apply_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
         st.fs[li] = st.fs[li];
         st.fph[li] = st.fph[ri];
         st.fpt[li] = st.fpt[ri];
-        st.fn = st.fn - 1;
+        st.fn -= 1;
         return RegexErr.Ok;
     }
     if op == OP_ALT {
@@ -143,7 +143,7 @@ fn rx_apply_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
         st.fs[li] = sp;
         st.fph[li] = head;
         st.fpt[li] = tail;
-        st.fn = st.fn - 1;
+        st.fn -= 1;
         return RegexErr.Ok;
     }
     return RegexErr.UnexpectedToken;
@@ -167,7 +167,7 @@ fn rx_push_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
         if ptop < pnew {
             break;
         }
-        st.on = st.on - 1;
+        st.on -= 1;
         let rc: RegexErr = rx_apply_op(inout n, inout st, top);
         if rc != RegexErr.Ok {
             return rc;
@@ -177,7 +177,7 @@ fn rx_push_op(inout n: RegexNfa, inout st: RxStack, op: u8) -> RegexErr {
         return RegexErr.PatternTooDeep;
     }
     st.op[st.on as usize] = op;
-    st.on = st.on + 1;
+    st.on += 1;
     return RegexErr.Ok;
 }
 
@@ -199,7 +199,7 @@ fn rx_hex_val(b: u8) -> i32 {
 fn rx_set_bit(inout n: RegexNfa, s: i32, b: u8) {
     let base: usize = (s as usize) * 32 + ((b >> 3) as usize);
     let mask: u8 = (1 as u8) << ((b & 7) as u8);
-    n.bits[base] = n.bits[base] | mask;
+    n.bits[base] |= mask;
 }
 
 @no_recursion
@@ -208,17 +208,15 @@ fn rx_clear_class(inout n: RegexNfa, s: i32) {
     var i: usize = 0;
     while i < 32 {
         n.bits[base + i] = 0;
-        i = i + 1;
+        i += 1;
     }
 }
 
 @no_recursion
 fn rx_invert_class(inout n: RegexNfa, s: i32) {
     let base: usize = (s as usize) * 32;
-    var i: usize = 0;
-    while i < 32 {
-        n.bits[base + i] = n.bits[base + i] ^ 255;
-        i = i + 1;
+    for i in 0..32 {
+        n.bits[base + i] ^= 255;
     }
 }
 
@@ -233,23 +231,23 @@ fn rx_make_shorthand(inout n: RegexNfa, inout st: RxStack, code: u8) -> RegexErr
         var v: u8 = 48;
         while v <= 57 {
             rx_set_bit(inout n, s, v);
-            v = v + 1;
+            v += 1;
         }
     } else if code == 119 {
         var v: u8 = 48;
         while v <= 57 {
             rx_set_bit(inout n, s, v);
-            v = v + 1;
+            v += 1;
         }
         v = 65;
         while v <= 90 {
             rx_set_bit(inout n, s, v);
-            v = v + 1;
+            v += 1;
         }
         v = 97;
         while v <= 122 {
             rx_set_bit(inout n, s, v);
-            v = v + 1;
+            v += 1;
         }
         rx_set_bit(inout n, s, 95);
     } else {
@@ -267,10 +265,8 @@ fn rx_make_shorthand(inout n: RegexNfa, inout st: RxStack, code: u8) -> RegexErr
 export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
     n.start = -1;
     n.count = 0;
-    var ci: usize = 0;
-    while ci < 512 {
+    for ci in 0..512 {
         n.patch_next[ci] = -1;
-        ci = ci + 1;
     }
     var st: RxStack = @zeroed();
     st.fn = 0;
@@ -285,7 +281,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 124 {
             // '|'
-            pos = pos + 1;
+            pos += 1;
             let rc: RegexErr = rx_push_op(inout n, inout st, OP_ALT);
             if rc != RegexErr.Ok {
                 return rc;
@@ -297,9 +293,9 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 41 {
             // ')'
-            pos = pos + 1;
+            pos += 1;
             while st.on > 0 && st.op[(st.on - 1) as usize] != OP_LPAREN {
-                st.on = st.on - 1;
+                st.on -= 1;
                 let top_op: u8 = st.op[st.on as usize];
                 let rc: RegexErr = rx_apply_op(inout n, inout st, top_op);
                 if rc != RegexErr.Ok {
@@ -310,7 +306,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                 return RegexErr.UnbalancedParen;
             }
             let mbase: i32 = st.mbase[(st.on - 1) as usize];
-            st.on = st.on - 1;
+            st.on -= 1;
             if st.fn == mbase {
                 let es: i32 = rx_new_state(inout n, K_JMP);
                 if es < 0 {
@@ -328,7 +324,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 42 || b == 43 || b == 63 {
             // '*', '+', '?'
-            pos = pos + 1;
+            pos += 1;
             if !can_quant || st.fn <= 0 {
                 return RegexErr.UnexpectedToken;
             }
@@ -375,7 +371,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 40 {
             // '('
-            pos = pos + 1;
+            pos += 1;
             if prev_atom {
                 let crc: RegexErr = rx_push_op(inout n, inout st, OP_CONCAT);
                 if crc != RegexErr.Ok {
@@ -387,7 +383,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
             }
             st.op[st.on as usize] = OP_LPAREN;
             st.mbase[st.on as usize] = st.fn;
-            st.on = st.on + 1;
+            st.on += 1;
             prev_atom = false;
             can_quant = false;
             continue;
@@ -403,7 +399,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 46 {
             // '.'
-            pos = pos + 1;
+            pos += 1;
             let s: i32 = rx_new_state(inout n, K_ANY);
             if s < 0 {
                 return RegexErr.TooManyStates;
@@ -419,7 +415,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 94 {
             // '^'
-            pos = pos + 1;
+            pos += 1;
             let s: i32 = rx_new_state(inout n, K_BOL);
             if s < 0 {
                 return RegexErr.TooManyStates;
@@ -435,7 +431,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 36 {
             // '$'
-            pos = pos + 1;
+            pos += 1;
             let s: i32 = rx_new_state(inout n, K_EOL);
             if s < 0 {
                 return RegexErr.TooManyStates;
@@ -451,12 +447,12 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 92 {
             // '\'
-            pos = pos + 1;
+            pos += 1;
             if pos >= pattern.len {
                 return RegexErr.InvalidEscape;
             }
             let e: u8 = pattern[pos];
-            pos = pos + 1;
+            pos += 1;
             if e == 100 || e == 119 || e == 115 {
                 let rc: RegexErr = rx_make_shorthand(inout n, inout st, e);
                 if rc != RegexErr.Ok {
@@ -483,7 +479,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                     return RegexErr.InvalidEscape;
                 }
                 chv = (h1 * 16 + h2) as u8;
-                pos = pos + 2;
+                pos += 2;
             }
             let s: i32 = rx_new_state(inout n, K_CHAR);
             if s < 0 {
@@ -501,7 +497,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 
         if b == 91 {
             // '['
-            pos = pos + 1;
+            pos += 1;
             let s: i32 = rx_new_state(inout n, K_CLASS);
             if s < 0 {
                 return RegexErr.TooManyStates;
@@ -510,7 +506,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
             var neg: bool = false;
             if pos < pattern.len && pattern[pos] == 94 {
                 neg = true;
-                pos = pos + 1;
+                pos += 1;
             }
             var items: u32 = 0;
             var first: bool = true;
@@ -521,7 +517,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                     if first {
                         return RegexErr.InvalidClass;
                     }
-                    pos = pos + 1;
+                    pos += 1;
                     closed = true;
                     break;
                 }
@@ -529,34 +525,34 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                 var c1: i32 = -1;
                 var shorthand: bool = false;
                 if cb == 92 {
-                    pos = pos + 1;
+                    pos += 1;
                     if pos >= pattern.len {
                         return RegexErr.InvalidEscape;
                     }
                     let e: u8 = pattern[pos];
-                    pos = pos + 1;
+                    pos += 1;
                     if e == 100 || e == 119 || e == 115 {
                         if e == 100 {
                             var v: u8 = 48;
                             while v <= 57 {
                                 rx_set_bit(inout n, s, v);
-                                v = v + 1;
+                                v += 1;
                             }
                         } else if e == 119 {
                             var v: u8 = 48;
                             while v <= 57 {
                                 rx_set_bit(inout n, s, v);
-                                v = v + 1;
+                                v += 1;
                             }
                             v = 65;
                             while v <= 90 {
                                 rx_set_bit(inout n, s, v);
-                                v = v + 1;
+                                v += 1;
                             }
                             v = 97;
                             while v <= 122 {
                                 rx_set_bit(inout n, s, v);
-                                v = v + 1;
+                                v += 1;
                             }
                             rx_set_bit(inout n, s, 95);
                         } else {
@@ -582,16 +578,16 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                             return RegexErr.InvalidEscape;
                         }
                         c1 = h1 * 16 + h2;
-                        pos = pos + 2;
+                        pos += 2;
                     } else {
                         c1 = e as i32;
                     }
                 } else {
                     c1 = cb as i32;
-                    pos = pos + 1;
+                    pos += 1;
                 }
                 if shorthand {
-                    items = items + 1;
+                    items += 1;
                     continue;
                 }
                 if c1 < 0 {
@@ -599,16 +595,16 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                 }
                 // Range check: c1 '-' c2 when '-' is not the final ']'
                 if pos + 1 < pattern.len && pattern[pos] == 45 && pattern[pos + 1] != 93 {
-                    pos = pos + 1;
+                    pos += 1;
                     var c2: i32 = -1;
                     let rb: u8 = pattern[pos];
                     if rb == 92 {
-                        pos = pos + 1;
+                        pos += 1;
                         if pos >= pattern.len {
                             return RegexErr.InvalidEscape;
                         }
                         let e2: u8 = pattern[pos];
-                        pos = pos + 1;
+                        pos += 1;
                         if e2 == 110 {
                             c2 = 10;
                         } else if e2 == 114 {
@@ -625,7 +621,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                                 return RegexErr.InvalidEscape;
                             }
                             c2 = h1 * 16 + h2;
-                            pos = pos + 2;
+                            pos += 2;
                         } else if e2 == 100 || e2 == 119 || e2 == 115 {
                             return RegexErr.InvalidRange;
                         } else {
@@ -633,7 +629,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                         }
                     } else {
                         c2 = rb as i32;
-                        pos = pos + 1;
+                        pos += 1;
                     }
                     if c2 < 0 {
                         return RegexErr.InvalidRange;
@@ -644,12 +640,12 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
                     var vv: i32 = c1;
                     while vv <= c2 {
                         rx_set_bit(inout n, s, vv as u8);
-                        vv = vv + 1;
+                        vv += 1;
                     }
-                    items = items + 1;
+                    items += 1;
                 } else {
                     rx_set_bit(inout n, s, c1 as u8);
-                    items = items + 1;
+                    items += 1;
                 }
             }
             if !closed || items == 0 {
@@ -668,7 +664,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
         }
 
         // Ordinary literal byte
-        pos = pos + 1;
+        pos += 1;
         let s: i32 = rx_new_state(inout n, K_CHAR);
         if s < 0 {
             return RegexErr.TooManyStates;
@@ -687,7 +683,7 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
         if top == OP_LPAREN {
             return RegexErr.UnbalancedParen;
         }
-        st.on = st.on - 1;
+        st.on -= 1;
         let rc: RegexErr = rx_apply_op(inout n, inout st, top);
         if rc != RegexErr.Ok {
             return rc;
@@ -720,7 +716,7 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
     stack[0] = start_state;
     sp = 1;
     while sp > 0 {
-        sp = sp - 1;
+        sp -= 1;
         let s: i32 = stack[sp];
         if s < 0 || s >= n.count {
             continue;
@@ -736,18 +732,18 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
             let o2: i32 = n.out2[si];
             if o1 >= 0 && sp < 256 {
                 stack[sp] = o1;
-                sp = sp + 1;
+                sp += 1;
             }
             if o2 >= 0 && sp < 256 {
                 stack[sp] = o2;
-                sp = sp + 1;
+                sp += 1;
             }
         } else if k == K_JMP {
             set[si] = 2;
             let o1: i32 = n.out1[si];
             if o1 >= 0 && sp < 256 {
                 stack[sp] = o1;
-                sp = sp + 1;
+                sp += 1;
             }
         } else if k == K_BOL {
             set[si] = 2;
@@ -755,7 +751,7 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
                 let o1: i32 = n.out1[si];
                 if o1 >= 0 && sp < 256 {
                     stack[sp] = o1;
-                    sp = sp + 1;
+                    sp += 1;
                 }
             }
         } else if k == K_EOL {
@@ -764,7 +760,7 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
                 let o1: i32 = n.out1[si];
                 if o1 >= 0 && sp < 256 {
                     stack[sp] = o1;
-                    sp = sp + 1;
+                    sp += 1;
                 }
             }
         } else {
@@ -775,12 +771,10 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
 
 @no_recursion
 fn rx_has_match(n: RegexNfa, set: [u8; 256]) -> bool {
-    var i: usize = 0;
-    while i < n.count as usize {
+    for i in 0..(n.count as usize) {
         if set[i] == 1 && n.kind[i] == K_MATCH {
             return true;
         }
-        i = i + 1;
     }
     return false;
 }
@@ -810,13 +804,12 @@ fn rx_run(inout n: RegexNfa, input: [u8], full: bool) -> u8 {
         var i: usize = 0;
         while i < 256 {
             nxt[i] = 0;
-            i = i + 1;
+            i += 1;
         }
         let b: u8 = input[pos];
         let bit_idx: usize = (b >> 3) as usize;
         let bit_mask: u8 = (1 as u8) << ((b & 7) as u8);
-        i = 0;
-        while i < n.count as usize {
+        for i in 0..(n.count as usize) {
             if cur[i] == 1 {
                 let k: u8 = n.kind[i];
                 var go: bool = false;
@@ -838,29 +831,22 @@ fn rx_run(inout n: RegexNfa, input: [u8], full: bool) -> u8 {
                     }
                 }
             }
-            i = i + 1;
         }
         if !full {
             rx_closure(n, inout nxt, start0, pos + 1, input.len);
         }
-        var j: usize = 0;
-        while j < 256 {
+        for j in 0..256 {
             cur[j] = nxt[j];
-            j = j + 1;
         }
-        pos = pos + 1;
+        pos += 1;
     }
 }
 
 @no_recursion
-export "C" fn regex_search(inout n: RegexNfa, input: [u8]) -> u8 {
-    return rx_run(inout n, input, false);
-}
+export "C" fn regex_search(inout n: RegexNfa, input: [u8]) -> u8 => rx_run(inout n, input, false);
 
 @no_recursion
-export "C" fn regex_fullmatch(inout n: RegexNfa, input: [u8]) -> u8 {
-    return rx_run(inout n, input, true);
-}
+export "C" fn regex_fullmatch(inout n: RegexNfa, input: [u8]) -> u8 => rx_run(inout n, input, true);
 
 @no_recursion
 export "C" fn regex_state_count(inout n: RegexNfa) -> u32 {

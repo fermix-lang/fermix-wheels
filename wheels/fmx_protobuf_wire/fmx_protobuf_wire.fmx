@@ -46,9 +46,7 @@ pub frozen struct PbMessageSummary {
 }
 
 @flatten
-fn pb_wire_supported(wt: u8) -> bool {
-    return wt == WIRE_VARINT || wt == WIRE_FIXED64 || wt == WIRE_LEN || wt == WIRE_FIXED32;
-}
+fn pb_wire_supported(wt: u8) -> bool => wt == WIRE_VARINT || wt == WIRE_FIXED64 || wt == WIRE_LEN || wt == WIRE_FIXED32;
 
 @no_recursion
 export "C" fn pb_zigzag_encode_i64(n: i64) -> u64 {
@@ -106,16 +104,16 @@ export "C" fn pb_varint_decode(buf: [u8], offset: u32) -> PbVarint {
             }
         }
         let payload: u64 = (b & 0x7F) as u64;
-        acc = acc | (payload << shift);
-        pos = pos + 1;
+        acc |= (payload << shift);
+        pos += 1;
         if cont == 0 {
             out.value = acc;
             out.len = pos - offset;
             out.err = PbErr.Ok;
             return out;
         }
-        shift = shift + 7;
-        idx = idx + 1;
+        shift += 7;
+        idx += 1;
     }
 
     out.err = PbErr.OverlongVarint;
@@ -127,7 +125,6 @@ export "C" fn pb_varint_encode_u64(inout out: [u8], val: u64) -> u32 ! PbErr {
     let total: u32 = out.len as u32;
     var v: u64 = val;
     var pos: u32 = 0;
-    var idx: u32 = 0;
     loop(max = 10) {
         if pos >= total {
             fail PbErr.Truncated;
@@ -135,11 +132,10 @@ export "C" fn pb_varint_encode_u64(inout out: [u8], val: u64) -> u32 ! PbErr {
         if v >= (128 as u64) {
             out[pos] = ((v & (0x7F as u64)) | (0x80 as u64)) as u8;
             v = v >> (7 as u64);
-            pos = pos + 1;
-            idx = idx + 1;
+            pos += 1;
         } else {
             out[pos] = (v & (0x7F as u64)) as u8;
-            pos = pos + 1;
+            pos += 1;
             return pos;
         }
     }
@@ -152,7 +148,7 @@ export "C" fn pb_encoded_len_u64(val: u64) -> u32 {
     var n: u32 = 1;
     while v >= (128 as u64) {
         v = v >> (7 as u64);
-        n = n + 1;
+        n += 1;
     }
     return n;
 }
@@ -222,7 +218,7 @@ export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
             sum.err = tag.err;
             return sum;
         }
-        pos = pos + tag.len;
+        pos += tag.len;
 
         let wt: u8 = tag.wire_type;
         if wt == WIRE_VARINT {
@@ -234,7 +230,7 @@ export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
                 sum.err = v.err;
                 return sum;
             }
-            pos = pos + v.len;
+            pos += v.len;
         } else if wt == WIRE_FIXED64 {
             if total - pos < 8 {
                 sum.fields = fields;
@@ -243,7 +239,7 @@ export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
                 sum.err = PbErr.Truncated;
                 return sum;
             }
-            pos = pos + 8;
+            pos += 8;
         } else if wt == WIRE_FIXED32 {
             if total - pos < 4 {
                 sum.fields = fields;
@@ -252,7 +248,7 @@ export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
                 sum.err = PbErr.Truncated;
                 return sum;
             }
-            pos = pos + 4;
+            pos += 4;
         } else {
             // Length-delimited: Varint length + payload bounds.
             let lv: PbVarint = pb_varint_decode(buf, pos);
@@ -275,7 +271,7 @@ export "C" fn pb_validate_message(buf: [u8]) -> PbMessageSummary {
             pos = after_len + (lv.value as u32);
         }
 
-        fields = fields + 1;
+        fields += 1;
         if tag.field_num > max_field {
             max_field = tag.field_num;
         }
