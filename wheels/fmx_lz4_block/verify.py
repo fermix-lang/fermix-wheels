@@ -76,6 +76,11 @@ int main(void) {
     assert(lz4_compress_bound(-1) == -1);
     assert(lz4_compress_bound(0) == 0);
     assert(lz4_compress_bound(65536) == 65536 + 257 + 16);
+    assert(lz4_compress_bound(2113929216LL) == 2113929216LL + (2113929216LL / 255) + 16);
+    assert(lz4_compress_bound(2113929217LL) == -1);
+    /* Oversized input is rejected before src is dereferenced (hash offset u32 guard) */
+    uint8_t dummy_dst[1] = {0};
+    assert(lz4_compress_default(dummy, (size_t)2113929217LL, dummy_dst, sizeof(dummy_dst)) == -1);
 
     verify_roundtrip(dummy, 0, 0.0);
     const size_t boundary_lens[] = {

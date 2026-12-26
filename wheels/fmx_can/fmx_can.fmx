@@ -11,6 +11,7 @@ pub enum CanError {
     BufferTooSmall,
     PayloadTooLong,
     CrcMismatch,
+    MalformedHeader,
 }
 
 @bitfield(u32)
@@ -204,9 +205,18 @@ export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader {
     }
 
     let fl: u8 = wire[4];
+    if (fl & 0xF8) != 0 || wire[6] != 0 || wire[7] != 0 {
+        hdr.err = CanError.MalformedHeader;
+        return hdr;
+    }
     let fdf: u8 = @bf_get.[u8](fl, 0, 1);
     let brs: u8 = @bf_get.[u8](fl, 1, 1);
     let esi: u8 = @bf_get.[u8](fl, 2, 1);
+    // ISO 11898-1: BRS/ESI are CAN-FD only, and RTR is illegal in CAN-FD (RRS dominant).
+    if (fdf == 0 && (brs != 0 || esi != 0)) || (fdf != 0 && rtr != 0) {
+        hdr.err = CanError.MalformedHeader;
+        return hdr;
+    }
     let dlc: u8 = wire[5];
     if dlc > 15 || (fdf == 0 && dlc > 8) {
         hdr.err = CanError.InvalidDlc;

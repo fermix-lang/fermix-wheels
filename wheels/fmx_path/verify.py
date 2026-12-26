@@ -76,7 +76,24 @@ int main(void) {
     assert(path_basename(nul_p, 5, &sp) == -1);
     assert(path_ext(nul_p, 5, &sp) == -1);
 
-    printf("[fmx_path] PASS: normalize + dirname/basename/ext + traversal/NUL");
+    // Absolute paths are rejected by dirname (capability-scoped relative contract)
+    sp.start = 123;
+    sp.len = 456;
+    const uint8_t *abs_dir = (const uint8_t *)"/foo";
+    assert(path_dirname(abs_dir, strlen((const char *)abs_dir), &sp) == -2);
+    assert(sp.start == 0 && sp.len == 0);
+    const uint8_t *root_dir = (const uint8_t *)"/";
+    assert(path_dirname(root_dir, strlen((const char *)root_dir), &sp) == -2);
+    assert(sp.start == 0 && sp.len == 0);
+
+    // Relative path without slash and empty input stay OK
+    const uint8_t *bare = (const uint8_t *)"file.fmx";
+    assert(path_dirname(bare, strlen((const char *)bare), &sp) == 0);
+    assert(sp.start == 0 && sp.len == 0);
+    assert(path_dirname(bare, 0, &sp) == 0);
+    assert(sp.start == 0 && sp.len == 0);
+
+    printf("[fmx_path] PASS: normalize + dirname/basename/ext + traversal/NUL/absolute");
     return 0;
 }
 """
