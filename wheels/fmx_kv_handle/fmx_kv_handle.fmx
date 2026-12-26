@@ -26,19 +26,13 @@ resilient struct KvStore {
 }
 
 @no_recursion
-export "C" fn kv_abi_magic() -> u32 {
-    return FMX1_MAGIC;
-}
+export "C" fn kv_abi_magic() -> u32 => FMX1_MAGIC;
 
 @no_recursion
-export "C" fn kv_handle_size() -> u64 {
-    return @sizeof.[KvStore]() as u64;
-}
+export "C" fn kv_handle_size() -> u64 => @sizeof.[KvStore]() as u64;
 
 @no_recursion
-export "C" fn kv_handle_align() -> u64 {
-    return 8;
-}
+export "C" fn kv_handle_align() -> u64 => 8;
 
 @no_recursion
 export "C" fn kv_init(inout st: KvStore) {
@@ -50,21 +44,17 @@ export "C" fn kv_init(inout st: KvStore) {
         st.keys[i] = 0;
         st.vals[i] = 0;
         st.states[i] = 0;
-        i = i + 1;
+        i += 1;
     }
     st.count = 0;
     st.generation = 1;
 }
 
 @no_recursion
-export "C" fn kv_len(inout st: KvStore) -> u32 {
-    return st.count;
-}
+export "C" fn kv_len(inout st: KvStore) -> u32 => st.count;
 
 @no_recursion
-export "C" fn kv_generation(inout st: KvStore) -> u32 {
-    return st.generation;
-}
+export "C" fn kv_generation(inout st: KvStore) -> u32 => st.generation;
 
 @no_recursion
 fn kv_hash_slot(key: u64) -> usize {
@@ -93,28 +83,28 @@ export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
             st.keys[dst] = key;
             st.vals[dst] = val;
             st.states[dst] = 1;
-            st.count = st.count + 1;
-            st.generation = st.generation + 1;
+            st.count += 1;
+            st.generation += 1;
             return st.count as i64;
         }
         if state == 1 && st.keys[slot] == key {
             st.vals[slot] = val;
-            st.generation = st.generation + 1;
+            st.generation += 1;
             return st.count as i64;
         }
         if state == 2 && first_tomb < 0 {
             first_tomb = slot as i64;
         }
         slot = (slot + 1) & KV_MASK;
-        probes = probes + 1;
+        probes += 1;
     }
     if first_tomb >= 0 {
         let dst2: usize = first_tomb as usize;
         st.keys[dst2] = key;
         st.vals[dst2] = val;
         st.states[dst2] = 1;
-        st.count = st.count + 1;
-        st.generation = st.generation + 1;
+        st.count += 1;
+        st.generation += 1;
         return st.count as i64;
     }
     fail KvErr.TableFull;
@@ -139,7 +129,7 @@ export "C" fn kv_get(inout st: KvStore, key: u64) -> i64 ! KvErr {
             return st.vals[slot];
         }
         slot = (slot + 1) & KV_MASK;
-        probes = probes + 1;
+        probes += 1;
     }
     fail KvErr.NotFound;
 }
@@ -161,12 +151,12 @@ export "C" fn kv_delete(inout st: KvStore, key: u64) -> i64 ! KvErr {
         }
         if state == 1 && st.keys[slot] == key {
             st.states[slot] = 2;
-            st.count = st.count - 1;
-            st.generation = st.generation + 1;
+            st.count -= 1;
+            st.generation += 1;
             return st.count as i64;
         }
         slot = (slot + 1) & KV_MASK;
-        probes = probes + 1;
+        probes += 1;
     }
     fail KvErr.NotFound;
 }
