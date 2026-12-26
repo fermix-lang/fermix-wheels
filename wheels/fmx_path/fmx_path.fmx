@@ -21,12 +21,10 @@ pub frozen struct PathSpan {
 
 @no_recursion
 fn has_nul(src: [u8]) -> bool {
-    var i: usize = 0;
-    while i < src.len {
+    for i in 0..src.len {
         if src[i] == 0 {
             return true;
         }
-        i = i + 1;
     }
     return false;
 }
@@ -43,25 +41,25 @@ export "C" fn path_has_traversal(src: [u8]) -> i64 {
     var i: usize = 0;
     while i < src.len {
         while i < src.len && src[i] == 47 {
-            i = i + 1;
+            i += 1;
         }
         if i >= src.len {
             break;
         }
         let seg_start: usize = i;
         while i < src.len && src[i] != 47 {
-            i = i + 1;
+            i += 1;
         }
         let seg_len: usize = i - seg_start;
         if seg_len == 1 && src[seg_start] == 46 {
             // "." leaves depth unchanged
         } else if seg_len == 2 && src[seg_start] == 46 && src[seg_start + 1] == 46 {
-            depth = depth - 1;
+            depth -= 1;
             if depth < 0 {
                 return 1;
             }
         } else {
-            depth = depth + 1;
+            depth += 1;
         }
     }
     return 0;
@@ -82,14 +80,14 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
     var i: usize = 0;
     while i < src.len {
         while i < src.len && src[i] == 47 {
-            i = i + 1;
+            i += 1;
         }
         if i >= src.len {
             break;
         }
         let seg_start: usize = i;
         while i < src.len && src[i] != 47 {
-            i = i + 1;
+            i += 1;
         }
         let seg_len: usize = i - seg_start;
         if seg_len == 1 && src[seg_start] == 46 {
@@ -99,7 +97,7 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
             if depth == 0 {
                 return PATH_ERR_TRAVERSAL;
             }
-            depth = depth - 1;
+            depth -= 1;
             continue;
         }
         if depth >= MAX_SEGMENTS {
@@ -107,7 +105,7 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
         }
         seg_starts[depth] = seg_start;
         seg_lens[depth] = seg_len;
-        depth = depth + 1;
+        depth += 1;
     }
 
     if depth == 0 {
@@ -122,31 +120,29 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
     var s: usize = 0;
     while s < depth {
         if s > 0 {
-            total = total + 1;
+            total += 1;
         }
-        total = total + seg_lens[s];
-        s = s + 1;
+        total += seg_lens[s];
+        s += 1;
     }
     if total > dst.len {
         return PATH_ERR_BUF_SMALL;
     }
 
     var out_pos: usize = 0;
-    s = 0;
-    while s < depth {
+    for s in 0..depth {
         if s > 0 {
             dst[out_pos] = 47;
-            out_pos = out_pos + 1;
+            out_pos += 1;
         }
         let st: usize = seg_starts[s];
         let ln: usize = seg_lens[s];
         var k: usize = 0;
         while k < ln {
             dst[out_pos] = src[st + k];
-            out_pos = out_pos + 1;
-            k = k + 1;
+            out_pos += 1;
+            k += 1;
         }
-        s = s + 1;
     }
     return out_pos as i64;
 }
@@ -155,7 +151,7 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
 fn trim_trailing_slashes(src: [u8]) -> usize {
     var end: usize = src.len;
     while end > 0 && src[end - 1] == 47 {
-        end = end - 1;
+        end -= 1;
     }
     return end;
 }
@@ -180,7 +176,7 @@ export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
     var found: bool = false;
     var i: usize = end;
     while i > 0 {
-        i = i - 1;
+        i -= 1;
         if src[i] == 47 {
             slash_pos = i;
             found = true;
@@ -194,7 +190,7 @@ export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
     }
     var dir_end: usize = slash_pos;
     while dir_end > 0 && src[dir_end - 1] == 47 {
-        dir_end = dir_end - 1;
+        dir_end -= 1;
     }
     out_span.start = 0;
     out_span.len = dir_end as u64;
@@ -214,7 +210,7 @@ export "C" fn path_basename(src: [u8], inout out_span: PathSpan) -> i64 {
     }
     var i: usize = end;
     while i > 0 {
-        i = i - 1;
+        i -= 1;
         if src[i] == 47 {
             out_span.start = (i + 1) as u64;
             out_span.len = (end - (i + 1)) as u64;
@@ -242,7 +238,7 @@ export "C" fn path_ext(src: [u8], inout out_span: PathSpan) -> i64 {
     }
     var i: usize = b_len;
     while i > 1 {
-        i = i - 1;
+        i -= 1;
         if src[b_start + i] == 46 {
             out_span.start = (b_start + i + 1) as u64;
             out_span.len = (b_len - (i + 1)) as u64;
