@@ -20,9 +20,7 @@ pub frozen struct StrSpan {
 }
 
 @no_recursion
-fn is_ascii_space(b: u8) -> bool {
-    return b == 32 || b == 9 || b == 10 || b == 13;
-}
+fn is_ascii_space(b: u8) -> bool => b == 32 || b == 9 || b == 10 || b == 13;
 
 @no_recursion
 fn hex_nibble(v: u8, upper: bool) -> u8 {
@@ -55,12 +53,10 @@ export "C" fn str_eq(a: [u8], b: [u8]) -> i64 {
     if a.len != b.len {
         return 0;
     }
-    var i: usize = 0;
-    while i < a.len {
+    for i in 0..a.len {
         if a[i] != b[i] {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
@@ -70,12 +66,10 @@ export "C" fn str_starts_with(haystack: [u8], prefix: [u8]) -> i64 {
     if prefix.len > haystack.len {
         return 0;
     }
-    var i: usize = 0;
-    while i < prefix.len {
+    for i in 0..prefix.len {
         if haystack[i] != prefix[i] {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
@@ -86,24 +80,20 @@ export "C" fn str_ends_with(haystack: [u8], suffix: [u8]) -> i64 {
         return 0;
     }
     let offset: usize = haystack.len - suffix.len;
-    var i: usize = 0;
-    while i < suffix.len {
+    for i in 0..suffix.len {
         if haystack[offset + i] != suffix[i] {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
 
 @no_recursion
 export "C" fn str_find_byte(haystack: [u8], needle: u8) -> i64 {
-    var i: usize = 0;
-    while i < haystack.len {
+    for i in 0..haystack.len {
         if haystack[i] == needle {
             return i as i64;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -126,12 +116,12 @@ export "C" fn str_find_sub(haystack: [u8], needle: [u8]) -> i64 {
                 matched = false;
                 break;
             }
-            j = j + 1;
+            j += 1;
         }
         if matched {
             return i as i64;
         }
-        i = i + 1;
+        i += 1;
     }
     return -1;
 }
@@ -144,13 +134,13 @@ export "C" fn str_trim_ascii(src: [u8], inout out_span: StrSpan) -> i64 {
         if !is_ascii_space(src[start]) {
             break;
         }
-        start = start + 1;
+        start += 1;
     }
     while end > start {
         if !is_ascii_space(src[end - 1]) {
             break;
         }
-        end = end - 1;
+        end -= 1;
     }
     out_span.start = start as u64;
     out_span.len = (end - start) as u64;
@@ -172,17 +162,15 @@ export "C" fn fmt_u64_dec(val: u64, inout dst: [u8]) -> i64 {
             }
             let digit: u64 = n % 10;
             tmp[count] = (48 + digit) as u8;
-            count = count + 1;
-            n = n / 10;
+            count += 1;
+            n /= 10;
         }
     }
     if count > dst.len {
         return STR_ERR_BUF_SMALL;
     }
-    var i: usize = 0;
-    while i < count {
+    for i in 0..count {
         dst[i] = tmp[count - 1 - i];
-        i = i + 1;
     }
     return count as i64;
 }
@@ -210,13 +198,13 @@ export "C" fn fmt_i64_dec(val: i64, inout dst: [u8]) -> i64 {
             }
             let digit: u64 = mag % 10;
             tmp[count] = (48 + digit) as u8;
-            count = count + 1;
-            mag = mag / 10;
+            count += 1;
+            mag /= 10;
         }
     }
     var total: usize = count;
     if neg {
-        total = total + 1;
+        total += 1;
     }
     if total > dst.len {
         return STR_ERR_BUF_SMALL;
@@ -226,10 +214,8 @@ export "C" fn fmt_i64_dec(val: i64, inout dst: [u8]) -> i64 {
         dst[0] = 45;
         pos = 1;
     }
-    var i: usize = 0;
-    while i < count {
+    for i in 0..count {
         dst[pos + i] = tmp[count - 1 - i];
-        i = i + 1;
     }
     return total as i64;
 }
@@ -249,8 +235,8 @@ export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8])
                 break;
             }
             tmp[count] = hex_nibble((n & 15) as u8, is_upper);
-            count = count + 1;
-            n = n >> 4;
+            count += 1;
+            n >>= 4;
         }
     }
     let width: usize = min_width as usize;
@@ -262,15 +248,11 @@ export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8])
         return STR_ERR_BUF_SMALL;
     }
     let pad: usize = total - count;
-    var i: usize = 0;
-    while i < pad {
+    for i in 0..pad {
         dst[i] = 48;
-        i = i + 1;
     }
-    var j: usize = 0;
-    while j < count {
+    for j in 0..count {
         dst[pad + j] = tmp[count - 1 - j];
-        j = j + 1;
     }
     return total as i64;
 }
@@ -281,8 +263,7 @@ export "C" fn parse_u64_dec(src: [u8], inout out_val: u64) -> i64 {
         return STR_ERR_EMPTY;
     }
     var acc: u64 = 0;
-    var i: usize = 0;
-    while i < src.len {
+    for i in 0..src.len {
         let b: u8 = src[i];
         if b < 48 || b > 57 {
             return STR_ERR_SYNTAX;
@@ -291,8 +272,8 @@ export "C" fn parse_u64_dec(src: [u8], inout out_val: u64) -> i64 {
         if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
             return STR_ERR_OVERFLOW;
         }
-        acc = acc * 10 + d;
-        i = i + 1;
+        acc *= 10;
+        acc += d;
     }
     out_val = acc;
     return STR_OK;
@@ -333,7 +314,7 @@ export "C" fn parse_i64_dec(src: [u8], inout out_val: i64) -> i64 {
             return STR_ERR_OVERFLOW;
         }
         acc = next;
-        idx = idx + 1;
+        idx += 1;
     }
     if neg {
         if acc == (I64_MAX_U64 + 1) {
@@ -371,7 +352,7 @@ export "C" fn parse_u64_hex(src: [u8], inout out_val: u64) -> i64 {
             return STR_ERR_OVERFLOW;
         }
         acc = (acc << 4) | (d as u64);
-        idx = idx + 1;
+        idx += 1;
     }
     out_val = acc;
     return STR_OK;

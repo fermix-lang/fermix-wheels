@@ -52,12 +52,10 @@ export "C" fn hex_encode(src: [u8], inout out: [u8], uppercase: bool) -> HexResu
         res.err = HexErr.BufferTooSmall;
         return res;
     }
-    var i: usize = 0;
-    while i < src.len {
+    for i in 0..src.len {
         let b: u8 = src[i];
         out[i * 2] = hex_nibble(b >> 4, uppercase);
         out[i * 2 + 1] = hex_nibble(b & 0x0F, uppercase);
-        i = i + 1;
     }
     res.written = needed as u32;
     res.err = HexErr.Ok;
@@ -76,8 +74,7 @@ export "C" fn hex_decode(src: [u8], inout out: [u8]) -> HexResult {
         res.err = HexErr.BufferTooSmall;
         return res;
     }
-    var i: usize = 0;
-    while i < out_needed {
+    for i in 0..out_needed {
         let hi: i32 = parse_hex_nibble(src[i * 2]);
         let lo: i32 = parse_hex_nibble(src[i * 2 + 1]);
         if hi < 0 || lo < 0 {
@@ -85,7 +82,6 @@ export "C" fn hex_decode(src: [u8], inout out: [u8]) -> HexResult {
             return res;
         }
         out[i] = (((hi as u8) << 4) | (lo as u8));
-        i = i + 1;
     }
     res.written = out_needed as u32;
     res.err = HexErr.Ok;
@@ -112,12 +108,12 @@ export "C" fn hexdump_line(base_offset: u64, chunk: [u8], inout out: [u8]) -> He
     while shift >= 0 {
         let nib: u8 = ((base_offset >> (shift as u64)) & 0x0F) as u8;
         out[p] = hex_nibble(nib, false);
-        p = p + 1;
-        shift = shift - 4;
+        p += 1;
+        shift -= 4;
     }
     out[p] = 0x20;
     out[p + 1] = 0x20;
-    p = p + 2;
+    p += 2;
 
     // 16 byte slots (`xx ` + extra space after byte 7)
     var i: usize = 0;
@@ -131,33 +127,31 @@ export "C" fn hexdump_line(base_offset: u64, chunk: [u8], inout out: [u8]) -> He
             out[p + 1] = 0x20;
         }
         out[p + 2] = 0x20;
-        p = p + 3;
+        p += 3;
         if i == 7 {
             out[p] = 0x20;
-            p = p + 1;
+            p += 1;
         }
-        i = i + 1;
+        i += 1;
     }
 
     out[p] = 0x20;
     out[p + 1] = 0x7C; // '|'
-    p = p + 2;
+    p += 2;
 
-    i = 0;
-    while i < chunk.len {
+    for i in 0..chunk.len {
         let b: u8 = chunk[i];
         if b >= 0x20 && b <= 0x7E {
             out[p] = b;
         } else {
             out[p] = 0x2E; // '.'
         }
-        p = p + 1;
-        i = i + 1;
+        p += 1;
     }
 
     out[p] = 0x7C; // '|'
     out[p + 1] = 0x0A; // '\n'
-    p = p + 2;
+    p += 2;
 
     res.written = p as u32;
     res.err = HexErr.Ok;
