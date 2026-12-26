@@ -253,6 +253,20 @@ exp_mod = build_module(
 )
 VALID_CASES.append(("with_export", exp_mod, 0, 3))
 
+# 17. valid -1 immediates must not collide with the decoder error status
+VALID_CASES.append((
+    "i32_const_neg_one",
+    build_module([([], simple(i32c(-1)))], result=0x7F),
+    0,
+    0xFFFFFFFF,
+))
+VALID_CASES.append((
+    "i64_const_neg_one",
+    build_module([([], simple(i64c(-1)))], result=0x7E),
+    0,
+    -1,
+))
+
 # Trap cases (all structurally valid modules)
 TRAP_CASES: list[tuple[str, bytes, int, int]] = []
 TRAP_CASES.append((
@@ -318,6 +332,18 @@ TRAP_CASES.append((
     build_module([([], simple(b"\x02\x55\x0b"))], result=0x7F),
     0, -29,
 ))
+# Truncated/overlong signed LEB128 operands must return W_ERR_LEB (-5), not be
+# mistaken for a valid -1 immediate after consuming bytes.
+TRAP_CASES.append((
+    "truncated_i32_leb",
+    build_module([([], b"\x41" + b"\x80" * 5 + b"\x0b")], result=0x7F),
+    0, -5,
+))
+TRAP_CASES.append((
+    "truncated_i64_leb",
+    build_module([([], b"\x42" + b"\x80" * 10 + b"\x0b")], result=0x7E),
+    0, -5,
+))
 
 # Malformed modules (wasm_validate must reject)
 MALFORMED: list[tuple[str, bytes]] = [
@@ -347,6 +373,17 @@ MALFORMED: list[tuple[str, bytes]] = [
         section(1, bytes([1, 0x60, 0, 0])) +
         section(3, bytes([1, 0])) +
         section(10, bytes([1]) + uleb(1 + 2 + 1) + bytes([1]) + uleb(40) + bytes([0x7F, 0x0B]))),
+    ("locals_wrap_single_group", b"\x00asm\x01\x00\x00\x00" +
+        section(1, bytes([1, 0x60, 0, 0])) +
+        section(3, bytes([1, 0])) +
+        section(10, bytes([1]) + uleb(1 + 5 + 1 + 1) +
+            bytes([1]) + uleb(0xFFFFFFFF) + bytes([0x7F, 0x0B]))),
+    ("locals_wrap_32_plus_max", b"\x00asm\x01\x00\x00\x00" +
+        section(1, bytes([1, 0x60, 0, 0])) +
+        section(3, bytes([1, 0])) +
+        section(10, bytes([1]) + uleb(1 + 2 + 6 + 1) +
+            bytes([2]) + uleb(32) + bytes([0x7F]) +
+            uleb(0xFFFFFFFF) + bytes([0x7F, 0x0B]))),
     ("missing_end", build_module([([], simple(i32c(1)))])[:-1] + b"\x01"),
     ("bad_export_kind", b"\x00asm\x01\x00\x00\x00" +
         section(1, bytes([1, 0x60, 0, 0])) +

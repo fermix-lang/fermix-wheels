@@ -69,8 +69,10 @@ fn read_u32_leb(code: [u8], inout pos: u32) -> i64 {
     return -1;
 }
 
+// Returns 0 on success and writes the signed value to out_val; returns -1 on
+// malformed/truncated LEB128. This keeps valid -1 immediates distinguishable.
 @no_recursion
-fn read_i32_leb(code: [u8], inout pos: u32) -> i64 {
+fn read_i32_leb(code: [u8], inout pos: u32, inout out_val: i64) -> i64 {
     var result: u64 = 0;
     var shift: u32 = 0;
     var count: u32 = 0;
@@ -108,19 +110,25 @@ fn read_i32_leb(code: [u8], inout pos: u32) -> i64 {
         let sign_bit: u64 = (result >> (total_bits - 1)) & 1;
         if sign_bit != 0 {
             let pw: u64 = (1 as u64) << total_bits;
-            return (result as i64) - (pw as i64);
+            out_val = (result as i64) - (pw as i64);
+            return 0;
         }
-        return result as i64;
+        out_val = result as i64;
+        return 0;
     }
     let lo: u64 = result & 4294967295;
     if (lo & 2147483648) != 0 {
-        return (lo as i64) - 4294967296;
+        out_val = (lo as i64) - 4294967296;
+        return 0;
     }
-    return lo as i64;
+    out_val = lo as i64;
+    return 0;
 }
 
+// Returns 0 on success and writes the signed value to out_val; returns -1 on
+// malformed/truncated LEB128.
 @no_recursion
-fn read_i64_leb(code: [u8], inout pos: u32) -> i64 {
+fn read_i64_leb(code: [u8], inout pos: u32, inout out_val: i64) -> i64 {
     var result: u64 = 0;
     var shift: u32 = 0;
     var count: u32 = 0;
@@ -152,10 +160,12 @@ fn read_i64_leb(code: [u8], inout pos: u32) -> i64 {
         let sign_bit: u64 = (result >> (total_bits - 1)) & 1;
         if sign_bit != 0 {
             let pw: u64 = (1 as u64) << total_bits;
-            return (result as i64) - (pw as i64);
+            out_val = (result as i64) - (pw as i64);
+            return 0;
         }
     }
-    return result as i64;
+    out_val = result as i64;
+    return 0;
 }
 
 @no_recursion
@@ -174,23 +184,15 @@ fn skip_imm(code: [u8], pos_in: u32, op: u32) -> i64 {
         return pos as i64;
     }
     if op == 65 {
-        let old: u32 = pos;
-        let v32: i64 = read_i32_leb(code, inout pos);
-        if v32 == 0 && pos == old {
-            return -1;
-        }
-        if pos == old {
+        var v32: i64 = 0;
+        if read_i32_leb(code, inout pos, inout v32) != 0 {
             return -1;
         }
         return pos as i64;
     }
     if op == 66 {
-        let old: u32 = pos;
-        let v64: i64 = read_i64_leb(code, inout pos);
-        if v64 == 0 && pos == old {
-            return -1;
-        }
-        if pos == old {
+        var v64: i64 = 0;
+        if read_i64_leb(code, inout pos, inout v64) != 0 {
             return -1;
         }
         return pos as i64;
@@ -461,7 +463,7 @@ export "C" fn wasm_validate(code: [u8]) -> i64 {
                     if !validate_valtype(vt) {
                         return W_ERR_TYPE;
                     }
-                    if total_locals + (lcount_i as u32) > 32 {
+                    if lcount_i > (32 - total_locals) as i64 {
                         return W_ERR_BODY;
                     }
                     total_locals = total_locals + (lcount_i as u32);
@@ -863,9 +865,8 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
             }
         } else if op == 65 {
             // i32.const
-            let oldp: u32 = st.pc;
-            let ci32: i64 = read_i32_leb(code, inout st.pc);
-            if st.pc == oldp {
+            var ci32: i64 = 0;
+            if read_i32_leb(code, inout st.pc, inout ci32) != 0 {
                 return W_ERR_LEB;
             }
             let r9: i64 = stack_push(inout st, mask_u32(ci32));
@@ -874,9 +875,8 @@ export "C" fn wasm_exec(code: [u8], func_index: u32, inout out_result: i64) -> i
             }
         } else if op == 66 {
             // i64.const
-            var tmppos: u32 = st.pc;
-            let ci64: i64 = read_i64_leb(code, inout st.pc);
-            if st.pc == tmppos {
+            var ci64: i64 = 0;
+            if read_i64_leb(code, inout st.pc, inout ci64) != 0 {
                 return W_ERR_LEB;
             }
             let r10: i64 = stack_push(inout st, ci64);
