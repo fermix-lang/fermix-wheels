@@ -89,6 +89,8 @@ def make_cmap(mutate: str | None = None) -> bytes:
         sub += be16(g)
     if mutate == "bad_endcode":
         sub[14 + 4:14 + 6] = be16(0x1234)
+    elif mutate == "overlap":
+        sub[16 + segs * 2 + 2:16 + segs * 2 + 4] = be16(0x43)
     cmap = bytearray(be16(0) + be16(1) + be16(3) + be16(1) + be32(12))
     cmap += sub
     if mutate == "no_format4":
@@ -225,6 +227,7 @@ trunc_glyph_font = build_sfnt(build_tables(
     short_loca=False,
 ))
 GLYPHS = [b"", make_glyph1(), make_glyph2(), make_glyph3_composite()]
+bad_ro_font = build_sfnt(build_tables(GLYPHS, cmap_mutate="bad_ro"))
 
 
 def mk_tables(**kwargs: object) -> dict[bytes, bytes]:
@@ -245,6 +248,7 @@ t_loca_nonmono = mk_tables(loca_mutate="nonmonotonic")
 t_loca_beyond = mk_tables(loca_mutate="beyond")
 t_cmap_no4 = mk_tables(cmap_mutate="no_format4")
 t_cmap_badend = mk_tables(cmap_mutate="bad_endcode")
+t_cmap_overlap = mk_tables(cmap_mutate="overlap")
 t_cmap_badseg = mk_tables(cmap_mutate="bad_segcount")
 t_cmap_oob = mk_tables(cmap_mutate="oob_suboff")
 
@@ -266,6 +270,7 @@ MALFORMED_FONTS: list[tuple[str, bytes, int]] = [
     ("loca_beyond_glyf", build_sfnt(t_loca_beyond), -9),
     ("cmap_no_format4", build_sfnt(t_cmap_no4), -10),
     ("cmap_bad_endcode", build_sfnt(t_cmap_badend), -10),
+    ("cmap_overlap_segments", build_sfnt(t_cmap_overlap), -10),
     ("cmap_bad_segcount", build_sfnt(t_cmap_badseg), -10),
     ("cmap_oob_suboff", build_sfnt(t_cmap_oob), -10),
 ]
@@ -280,11 +285,75 @@ HOST_TEMPLATE = r"""
 #include "fmx_ttf_c99.h"
 
 #define TTF_OK 0
+#define TTF_ERR_LOCA (-9)
 #define TTF_ERR_GID (-20)
 #define TTF_ERR_COMPOSITE (-21)
 #define TTF_ERR_GLYPH (-22)
+#define TTF_ERR_METRICS (-23)
 #define TTF_ERR_CMAP (-10)
 #define TTF_ERR_NOT_FOUND (-30)
+
+static void check_tampered_info(const uint8_t *font, size_t len) {
+    TtfInfo info;
+    TtfInfo bad;
+    uint32_t adv = 0;
+    int32_t lsb = 0;
+    TtfOutline out;
+
+    assert(ttf_parse(font, len, &info) == TTF_OK);
+
+    // metrics: num_hmetrics == 0 with num_glyphs > 0 previously underflowed u32
+    bad = info;
+    bad.num_hmetrics = 0;
+    memset(&out, 0, sizeof(out));
+    assert(ttf_glyph_metrics(font, len, &bad, 1, &adv, &lsb) == TTF_ERR_METRICS);
+    bad = info;
+    bad.num_hmetrics = bad.num_glyphs + 1;
+    assert(ttf_glyph_metrics(font, len, &bad, 1, &adv, &lsb) == TTF_ERR_METRICS);
+    bad = info;
+    bad.hmtx_off = (uint32_t)len;
+    assert(ttf_glyph_metrics(font, len, &bad, 1, &adv, &lsb) == TTF_ERR_METRICS);
+    bad = info;
+    bad.hmtx_len = 2;
+    assert(ttf_glyph_metrics(font, len, &bad, 1, &adv, &lsb) == TTF_ERR_METRICS);
+
+    // glyph_index: tampered cmap metadata must be re-validated before reads
+    bad = info;
+    bad.cmap_off = (uint32_t)len;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+    bad = info;
+    bad.cmap4_sub = bad.cmap_len;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+    bad = info;
+    bad.cmap4_len = bad.cmap_len + 16;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+    bad = info;
+    bad.cmap4_seg = 0;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+    bad = info;
+    bad.cmap4_seg = 1000;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+    bad = info;
+    bad.cmap_len = 3;
+    assert(ttf_glyph_index(font, len, &bad, 'A') == TTF_ERR_CMAP);
+
+    // glyph_outline: tampered loca/glyf info must be re-validated
+    bad = info;
+    bad.index_to_loc_format = 7;
+    assert(ttf_glyph_outline(font, len, &bad, 1, &out) == TTF_ERR_LOCA);
+    bad = info;
+    bad.loca_off = (uint32_t)len;
+    assert(ttf_glyph_outline(font, len, &bad, 1, &out) == TTF_ERR_LOCA);
+    bad = info;
+    bad.loca_len = 2;
+    assert(ttf_glyph_outline(font, len, &bad, 1, &out) == TTF_ERR_LOCA);
+    bad = info;
+    bad.glyf_off = (uint32_t)len;
+    assert(ttf_glyph_outline(font, len, &bad, 1, &out) == TTF_ERR_LOCA);
+    bad = info;
+    bad.num_glyphs = 0;
+    assert(ttf_glyph_outline(font, len, &bad, 1, &out) == TTF_ERR_GID);
+}
 
 void fermix_trap_code(uint32_t code) {
     fprintf(stderr, "fermix_trap_code(%u)\n", code);
@@ -375,6 +444,7 @@ def build_host() -> str:
             f"    assert(ttf_parse({vn}, sizeof({vn}), &info) == TTF_OK);\n"
             f"    assert(info.index_to_loc_format == {0 if name == 'short' else 1});"
         )
+        lines.append(f"    check_tampered_info({vn}, sizeof({vn}));")
     mal_lines: list[str] = []
     for idx, (name, data, expected) in enumerate(MALFORMED_FONTS):
         vn = f"font_m{idx}_{name}"
@@ -391,6 +461,13 @@ def build_host() -> str:
         f"    assert(ttf_parse({vn}, sizeof({vn}), &info) == TTF_OK);\n"
         f"    memset(&out, 0, sizeof(out));\n"
         f"    assert(ttf_glyph_outline({vn}, sizeof({vn}), &info, 1, &out) == TTF_ERR_GLYPH);"
+    )
+    vn_badro = "font_bad_ro"
+    trunc_lines.append(c_bytes(vn_badro, bad_ro_font))
+    trunc_lines.append(
+        f"    memset(&info, 0, sizeof(info));\n"
+        f"    assert(ttf_parse({vn_badro}, sizeof({vn_badro}), &info) == TTF_OK);\n"
+        f"    assert(ttf_glyph_index({vn_badro}, sizeof({vn_badro}), &info, 'a') == TTF_ERR_CMAP);"
     )
     return (
         HOST_TEMPLATE.replace("__VALID_FONTS__", "\n".join(lines))

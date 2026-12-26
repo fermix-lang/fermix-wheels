@@ -302,12 +302,14 @@ export "C" fn ttf_parse(font: [u8], inout info: TtfInfo) -> i64 {
         return TTF_ERR_CMAP;
     }
     var s: u32 = 0;
+    var prev_end: i64 = -1;
     while s < segs {
         let endc: u32 = rd_be16(font, subabs2 + 14 + (s as usize) * 2);
         let startc: u32 = rd_be16(font, subabs2 + 16 + (segs as usize) * 2 + (s as usize) * 2);
-        if startc > endc {
+        if startc > endc || (startc as i64) <= prev_end {
             return TTF_ERR_CMAP;
         }
+        prev_end = endc as i64;
         s = s + 1;
     }
     if rd_be16(font, subabs2 + 14 + ((segs - 1) as usize) * 2) != 65535 {
@@ -320,9 +322,51 @@ export "C" fn ttf_parse(font: [u8], inout info: TtfInfo) -> i64 {
 }
 
 @no_recursion
+fn check_cmap_info(font: [u8], info: TtfInfo) -> i64 {
+    let flen: u64 = font.len as u64;
+    if info.cmap_len < 4 {
+        return TTF_ERR_CMAP;
+    }
+    if (info.cmap_off as u64) + (info.cmap_len as u64) > flen {
+        return TTF_ERR_CMAP;
+    }
+    if (info.cmap4_sub as u64) + (info.cmap4_len as u64) > (info.cmap_len as u64) {
+        return TTF_ERR_CMAP;
+    }
+    if info.cmap4_len < 16 || info.cmap4_seg == 0 {
+        return TTF_ERR_CMAP;
+    }
+    if (16 + 8 * (info.cmap4_seg as u64)) > (info.cmap4_len as u64) {
+        return TTF_ERR_CMAP;
+    }
+    let co: usize = info.cmap_off as usize;
+    let sub: usize = co + (info.cmap4_sub as usize);
+    let segs: usize = info.cmap4_seg as usize;
+    var i: usize = 0;
+    var prev_end: i64 = -1;
+    while i < segs {
+        let endc: u32 = rd_be16(font, sub + 14 + i * 2);
+        let startc: u32 = rd_be16(font, sub + 16 + segs * 2 + i * 2);
+        if startc > endc || (startc as i64) <= prev_end {
+            return TTF_ERR_CMAP;
+        }
+        prev_end = endc as i64;
+        i = i + 1;
+    }
+    if prev_end != 65535 {
+        return TTF_ERR_CMAP;
+    }
+    return TTF_OK;
+}
+
+@no_recursion
 export "C" fn ttf_glyph_index(font: [u8], in info: TtfInfo, codepoint: u32) -> i64 {
     if codepoint > 65535 {
         return TTF_ERR_NOT_FOUND;
+    }
+    let vc: i64 = check_cmap_info(font, info);
+    if vc != TTF_OK {
+        return vc;
     }
     let co: usize = info.cmap_off as usize;
     let sub: usize = co + (info.cmap4_sub as usize);
@@ -396,6 +440,17 @@ export "C" fn ttf_glyph_metrics(
     if gid >= info.num_glyphs {
         return TTF_ERR_GID;
     }
+    if info.num_glyphs == 0 || info.num_hmetrics == 0 || info.num_hmetrics > info.num_glyphs {
+        return TTF_ERR_METRICS;
+    }
+    if (info.hmtx_off as u64) + (info.hmtx_len as u64) > (font.len as u64) {
+        return TTF_ERR_METRICS;
+    }
+    let need_hmtx: u64 = (info.num_hmetrics as u64) * 4 +
+        ((info.num_glyphs - info.num_hmetrics) as u64) * 2;
+    if (info.hmtx_len as u64) < need_hmtx {
+        return TTF_ERR_METRICS;
+    }
     let nhm: u32 = info.num_hmetrics;
     let base: usize = info.hmtx_off as usize;
     if gid < nhm {
@@ -428,6 +483,25 @@ export "C" fn ttf_glyph_outline(
     out.num_points = 0;
     if gid >= info.num_glyphs {
         return TTF_ERR_GID;
+    }
+    if info.num_glyphs == 0 || info.num_glyphs > 4096 {
+        return TTF_ERR_LOCA;
+    }
+    if info.index_to_loc_format != 0 && info.index_to_loc_format != 1 {
+        return TTF_ERR_LOCA;
+    }
+    var esz: u64 = 4;
+    if info.index_to_loc_format == 0 {
+        esz = 2;
+    }
+    if (((info.num_glyphs as u64) + 1) * esz) > (info.loca_len as u64) {
+        return TTF_ERR_LOCA;
+    }
+    if (info.loca_off as u64) + (info.loca_len as u64) > (font.len as u64) {
+        return TTF_ERR_LOCA;
+    }
+    if (info.glyf_off as u64) + (info.glyf_len as u64) > (font.len as u64) {
+        return TTF_ERR_LOCA;
     }
     var start_off: u32 = 0;
     var end_off: u32 = 0;
