@@ -159,7 +159,7 @@ export "C" fn lz4_decompress_safe(src: [u8], inout dst: [u8]) -> i64 {
                 if lit_len > slen {
                     return -1;
                 }
-                lit_len = lit_len + ext;
+                lit_len += ext;
                 if ext < 255 {
                     more_lit = 0;
                 }
@@ -215,7 +215,7 @@ export "C" fn lz4_decompress_safe(src: [u8], inout dst: [u8]) -> i64 {
                 if match_len > dst_cap {
                     return -3;
                 }
-                match_len = match_len + ext_m;
+                match_len += ext_m;
                 if ext_m < 255 {
                     more_m = 0;
                 }
