@@ -69,6 +69,39 @@ int main(void) {
     assert(url_parse((const uint8_t *)bad_port1, strlen(bad_port1), &p) == -4);
     assert(url_parse((const uint8_t *)bad_port2, strlen(bad_port2), &p) == -4);
 
+    // 4b. RFC 3986 IPv6 / RFC 6874 zone-ID / IPvFuture literal validation
+    const char *u_zone = "http://[fe80::1%25eth0]/";
+    assert(url_parse((const uint8_t *)u_zone, strlen(u_zone), &p) == 0);
+    assert_span(u_zone, p.host_off, p.host_len, "fe80::1%25eth0");
+    const char *u_v4map = "https://[::ffff:192.0.2.128]:443/x";
+    assert(url_parse((const uint8_t *)u_v4map, strlen(u_v4map), &p) == 0);
+    assert_span(u_v4map, p.host_off, p.host_len, "::ffff:192.0.2.128");
+    assert(p.has_port == 1 && p.port == 443);
+    const char *u_vfuture = "http://[v1.fe80]/";
+    assert(url_parse((const uint8_t *)u_vfuture, strlen(u_vfuture), &p) == 0);
+    assert_span(u_vfuture, p.host_off, p.host_len, "v1.fe80");
+    const char *u_comp = "http://[2001:db8::]/";
+    assert(url_parse((const uint8_t *)u_comp, strlen(u_comp), &p) == 0);
+    assert_span(u_comp, p.host_off, p.host_len, "2001:db8::");
+
+    const char *bad_lit[] = {
+        "http://[not-ipv6]/",
+        "http://[a/b?c#d]/",
+        "http://[]/",
+        "http://[2001:db8:::1]/",
+        "http://[1:2:3:4:5:6:7:8:9]/",
+        "http://[fe80::1%eth0]/",
+        "http://[fe80::1%25]/",
+        "http://[v.fe80]/",
+        "http://[v1.]/",
+        "http://[::ffff:999.0.0.1]/",
+        "http://[::ffff:192.168.0]/",
+        "http://[::ffff:192.168.01.1]/",
+    };
+    for (size_t i = 0; i < sizeof(bad_lit) / sizeof(bad_lit[0]); i++) {
+        assert(url_parse((const uint8_t *)bad_lit[i], strlen(bad_lit[i]), &p) == -3);
+    }
+
     // 5. Percent-encode & decode round-trip + malformed percent rejections
     const char *raw = "hello world/a+b=c&~._-!";
     uint8_t enc[128];
