@@ -172,6 +172,22 @@ export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
     if st.finished != 0 {
         return OK;
     }
+    var need: i64 = 0;
+    if st.bits == 2 {
+        need = 1;
+        if st.padding_flag != 0 {
+            need = 3;
+        }
+    } else if st.bits == 4 {
+        need = 1;
+        if st.padding_flag != 0 {
+            need = 2;
+        }
+    }
+    if st.out_len < 0 || st.out_len > OUT_CAP - need {
+        st.err_code = ERR_OUT_FULL;
+        return ERR_OUT_FULL;
+    }
     st.finished = 1;
 
     if st.bits == 2 {

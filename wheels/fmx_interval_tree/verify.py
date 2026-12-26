@@ -196,6 +196,56 @@ int main(void) {
     assert(it_add(&t, 1000, 1001) == 0);
     check_tree(&t);
 
+    /* 4b. Corrupted C-ABI struct bounds are rejected fail-closed */
+    it_init(&t);
+    assert(it_add(&t, 10, 20) == 0);
+    int used_idx = -1;
+    for (int i = 0; i < 128; ++i) {
+        if (t.used[i] != 0) {
+            used_idx = i;
+            break;
+        }
+    }
+    assert(used_idx >= 0);
+
+    IntervalTree bad = t;
+    bad.count = 129;
+    assert(it_validate(&bad) == 7);
+    bad = t;
+    bad.count = UINT32_MAX;
+    assert(it_validate(&bad) == 7);
+    bad = t;
+    bad.root = 128;
+    assert(it_validate(&bad) == 1);
+    bad = t;
+    bad.root = -2;
+    assert(it_validate(&bad) == 1);
+    bad = t;
+    bad.left[used_idx] = 128;
+    assert(it_validate(&bad) == 1);
+    bad = t;
+    bad.right[used_idx] = -2;
+    assert(it_validate(&bad) == 1);
+    bad = t;
+    bad.parent[used_idx] = 128;
+    assert(it_validate(&bad) == 1);
+    bad = t;
+    bad.parent[used_idx] = -2;
+    assert(it_validate(&bad) == 1);
+
+    /* Read-only queries also stay in bounds on corrupted roots/links */
+    bad = t;
+    bad.root = 128;
+    IntervalResult bq = it_query(&bad, 0, 100);
+    assert(bq.found == 0 && bq.count == 0);
+    assert(it_height(&bad) == 0);
+    bad = t;
+    bad.left[used_idx] = 128;
+    bad.right[used_idx] = 128;
+    bq = it_query(&bad, 0, 100);
+    assert(bq.found == 1 && bq.start == 10 && bq.end == 20 && bq.count == 1);
+    assert(it_height(&bad) == 1);
+
     /* 5. Deterministic randomized model equivalence + per-step invariants */
     it_init(&t);
     Model m;

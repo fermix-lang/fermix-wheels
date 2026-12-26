@@ -607,12 +607,13 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
     if qs >= qe {
         return res;
     }
+    if t.root < 0 || t.root >= (IT_CAP as i32) {
+        return res;
+    }
     var stack: [i32; 128] = [0; 128];
     var sp: usize = 0;
-    if t.root >= 0 {
-        stack[sp] = t.root;
-        sp = sp + 1;
-    }
+    stack[sp] = t.root;
+    sp = sp + 1;
     while sp > 0 {
         sp = sp - 1;
         let x: i32 = stack[sp];
@@ -622,11 +623,11 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
         }
         let l: i32 = t.left[xi];
         let r: i32 = t.right[xi];
-        if l >= 0 && sp < IT_CAP {
+        if l >= 0 && l < (IT_CAP as i32) && sp < IT_CAP {
             stack[sp] = l;
             sp = sp + 1;
         }
-        if r >= 0 && sp < IT_CAP {
+        if r >= 0 && r < (IT_CAP as i32) && sp < IT_CAP {
             stack[sp] = r;
             sp = sp + 1;
         }
@@ -644,7 +645,7 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
 
 @no_recursion
 export "C" fn it_height(inout t: IntervalTree) -> u32 {
-    if t.root < 0 {
+    if t.root < 0 || t.root >= (IT_CAP as i32) {
         return 0;
     }
     var sn: [i32; 128] = [0; 128];
@@ -664,12 +665,12 @@ export "C" fn it_height(inout t: IntervalTree) -> u32 {
         let ui: usize = u as usize;
         let l: i32 = t.left[ui];
         let r: i32 = t.right[ui];
-        if l >= 0 && sp < IT_CAP {
+        if l >= 0 && l < (IT_CAP as i32) && sp < IT_CAP {
             sn[sp] = l;
             sd[sp] = d + 1;
             sp = sp + 1;
         }
-        if r >= 0 && sp < IT_CAP {
+        if r >= 0 && r < (IT_CAP as i32) && sp < IT_CAP {
             sn[sp] = r;
             sd[sp] = d + 1;
             sp = sp + 1;
@@ -680,10 +681,24 @@ export "C" fn it_height(inout t: IntervalTree) -> u32 {
 
 @no_recursion
 export "C" fn it_validate(inout t: IntervalTree) -> u32 {
-    // 1. Root/usage consistency and basic node checks
+    // 1. Root/usage consistency and basic node checks (fail-closed on
+    // corrupted C-ABI state: root/count/link indices must stay in range)
+    if t.root < -1 || t.root >= (IT_CAP as i32) {
+        return 1;
+    }
+    if (t.count as usize) > IT_CAP {
+        return 7;
+    }
     var used_count: u32 = 0;
     var i: usize = 0;
     while i < IT_CAP {
+        let l0: i32 = t.left[i];
+        let r0: i32 = t.right[i];
+        let p0: i32 = t.parent[i];
+        if l0 < -1 || l0 >= (IT_CAP as i32) || r0 < -1 || r0 >= (IT_CAP as i32) ||
+            p0 < -1 || p0 >= (IT_CAP as i32) {
+            return 1;
+        }
         if t.used[i] != 0 {
             used_count = used_count + 1;
             if t.start[i] >= t.end[i] {
@@ -763,6 +778,9 @@ export "C" fn it_validate(inout t: IntervalTree) -> u32 {
     while osp > 0 {
         osp = osp - 1;
         let u: i32 = dstk[osp];
+        if on >= IT_CAP {
+            return 7;
+        }
         order[on] = u;
         on = on + 1;
         let ui: usize = u as usize;
