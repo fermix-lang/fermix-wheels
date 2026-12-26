@@ -28,6 +28,25 @@ void fermix_trap_code(uint32_t code) {
     abort();
 }
 
+/* Recompute CRC-15 over bytes [0..body_len) and store big-endian at body_len. */
+static void fix_crc(uint8_t *w, size_t body_len) {
+    uint16_t crc = 0;
+    for (size_t bi = 0; bi < body_len; ++bi) {
+        uint8_t bv = w[bi];
+        for (int bit = 0; bit < 8; ++bit) {
+            uint8_t shift = (uint8_t)(7 - bit);
+            uint16_t in_bit = (uint16_t)((bv >> shift) & 1U);
+            uint16_t crc_msb = (uint16_t)((crc >> 14) & 1U);
+            crc = (uint16_t)((crc << 1) & 0x7FFFU);
+            if ((crc_msb ^ in_bit) != 0U) {
+                crc = (uint16_t)(crc ^ 0x4599U);
+            }
+        }
+    }
+    w[body_len] = (uint8_t)((crc >> 8) & 0xFFU);
+    w[body_len + 1] = (uint8_t)(crc & 0xFFU);
+}
+
 int main(void) {
     /* 1. Verify CAN-FD DLC-to-length & length-to-DLC tables */
     assert(can_dlc_to_len(8, 0) == 8);
@@ -68,7 +87,54 @@ int main(void) {
     assert(can_encode_frame(0x800U, 0, 0, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -1);
     assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p64, 12, wire, sizeof(wire)) == -2);
 
-    printf("[fmx_can] PASS: CAN 2.0A/B + CAN-FD 64B + CRC-15 corruption rejection\n");
+    /* 5. Malformed header gates: reserved bytes/bits and illegal ISO 11898-1 flags */
+    uint8_t cwire[80];
+    int64_t cn = can_encode_frame(
+        0x123U, 0, 0, 0, 0, 0, p8, sizeof(p8), cwire, sizeof(cwire)
+    );
+    assert(cn == 18);
+    assert(can_decode_frame(cwire, (size_t)cn).err == CanError_Ok);
+
+    /* Non-zero reserved byte wire[6] */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[6] = 0x01U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
+
+    /* Non-zero reserved byte wire[7] */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[7] = 0x80U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
+
+    /* Non-zero reserved bits wire[4] & 0xF8 */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[4] |= 0x08U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
+
+    /* Classic CAN frame sets BRS (FD-only flag) */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[4] |= 0x02U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
+
+    /* Classic CAN frame sets ESI (FD-only flag) */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[4] |= 0x04U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
+
+    /* CAN-FD frame sets RTR (RRS must be dominant) */
+    uint8_t fwire[80];
+    int64_t fn = can_encode_frame(
+        0x123U, 0, 1, 1, 0, 0, p8, sizeof(p8), fwire, sizeof(fwire)
+    );
+    assert(fn == 18);
+    fix_crc(fwire, 16);
+    assert(can_decode_frame(fwire, (size_t)fn).err == CanError_MalformedHeader);
+
+    printf("[fmx_can] PASS: CAN 2.0A/B + CAN-FD 64B + CRC-15 + reserved/flags rejection\n");
     return 0;
 }
 """

@@ -266,6 +266,38 @@ def build_adversarial() -> list[tuple[str, bytes, int]]:
         )
     )
 
+    # 17. Dynamic block with an empty distance tree but a match symbol:
+    # must report invalid distance symbol (-6), not invalid literal/length (-5).
+    lit = [0] * 258
+    lit[ord("A")] = 2
+    lit[ord("B")] = 2
+    lit[256] = 2
+    lit[257] = 2
+    dist = [0]
+    cl = two_symbol_cl(0, 2)
+    w = BitWriter()
+    w.write_bits(1, 1)  # final
+    w.write_bits(2, 2)  # dynamic
+    w.write_bits(len(lit) - 257, 5)
+    w.write_bits(len(dist) - 1, 5)
+    max_idx = 0
+    for sym in range(19):
+        if cl[sym]:
+            max_idx = max(max_idx, ORDER.index(sym))
+    ncode = max(4, max_idx + 1)
+    w.write_bits(ncode - 4, 4)
+    for i in range(ncode):
+        w.write_bits(cl[ORDER[i]], 3)
+    cl_codes = make_codes(cl)
+    for ln in lit + dist:
+        c, nb = cl_codes[ln]
+        w.write_huff(c, nb)
+    dyn_lit_codes = make_codes(lit)
+    w.write_huff(*dyn_lit_codes[ord("A")])
+    w.write_huff(*dyn_lit_codes[257])
+    w.align()
+    adv.append(("dynamic_empty_dist_table_match", w.to_bytes(), -6))
+
     return adv
 
 
