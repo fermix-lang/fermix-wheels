@@ -134,6 +134,128 @@ int main(void) {
     fix_crc(fwire, 16);
     assert(can_decode_frame(fwire, (size_t)fn).err == CanError_MalformedHeader);
 
+    /* 6. Malformed-frame corpus: truncation, invalid ids/DLCs, payload overrun */
+    {
+        uint8_t tiny[10];
+        memset(tiny, 0, sizeof(tiny));
+        for (size_t len = 0; len < 10; ++len) {
+            assert(can_decode_frame(tiny, len).err == CanError_BufferTooSmall);
+        }
+    }
+    /* 11-bit ID above 0x7FF with eff=0 must be InvalidId even with valid CRC */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[1] |= 0x08U;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_InvalidId);
+
+    /* Classic frame claims DLC 9/16 -> InvalidDlc */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[5] = 9;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_InvalidDlc);
+
+    memcpy(wire, cwire, (size_t)cn);
+    wire[5] = 16;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_InvalidDlc);
+
+    /* Classic frame declares DLC=4 but carries 8 payload bytes -> PayloadTooLong */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[5] = 4;
+    fix_crc(wire, 16);
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_PayloadTooLong);
+
+    /* One trailing byte beyond classic max 8 -> PayloadTooLong */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[cn] = 0;
+    fix_crc(wire, 17);
+    assert(can_decode_frame(wire, (size_t)cn + 1).err == CanError_PayloadTooLong);
+
+    /* Bad CRC in either byte */
+    memcpy(wire, cwire, (size_t)cn);
+    wire[16] ^= 0x80U;
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_CrcMismatch);
+    memcpy(wire, cwire, (size_t)cn);
+    wire[17] ^= 0x01U;
+    assert(can_decode_frame(wire, (size_t)cn).err == CanError_CrcMismatch);
+
+    /* Every truncated prefix of a valid frame (10..17 bytes) must be rejected */
+    for (size_t len = 10; len < (size_t)cn; ++len) {
+        assert(can_decode_frame(cwire, len).err != CanError_Ok);
+    }
+
+    /* CAN-FD header with DLC=8 but 9 payload bytes -> PayloadTooLong */
+    uint8_t fd_over[80];
+    memset(fd_over, 0, sizeof(fd_over));
+    int64_t fd_hdr = can_encode_frame(
+        0x123U, 0, 0, 1, 0, 0, p8, sizeof(p8), fd_over, sizeof(fd_over)
+    );
+    assert(fd_hdr == 18);
+    fd_over[18] = 0xAAU;
+    fix_crc(fd_over, 17);
+    assert(can_decode_frame(fd_over, 19).err == CanError_PayloadTooLong);
+
+    /* Encoding boundary gates */
+    uint8_t small_out[10];
+    assert(
+        can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, sizeof(p8), small_out, sizeof(small_out))
+        == -4
+    );
+    assert(
+        can_encode_frame(0x20000000U, 1, 0, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -1
+    );
+    assert(can_encode_frame(0x7FFU, 0, 0, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == 18);
+
+    /* Seeded malformed-frame fuzz corpus: decode must always terminate safely,
+       and every successful encode must round-trip through decode. */
+    uint32_t rng = 0xC0FFEE01U;
+    uint8_t fzbuf[80];
+    for (int iter = 0; iter < 2000; ++iter) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        size_t flen = (size_t)(rng % 80U);
+        for (size_t i = 0; i < flen; ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            fzbuf[i] = (uint8_t)(rng & 0xFFU);
+        }
+        CanFrameHeader fh = can_decode_frame(fzbuf, flen);
+        assert((unsigned)fh.err <= (unsigned)CanError_MalformedHeader);
+    }
+    for (int iter = 0; iter < 500; ++iter) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        uint32_t fid = (rng & 0x1FFFFFFFU);
+        uint8_t feff = (uint8_t)((rng >> 29) & 1U);
+        uint8_t ffdf = (uint8_t)((rng >> 28) & 1U);
+        uint8_t fbrs = (uint8_t)((rng >> 27) & 1U);
+        uint8_t fesi = (uint8_t)((rng >> 26) & 1U);
+        uint8_t frtr = (uint8_t)((rng >> 25) & 1U);
+        size_t plen = (size_t)((rng >> 8) % 65U);
+        for (size_t i = 0; i < plen; ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            fzbuf[i] = (uint8_t)(rng & 0xFFU);
+        }
+        int64_t enc = can_encode_frame(
+            fid, feff, frtr, ffdf, fbrs, fesi, fzbuf, plen, wire, sizeof(wire)
+        );
+        if (enc > 0) {
+            CanFrameHeader rh = can_decode_frame(wire, (size_t)enc);
+            if ((ffdf == 0 && (fbrs != 0 || fesi != 0)) || (ffdf != 0 && frtr != 0)) {
+                assert(rh.err == CanError_MalformedHeader);
+            } else {
+                assert(rh.err == CanError_Ok);
+                assert(rh.id == fid);
+                assert(rh.payload_len == plen);
+            }
+        }
+    }
+
     printf("[fmx_can] PASS: CAN 2.0A/B + CAN-FD 64B + CRC-15 + reserved/flags rejection\n");
     return 0;
 }

@@ -327,6 +327,211 @@ int main(void) {
     assert_parse_err(":9223372036854775808\r\n", ERR_INVALID_INTEGER);
     malformed_passed++;
 
+    // Extended malformed-frame corpus
+    assert_parse_err("#\r\n", ERR_INVALID_PREFIX);
+    malformed_passed++;
+    assert_parse_err("\r\n", ERR_INVALID_PREFIX);
+    malformed_passed++;
+    assert_parse_err("A\r\n", ERR_INVALID_PREFIX);
+    malformed_passed++;
+    assert_parse_err("+OK\rX", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err(":1\n", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err(":1\rX", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err(":+1\r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
+    assert_parse_err(": 1\r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
+    assert_parse_err(":1 \r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
+    assert_parse_err(":\r\n", ERR_INVALID_INTEGER);
+    malformed_passed++;
+    assert_parse_err("$\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$+1\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$ 1\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$1 \r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$-9223372036854775808\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$9223372036854775808\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$9223372036854775807\r\n", ERR_INCOMPLETE);
+    malformed_passed++;
+    assert_parse_err("*\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("*-2\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("*9223372036854775808\r\n", ERR_INVALID_LENGTH);
+    malformed_passed++;
+    assert_parse_err("$3\r\nab\r\n", ERR_INCOMPLETE);
+    malformed_passed++;
+    assert_parse_err("$3\r\nabcd\r\n", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err("$3\r\nabc\rX", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err("*1\r\n", ERR_INCOMPLETE);
+    malformed_passed++;
+    assert_parse_err("*2\r\n:1\r\n", ERR_INCOMPLETE);
+    malformed_passed++;
+    assert_parse_err("*1\r\n?x\r\n", ERR_INVALID_PREFIX);
+    malformed_passed++;
+    assert_parse_err("$-1\rX", ERR_MISSING_CRLF);
+    malformed_passed++;
+    assert_parse_err("*2\r\n$-1\r\n", ERR_INCOMPLETE);
+    malformed_passed++;
+
+    // Valid boundary values that must not be rejected
+    {
+        RespParser *p = alloc_parser();
+        feed_bytes(p, ":0\r\n", 4);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_INTEGER && r.int_val == 0);
+        resp_parser_reset(p);
+        feed_bytes(p, ":-0\r\n", 5);
+        r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_INTEGER && r.int_val == 0);
+        resp_parser_reset(p);
+        feed_bytes(p, "$0\r\n\r\n", 6);
+        r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_BULK_STR && r.len == 0);
+        resp_parser_reset(p);
+        feed_bytes(p, "*0\r\n", 4);
+        r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_ARRAY && r.int_val == 0);
+        assert(resp_parser_token_count(p) == 1);
+        resp_parser_reset(p);
+        feed_bytes(p, "+\r\n", 3);
+        r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_SIMPLE_STR && r.len == 0);
+        resp_parser_reset(p);
+        feed_bytes(p, "-\r\n", 3);
+        r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_ERROR && r.len == 0);
+        free(p);
+        valid_passed++;
+    }
+
+    // Nesting depth boundary: depth 16 succeeds, depth 17 is NestingTooDeep
+    {
+        RespParser *p = alloc_parser();
+        for (int i = 0; i < 16; i++) {
+            feed_bytes(p, "*1\r\n", 4);
+        }
+        feed_bytes(p, ":7\r\n", 4);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_ARRAY && r.int_val == 1);
+        assert(resp_parser_token_count(p) == 17);
+        RespTokenInfo deepest = resp_parser_get_token(p, 16);
+        assert(deepest.kind == KIND_INTEGER && deepest.int_val == 7 && deepest.depth == 16);
+        free(p);
+        valid_passed++;
+    }
+    {
+        RespParser *p = alloc_parser();
+        for (int i = 0; i < 17; i++) {
+            feed_bytes(p, "*1\r\n", 4);
+        }
+        feed_bytes(p, ":7\r\n", 4);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.kind == KIND_ERR && r.err_code == ERR_NESTING_TOO_DEEP);
+        assert(resp_parser_cursor(p) == 0);
+        assert(resp_parser_token_count(p) == 0);
+        assert(resp_parser_frames_parsed(p) == 0);
+        free(p);
+        malformed_passed++;
+    }
+
+    // Token table capacity boundary: 256 tokens OK, 257th -> TooManyTokens
+    {
+        RespParser *p = alloc_parser();
+        const char *hdr255 = "*255\r\n";
+        feed_bytes(p, hdr255, strlen(hdr255));
+        for (int i = 0; i < 255; i++) {
+            feed_bytes(p, ":1\r\n", 4);
+        }
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK && r.kind == KIND_ARRAY && r.int_val == 255);
+        assert(resp_parser_token_count(p) == 256);
+        free(p);
+        valid_passed++;
+    }
+    {
+        RespParser *p = alloc_parser();
+        const char *hdr256 = "*256\r\n";
+        feed_bytes(p, hdr256, strlen(hdr256));
+        for (int i = 0; i < 256; i++) {
+            feed_bytes(p, ":1\r\n", 4);
+        }
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.kind == KIND_ERR && r.err_code == ERR_TOO_MANY_TOKENS);
+        assert(resp_parser_cursor(p) == 0);
+        assert(resp_parser_token_count(p) == 0);
+        assert(resp_parser_frames_parsed(p) == 0);
+        free(p);
+        malformed_passed++;
+    }
+
+    // Pipelined frames + error recovery state invariants
+    {
+        RespParser *p = alloc_parser();
+        const char *pipe = "+OK\r\n:1\r\n$3\r\nabc\r\n*-1\r\n$-2\r\n";
+        feed_bytes(p, pipe, strlen(pipe));
+        RespTokenInfo r1 = resp_parser_parse_frame(p);
+        RespTokenInfo r2 = resp_parser_parse_frame(p);
+        RespTokenInfo r3 = resp_parser_parse_frame(p);
+        RespTokenInfo r4 = resp_parser_parse_frame(p);
+        assert(r1.err_code == ERR_OK && r1.kind == KIND_SIMPLE_STR);
+        assert(r2.err_code == ERR_OK && r2.kind == KIND_INTEGER && r2.int_val == 1);
+        assert(r3.err_code == ERR_OK && r3.kind == KIND_BULK_STR && r3.len == 3);
+        assert(r4.err_code == ERR_OK && r4.kind == KIND_NULL_ARRAY);
+        assert(resp_parser_frames_parsed(p) == 4);
+        int64_t cursor_before = resp_parser_cursor(p);
+        int64_t tokens_before = resp_parser_token_count(p);
+        RespTokenInfo r5 = resp_parser_parse_frame(p);
+        assert(r5.kind == KIND_ERR && r5.err_code == ERR_INVALID_LENGTH);
+        assert(resp_parser_cursor(p) == cursor_before);
+        assert(resp_parser_token_count(p) == tokens_before);
+        assert(resp_parser_frames_parsed(p) == 4);
+        free(p);
+        malformed_passed++;
+    }
+
+    // Buffer capacity: 4096 bytes accepted, 4097th feed returns 0 safely
+    {
+        RespParser *p = alloc_parser();
+        for (int i = 0; i < 4096; i++) {
+            assert(resp_parser_feed_byte(p, (int64_t)'+') == 1);
+        }
+        assert(resp_parser_feed_byte(p, (int64_t)'-') == 0);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.kind == KIND_ERR && r.err_code == ERR_INCOMPLETE);
+        assert(resp_parser_cursor(p) == 0);
+        free(p);
+        malformed_passed++;
+    }
+
+    // Out-of-range token/byte accessors are checked and side-effect free
+    {
+        RespParser *p = alloc_parser();
+        feed_bytes(p, "+OK\r\n", 5);
+        RespTokenInfo r = resp_parser_parse_frame(p);
+        assert(r.err_code == ERR_OK);
+        RespTokenInfo bad0 = resp_parser_get_token(p, -1);
+        RespTokenInfo bad1 = resp_parser_get_token(p, 1);
+        assert(bad0.kind == KIND_ERR && bad0.err_code == 3);
+        assert(bad1.kind == KIND_ERR && bad1.err_code == 3);
+        assert(resp_parser_get_byte(p, -1) == -1);
+        assert(resp_parser_get_byte(p, 5) == -1);
+        assert(resp_parser_get_byte(p, 0) == '+');
+        free(p);
+        valid_passed++;
+    }
+
     printf(
         "fmx_resp C23 ASan+UBSan PASS (valid=%d, malformed=%d, state_size=%zuB)\n",
         valid_passed,
