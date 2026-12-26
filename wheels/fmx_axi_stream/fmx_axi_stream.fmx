@@ -74,19 +74,13 @@ fn zero_beat() -> AxisBeat64 {
 }
 
 @no_recursion
-export "C" fn axis_beat_size() -> u64 {
-    return sizeof(AxisBeat64);
-}
+export "C" fn axis_beat_size() -> u64 => sizeof(AxisBeat64);
 
 @no_recursion
-export "C" fn axis_frame_hdr_size() -> u64 {
-    return sizeof(AxisFrameHeader);
-}
+export "C" fn axis_frame_hdr_size() -> u64 => sizeof(AxisFrameHeader);
 
 @no_recursion
-export "C" fn axis_beat_flags_offset() -> u64 {
-    return BEAT_FLAGS_OFF as u64;
-}
+export "C" fn axis_beat_flags_offset() -> u64 => BEAT_FLAGS_OFF as u64;
 
 @no_recursion
 export "C" fn axis_tkeep_for_len(n: u32) -> u8 {
@@ -186,7 +180,7 @@ export "C" fn axis_pack_frame(
         let keep: u8 = axis_tkeep_for_len(valid_bytes);
         var fl: u8 = AXIS_FLAG_TVALID;
         if bi + 1 == needed_beats {
-            fl = fl | AXIS_FLAG_TLAST;
+            fl |= AXIS_FLAG_TLAST;
         }
         beats[bi] = AxisBeat64.{
             tdata: word,
@@ -429,7 +423,7 @@ export "C" fn axis_skid_step(
 
     if fire_out != 0 {
         out_beat = sb.out_reg;
-        res = res | 2;
+        res |= 2;
         if sb.skid_valid != 0 {
             sb.out_reg = sb.skid_reg;
             sb.out_valid = 1;
@@ -440,7 +434,7 @@ export "C" fn axis_skid_step(
     }
 
     if accept_in != 0 {
-        res = res | 1;
+        res |= 1;
         if sb.out_valid == 0 {
             sb.out_reg = in_beat;
             sb.out_valid = 1;

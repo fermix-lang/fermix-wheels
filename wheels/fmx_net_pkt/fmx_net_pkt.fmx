@@ -94,12 +94,12 @@ export "C" fn net_inet_checksum(data: [u8]) -> u16 {
     var i: usize = 0;
     while i + 1 < data.len {
         let word: u64 = ((data[i] as u64) << 8) | (data[i + 1] as u64);
-        sum = sum + word;
-        i = i + 2;
+        sum += word;
+        i += 2;
     }
     if i < data.len {
         let last_word: u64 = (data[i] as u64) << 8;
-        sum = sum + last_word;
+        sum += last_word;
     }
     loop(max = 8) {
         let carry: u64 = sum >> 16;
@@ -116,11 +116,9 @@ export "C" fn net_parse_eth(pkt: [u8], inout out_hdr: EthHeader) -> i64 {
     if pkt.len < 14 {
         return NET_ERR_SHORT;
     }
-    var i: usize = 0;
-    while i < 6 {
+    for i in 0..6 {
         out_hdr.dst_mac[i] = pkt[i];
         out_hdr.src_mac[i] = pkt[6 + i];
-        i = i + 1;
     }
     out_hdr.ethertype = read_be16(pkt, 12);
     out_hdr.payload_off = 14;
@@ -152,11 +150,9 @@ export "C" fn net_parse_arp(pkt: [u8], inout out_hdr: ArpHeader) -> i64 {
     out_hdr.hlen = hlen;
     out_hdr.plen = plen;
     out_hdr.oper = oper;
-    var i: usize = 0;
-    while i < 6 {
+    for i in 0..6 {
         out_hdr.sha[i] = pkt[8 + i];
         out_hdr.tha[i] = pkt[18 + i];
-        i = i + 1;
     }
     out_hdr.spa = read_be32(pkt, 14);
     out_hdr.tpa = read_be32(pkt, 24);
