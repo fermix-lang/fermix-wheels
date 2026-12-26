@@ -4,10 +4,21 @@
 from __future__ import annotations
 
 import argparse
+import random
 import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+
+P_OK = 0
+P_TRUNCATED = 1
+P_OVERLONG = 2
+P_OVERFLOW = 3
+P_INVALID_WIRE = 4
+P_INVALID_FIELD = 5
+P_LENGTH_OVERFLOW = 6
+P_UNSUPPORTED_GROUP = 7
+P_STEP_BUDGET = 8
 
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_protobuf_wire.fmx"
@@ -17,8 +28,10 @@ HOST_C_SOURCE = r"""
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "fmx_protobuf_wire_lib.h"
+#include "pb_corpus.h"
 
 void fermix_trap_code(uint32_t code) {
     (void)code;
@@ -108,10 +121,396 @@ int main(void) {
     for (int i = 0; i < 260; i++) { many[i * 2] = 0x08; many[i * 2 + 1] = 0x01; }
     assert(pb_validate_message(many, sizeof(many)).err == PbErr_StepBudgetExceeded);
 
-    printf("[fmx_protobuf_wire] PASS: varint/zigzag/tag/message vectors + 9 adversarial gates");
+    // 8. Explicit boundaries: field number limits, groups, wire gates, 256-field budget edge
+    {
+        uint8_t tag_max[8];
+        uint64_t raw_max = ((uint64_t)536870911ULL << 3) | 0ULL;
+        uint32_t max_len = pb_varint_encode_u64(tag_max, sizeof(tag_max), raw_max).u.ok;
+        PbTag tmax = pb_tag_decode(tag_max, max_len, 0);
+        assert(tmax.err == PbErr_Ok && tmax.field_num == 536870911u && tmax.wire_type == 0);
+        uint8_t tag_bad[8];
+        uint64_t raw_bad = ((uint64_t)536870912ULL << 3) | 0ULL;
+        uint32_t bad_len = pb_varint_encode_u64(tag_bad, sizeof(tag_bad), raw_bad).u.ok;
+        assert(pb_tag_decode(tag_bad, bad_len, 0).err == PbErr_InvalidFieldNumber);
+        const uint8_t tag_group_end[] = { 0x0C };
+        assert(pb_tag_decode(tag_group_end, sizeof(tag_group_end), 0).err
+            == PbErr_UnsupportedGroup);
+        const uint8_t tag_wire6[] = { 0x0E };
+        const uint8_t tag_wire7[] = { 0x0F };
+        assert(pb_tag_decode(tag_wire6, sizeof(tag_wire6), 0).err == PbErr_InvalidWireType);
+        assert(pb_tag_decode(tag_wire7, sizeof(tag_wire7), 0).err == PbErr_InvalidWireType);
+        const uint8_t tag_pass[] = { 0x08, 0x01 };
+        PbTag tpass = pb_tag_decode(tag_pass, 1, 1);
+        assert(tpass.err == PbErr_Truncated);
+
+        // Non-canonical 2-byte varint for 0 is accepted per Protobuf wire format
+        const uint8_t noncanon[] = { 0x80, 0x00 };
+        PbVarint ncr = pb_varint_decode(noncanon, sizeof(noncanon), 0);
+        assert(ncr.err == PbErr_Ok && ncr.value == 0 && ncr.len == 2);
+        // 256 fields consumes the buffer but still trips the 256-field budget gate
+        uint8_t f256[512];
+        for (int i = 0; i < 256; i++) {
+            f256[i * 2] = 0x08;
+            f256[i * 2 + 1] = 0x01;
+        }
+        PbMessageSummary s256 = pb_validate_message(f256, sizeof(f256));
+        assert(s256.err == PbErr_StepBudgetExceeded && s256.fields == 256);
+        PbMessageSummary s255 = pb_validate_message(f256, 510);
+        assert(s255.err == PbErr_Ok && s255.fields == 255 && s255.consumed == 510);
+
+        // ZigZag round-trip on deterministic boundary values
+        static const uint64_t zz_inputs[] = {
+            0ULL, 1ULL, UINT64_MAX, UINT64_MAX - 1ULL, 0x80000000ULL, 0xFFFFFFFFULL
+        };
+        for (size_t i = 0; i < sizeof(zz_inputs) / sizeof(zz_inputs[0]); i++) {
+            int64_t sv = (int64_t)zz_inputs[i];
+            uint64_t zz = pb_zigzag_encode_i64(sv);
+            assert(pb_zigzag_decode_i64(zz) == sv);
+        }
+    }
+
+    // 9. Deterministic Python-reference differential corpus (fixed seed)
+    for (size_t i = 0; i < PB_CORPUS_LEN; i++) {
+        const PbCorpusVec *v = &PB_CORPUS[i];
+        PbMessageSummary a = pb_validate_message((const uint8_t *)v->data, v->len);
+        assert((int)a.err == v->expected_err);
+        assert(a.fields == v->expected_fields);
+        assert(a.consumed == v->expected_consumed);
+        assert(a.max_field == v->expected_max_field);
+        PbMessageSummary b = pb_validate_message((const uint8_t *)v->data, v->len);
+        assert(b.err == a.err && b.fields == a.fields);
+        assert(b.consumed == a.consumed && b.max_field == a.max_field);
+        for (unsigned int off = 0; off <= v->len; off++) {
+            PbTag tg = pb_tag_decode((const uint8_t *)v->data, v->len, off);
+            assert((int)tg.err >= 0 && (int)tg.err <= 8);
+            PbVarint vr = pb_varint_decode((const uint8_t *)v->data, v->len, off);
+            assert((int)vr.err >= 0 && (int)vr.err <= 8);
+            if (vr.err == PbErr_Ok) {
+                assert(vr.len >= 1 && off + vr.len <= v->len);
+            }
+            if (off >= v->len) {
+                assert(vr.err == PbErr_Truncated && tg.err == PbErr_Truncated);
+            }
+        }
+    }
+
+    // 10. Deterministic fixed-seed mutation & prefix sweep
+    {
+        static const uint8_t seed_varint[] = { 0x08, 0x96, 0x01, 0x10, 0x7F };
+        static const uint8_t seed_len[] = {
+            0x0A, 0x05, 'h', 'e', 'l', 'l', 'o', 0x12, 0x02, 0xAA, 0xBB
+        };
+        static const uint8_t seed_fixed[] = {
+            0x09, 1, 2, 3, 4, 5, 6, 7, 8, 0x15, 9, 10, 11, 12
+        };
+        static const uint8_t *const seeds[3] = { seed_varint, seed_len, seed_fixed };
+        static const size_t lens[3] = {
+            sizeof(seed_varint), sizeof(seed_len), sizeof(seed_fixed)
+        };
+        uint64_t rng = 0x9B0F0158ULL;
+        for (size_t iter = 0; iter < 2000; iter++) {
+            const uint8_t *seed = seeds[iter % 3];
+            size_t len = lens[iter % 3];
+            uint8_t buf[64];
+            assert(len <= sizeof(buf));
+            memcpy(buf, seed, len);
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            switch (rng % 5u) {
+                case 0:
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    len = (size_t)(rng % (len + 1u));
+                    break;
+                case 1: {
+                    if (len == 0) break;
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    buf[rng % len] ^= (uint8_t)(1u << (rng % 8u));
+                    break;
+                }
+                case 2: {
+                    if (len >= sizeof(buf)) break;
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    size_t idx = (size_t)(rng % (len + 1u));
+                    memmove(buf + idx + 1, buf + idx, len - idx);
+                    buf[idx] = (uint8_t)(rng & 0xFFu);
+                    len++;
+                    break;
+                }
+                case 3: {
+                    if (len == 0) break;
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    size_t idx = (size_t)(rng % len);
+                    memmove(buf + idx, buf + idx + 1, len - idx - 1);
+                    len--;
+                    break;
+                }
+                default: {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    len = (size_t)(rng % 16u) + 1u;
+                    for (size_t i = 0; i < len; i++) {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        buf[i] = (uint8_t)(rng & 0xFFu);
+                    }
+                    break;
+                }
+            }
+            PbMessageSummary a = pb_validate_message(buf, len);
+            PbMessageSummary b = pb_validate_message(buf, len);
+            assert((int)a.err >= 0 && (int)a.err <= 8);
+            assert(a.err == b.err && a.fields == b.fields);
+            assert(a.consumed == b.consumed && a.max_field == b.max_field);
+            if (a.err == PbErr_Ok) {
+                assert(a.consumed == (unsigned int)len);
+                assert(a.fields <= 256);
+            } else {
+                assert(a.consumed <= (unsigned int)len);
+            }
+            for (size_t off = 0; off <= len; off++) {
+                PbTag tg = pb_tag_decode(buf, (unsigned int)len, (unsigned int)off);
+                PbVarint vr = pb_varint_decode(buf, (unsigned int)len, (unsigned int)off);
+                assert((int)tg.err >= 0 && (int)tg.err <= 8);
+                assert((int)vr.err >= 0 && (int)vr.err <= 8);
+                if (tg.err == PbErr_Ok) {
+                    assert(tg.field_num >= 1 && tg.field_num <= 536870911u);
+                    assert(tg.wire_type == 0 || tg.wire_type == 1
+                        || tg.wire_type == 2 || tg.wire_type == 5);
+                }
+                if (vr.err == PbErr_Ok) {
+                    assert(vr.len >= 1 && off + vr.len <= len);
+                }
+            }
+            for (size_t pl = 0; pl <= len; pl++) {
+                PbMessageSummary p = pb_validate_message(buf, pl);
+                assert((int)p.err >= 0 && (int)p.err <= 8);
+                assert(p.consumed <= (unsigned int)pl);
+            }
+        }
+        for (int si = 0; si < 3; si++) {
+            for (size_t pl = 0; pl < lens[si]; pl++) {
+                PbMessageSummary p = pb_validate_message(seeds[si], pl);
+                assert(p.err != PbErr_Ok || p.consumed == (unsigned int)pl);
+            }
+            assert(pb_validate_message(seeds[si], lens[si]).err == PbErr_Ok);
+        }
+    }
+
+    printf(
+        "[fmx_protobuf_wire] PASS: varint/zigzag/tag/message vectors"
+        " + boundary gates + %u differential vectors",
+        (unsigned int)PB_CORPUS_LEN
+    );
     return 0;
 }
 """
+
+
+def _pb_varint_ref(buf: bytes, offset: int) -> tuple[int, int, int]:
+    """Python reference mirror of pb_varint_decode -> (err, value, len)."""
+    total = len(buf)
+    if offset >= total:
+        return (P_TRUNCATED, 0, 0)
+    pos = offset
+    acc = 0
+    shift = 0
+    for idx in range(10):
+        if pos >= total:
+            return (P_TRUNCATED, 0, 0)
+        b = buf[pos]
+        cont = b & 0x80
+        if idx == 9:
+            if cont != 0:
+                return (P_OVERLONG, 0, 0)
+            if b > 0x01:
+                return (P_OVERFLOW, 0, 0)
+        acc |= (b & 0x7F) << shift
+        pos += 1
+        if cont == 0:
+            return (P_OK, acc, pos - offset)
+        shift += 7
+    return (P_OVERLONG, 0, 0)
+
+
+def _pb_tag_ref(buf: bytes, offset: int) -> tuple[int, int, int, int]:
+    """Python reference mirror of pb_tag_decode -> (err, field_num, wire_type, len)."""
+    verr, raw, vlen = _pb_varint_ref(buf, offset)
+    if verr != P_OK:
+        return (verr, 0, 0, 0)
+    wt = raw & 7
+    field_num = raw >> 3
+    if wt in (3, 4):
+        return (P_UNSUPPORTED_GROUP, 0, 0, 0)
+    if wt not in (0, 1, 2, 5):
+        return (P_INVALID_WIRE, 0, 0, 0)
+    if field_num == 0 or field_num > 536870911:
+        return (P_INVALID_FIELD, 0, 0, 0)
+    return (P_OK, field_num, wt, vlen)
+
+
+def _pb_validate_ref(buf: bytes) -> tuple[int, int, int, int]:
+    """Python reference mirror of pb_validate_message.
+
+    Returns (err, fields, consumed, max_field).
+    """
+    total = len(buf)
+    pos = 0
+    fields = 0
+    max_field = 0
+    for _ in range(256):
+        if pos >= total:
+            return (P_OK, fields, pos, max_field)
+        if fields >= 256:
+            return (P_STEP_BUDGET, fields, pos, max_field)
+        err, fnum, wt, tlen = _pb_tag_ref(buf, pos)
+        if err != P_OK:
+            return (err, fields, pos, max_field)
+        pos += tlen
+        if wt == 0:
+            verr, _val, vlen = _pb_varint_ref(buf, pos)
+            if verr != P_OK:
+                return (verr, fields, pos, max_field)
+            pos += vlen
+        elif wt == 1:
+            if total - pos < 8:
+                return (P_TRUNCATED, fields, pos, max_field)
+            pos += 8
+        elif wt == 5:
+            if total - pos < 4:
+                return (P_TRUNCATED, fields, pos, max_field)
+            pos += 4
+        else:
+            verr, val, lvlen = _pb_varint_ref(buf, pos)
+            if verr != P_OK:
+                return (verr, fields, pos, max_field)
+            after_len = pos + lvlen
+            rem = total - after_len
+            if val > rem:
+                return (P_LENGTH_OVERFLOW, fields, after_len, max_field)
+            pos = after_len + val
+        fields += 1
+        if fnum > max_field:
+            max_field = fnum
+    return (P_STEP_BUDGET, fields, pos, max_field)
+
+
+def _pb_varint_enc(val: int, min_width: int = 1) -> bytes:
+    out = bytearray()
+    v = val
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v & 0x7F)
+    while len(out) < min_width:
+        out[-1] |= 0x80
+        out.append(0)
+    return bytes(out)
+
+
+def _pb_gen_field(rng: random.Random) -> bytes:
+    field_num = rng.choice([1, 2, 3, 15, 16, 2047, 536870911])
+    wire = rng.choice([0, 1, 2, 5])
+    tag = _pb_varint_enc((field_num << 3) | wire, rng.choice([1, 1, 2]))
+    if wire == 0:
+        values = [0, 1, 127, 128, 300, 65535, (1 << 32) - 1, (1 << 63) - 1, (1 << 64) - 1]
+        val = rng.choice(values)
+        return tag + _pb_varint_enc(val, rng.choice([1, 1, 2, 3]))
+    if wire == 1:
+        return tag + bytes(rng.randrange(256) for _ in range(8))
+    if wire == 5:
+        return tag + bytes(rng.randrange(256) for _ in range(4))
+    payload = bytes(rng.randrange(256) for _ in range(rng.randrange(6)))
+    plen = _pb_varint_enc(len(payload), rng.choice([1, 1, 2]))
+    return tag + plen + payload
+
+
+def _build_pb_corpus() -> list[bytes]:
+    rng = random.Random(0x9B0F0158)
+    inputs: list[bytes] = [b""]
+    max_tag = _pb_varint_enc((536870911 << 3) | 0)
+    bad_tag = _pb_varint_enc((536870912 << 3) | 0)
+    inputs.extend(
+        [
+            b"\x00",
+            b"\x0B",
+            b"\x0C",
+            b"\x0E",
+            b"\x0F",
+            b"\x08\x80",
+            b"\x08" + b"\x80" * 10 + b"\x00",
+            b"\x08" + b"\x80" * 9 + b"\x02",
+            b"\x08\x80\x00",
+            b"\x08\x96\x01",
+            b"\x12\x7F\x01\x02",
+            b"\x12\x80",
+            b"\x09" + b"\x01" * 7,
+            b"\x0D" + b"\x01" * 3,
+            b"\x0A\x00\x12\x00",
+            b"\x0A\x05hello",
+            max_tag + b"\x01",
+            bad_tag + b"\x01",
+            b"\x08" + _pb_varint_enc((1 << 64) - 1),
+            b"\x08\x00" * 256,
+            b"\x08\x00" * 255,
+            b"\x08\x96\x01\x12\x07testing",
+        ]
+    )
+    for _ in range(160):
+        nfields = rng.randrange(1, 6)
+        inputs.append(b"".join(_pb_gen_field(rng) for _ in range(nfields)))
+    pool = list(inputs)
+    for _ in range(600):
+        src = bytearray(rng.choice(pool))
+        op = rng.randrange(5)
+        if op == 0 and src:
+            del src[rng.randrange(len(src)) :]
+        elif op == 1 and src:
+            src[rng.randrange(len(src))] ^= 1 << rng.randrange(8)
+        elif op == 2:
+            src.insert(rng.randrange(len(src) + 1), rng.randrange(256))
+        elif op == 3 and src:
+            del src[rng.randrange(len(src))]
+        else:
+            src = bytearray(rng.randrange(256) for _ in range(rng.randrange(1, 10)))
+        if len(src) <= 600:
+            inputs.append(bytes(src))
+    return [data for data in inputs if len(data) <= 600]
+
+
+def _write_pb_corpus_header(path: Path, corpus: list[bytes]) -> None:
+    lines: list[str] = []
+    for i, data in enumerate(corpus):
+        body = ", ".join(f"0x{b:02X}" for b in data) if data else "0"
+        lines.append(f"static const uint8_t pb_v{i}[] = {{ {body} }};")
+    lines.append("typedef struct {")
+    lines.append("    const uint8_t *data;")
+    lines.append("    unsigned int len;")
+    lines.append("    int expected_err;")
+    lines.append("    unsigned int expected_fields;")
+    lines.append("    unsigned int expected_consumed;")
+    lines.append("    unsigned int expected_max_field;")
+    lines.append("} PbCorpusVec;")
+    lines.append("static const PbCorpusVec PB_CORPUS[] = {")
+    for i, data in enumerate(corpus):
+        err, fields, consumed, max_field = _pb_validate_ref(data)
+        lines.append(
+            f"    {{ pb_v{i}, {len(data)}u, {err}, {fields}u,"
+            f" {consumed}u, {max_field}u }},"
+        )
+    lines.append("};")
+    lines.append("#define PB_CORPUS_LEN (sizeof(PB_CORPUS) / sizeof(PB_CORPUS[0]))")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def run(cmd: list[str], cwd: Path) -> str:
@@ -142,6 +541,8 @@ def main() -> int:
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        pb_corpus = _build_pb_corpus()
+        _write_pb_corpus_header(work / "pb_corpus.h", pb_corpus)
         host_bin = work / "host_c"
         run(
             [
