@@ -35,21 +35,13 @@ fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)
 }
 
 @flatten
-fn ring_used(in q: SpscRing64) -> u64 {
-    return q.tail - q.head;
-}
+fn ring_used(in q: SpscRing64) -> u64 => q.tail - q.head;
 
-export "C" fn spsc_state_size() -> u64 {
-    return sizeof(SpscRing64);
-}
+export "C" fn spsc_state_size() -> u64 => sizeof(SpscRing64);
 
-export "C" fn spsc_state_align() -> u64 {
-    return 8;
-}
+export "C" fn spsc_state_align() -> u64 => 8;
 
-export "C" fn spsc_capacity() -> u64 {
-    return CAP;
-}
+export "C" fn spsc_capacity() -> u64 => CAP;
 
 export "C" fn spsc_init(inout q: SpscRing64) {
     q = SpscRing64.{
@@ -96,9 +88,7 @@ export "C" fn spsc_is_full(inout q: SpscRing64) -> i64 {
     return 0;
 }
 
-export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 {
-    return q.dropped;
-}
+export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 => q.dropped;
 
 export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
     let used: u64 = ring_used(in q);
@@ -106,12 +96,12 @@ export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
         return ERR_CORRUPT;
     }
     if used == CAP {
-        q.dropped = q.dropped + 1;
+        q.dropped += 1;
         return ERR_FULL;
     }
     let idx: i64 = (q.tail as i64) & MASK;
     slot_write(inout q, idx, val);
-    q.tail = q.tail + 1;
+    q.tail += 1;
     return OK;
 }
 
@@ -125,7 +115,7 @@ export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
     }
     let idx: i64 = (q.head as i64) & MASK;
     out_val = slot_read(in q, idx);
-    q.head = q.head + 1;
+    q.head += 1;
     return OK;
 }
 
