@@ -13,6 +13,453 @@ from pathlib import Path
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_http1.fmx"
 
+_TCHAR = frozenset(
+    b"!#$%&'*+-.^_`|~0123456789"
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_KNOWN_NON_CHUNKED_TE = frozenset({b"gzip", b"x-gzip", b"deflate", b"compress", b"x-compress"})
+_METHODS = frozenset({b"GET", b"POST", b"PUT", b"DELETE", b"HEAD"})
+
+
+class HttpPrng:
+    """Deterministic xorshift64 PRNG for fixed-seed adversarial corpora."""
+
+    def __init__(self, seed: int) -> None:
+        self.state = seed & 0xFFFFFFFFFFFFFFFF
+
+    def next_u64(self) -> int:
+        x = self.state
+        x ^= (x << 13) & 0xFFFFFFFFFFFFFFFF
+        x ^= x >> 7
+        x ^= (x << 17) & 0xFFFFFFFFFFFFFFFF
+        self.state = x
+        return x
+
+    def below(self, n: int) -> int:
+        return self.next_u64() % n
+
+
+def _http_find_line(raw: bytes, start: int, max_line: int) -> tuple[str, int]:
+    total = len(raw)
+    i = start
+    while i < total:
+        if i - start > max_line:
+            return ("err", "HeaderTooLarge")
+        b = raw[i]
+        if b == 0:
+            return ("err", "NullByte")
+        if b == 13:
+            if i + 1 >= total or raw[i + 1] != 10:
+                return ("err", "InvalidCrlf")
+            return ("ok", i)
+        if b == 10:
+            return ("err", "InvalidCrlf")
+        i += 1
+    return ("err", "TruncatedRequest")
+
+
+def _http_parse_content_length(raw: bytes, start: int, end: int) -> tuple[str, int]:
+    s = start
+    e = end
+    while s < e and raw[s] in (32, 9):
+        s += 1
+    while e > s and raw[e - 1] in (32, 9):
+        e -= 1
+    if s >= e:
+        return ("err", "InvalidContentLength")
+    if raw[s] == 45:
+        return ("err", "NegativeContentLength")
+    acc = 0
+    for ch in raw[s:e]:
+        if ch < 48 or ch > 57:
+            return ("err", "InvalidContentLength")
+        digit = ch - 48
+        if acc > (10485760 - digit) // 10:
+            return ("err", "InvalidContentLength")
+        acc = acc * 10 + digit
+    return ("ok", acc)
+
+
+def _http_parse_te(
+    raw: bytes, start: int, end: int, already_chunked: bool
+) -> tuple[str, object]:
+    if start >= end:
+        return ("err", "MalformedHeader")
+    seen = already_chunked
+    p = start
+    while True:
+        comma = raw.find(b",", p, end)
+        if comma < 0:
+            comma = end
+            has_more = False
+        else:
+            has_more = True
+        ts = p
+        te = comma
+        while ts < te and raw[ts] in (32, 9):
+            ts += 1
+        while te > ts and raw[te - 1] in (32, 9):
+            te -= 1
+        if te - ts <= 0:
+            return ("err", "MalformedHeader")
+        token = raw[ts:te]
+        for ch in token:
+            if ch not in _TCHAR:
+                return ("err", "MalformedHeader")
+        low = token.lower()
+        if low == b"chunked":
+            if seen:
+                return ("err", "RequestSmuggling")
+            seen = True
+        elif low in _KNOWN_NON_CHUNKED_TE:
+            if seen:
+                return ("err", "RequestSmuggling")
+        else:
+            return ("err", "MalformedHeader")
+        if not has_more:
+            break
+        p = comma + 1
+    return ("ok", seen)
+
+
+def _http_model(raw: bytes) -> tuple[object, ...]:
+    """Independent Python reference model of the RFC 9110/9112 parser contract."""
+    n = len(raw)
+    if n == 0 or n > 8192:
+        return ("err", "EmptyInput")
+    line = _http_find_line(raw, 0, 4096)
+    if line[0] == "err":
+        return line
+    rl_end = line[1]
+    sp1 = raw.find(b" ", 0, rl_end)
+    if sp1 < 0:
+        if raw[0:rl_end] not in _METHODS:
+            return ("err", "InvalidMethod")
+        return ("err", "InvalidTarget")
+    if raw[0:sp1] not in _METHODS:
+        return ("err", "InvalidMethod")
+
+    t_start = sp1 + 1
+    sp2 = t_start
+    while sp2 < rl_end and raw[sp2] != 32:
+        tb = raw[sp2]
+        if tb < 33 or tb > 126:
+            return ("err", "InvalidTarget")
+        sp2 += 1
+    t_len = sp2 - t_start
+    if t_len <= 0 or raw[t_start] != 47:
+        return ("err", "InvalidTarget")
+    if sp2 >= rl_end:
+        return ("err", "InvalidVersion")
+    version = raw[sp2 + 1 : rl_end]
+    if version == b"HTTP/1.0":
+        minor = 0
+    elif version == b"HTTP/1.1":
+        minor = 1
+    else:
+        return ("err", "InvalidVersion")
+
+    pos = rl_end + 2
+    header_count = 0
+    has_cl = False
+    content_length = 0
+    has_te = False
+    te_chunked = False
+    while True:
+        line = _http_find_line(raw, pos, 4096)
+        if line[0] == "err":
+            return line
+        line_end = line[1]
+        if line_end == pos:
+            pos = line_end + 2
+            break
+        if header_count >= 64:
+            return ("err", "TooManyHeaders")
+        colon = pos
+        while colon < line_end and raw[colon] != 58:
+            if raw[colon] not in _TCHAR:
+                return ("err", "MalformedHeader")
+            colon += 1
+        if colon - pos <= 0 or colon >= line_end:
+            return ("err", "MalformedHeader")
+        val_start = colon + 1
+        val_end = line_end
+        while val_start < val_end and raw[val_start] in (32, 9):
+            val_start += 1
+        while val_end > val_start and raw[val_end - 1] in (32, 9):
+            val_end -= 1
+        for vb in raw[val_start:val_end]:
+            if (vb < 32 and vb != 9) or vb == 127:
+                return ("err", "MalformedHeader")
+        name_lower = raw[pos:colon].lower()
+        if name_lower == b"content-length":
+            if has_cl:
+                return ("err", "DuplicateContentLength")
+            parsed = _http_parse_content_length(raw, val_start, val_end)
+            if parsed[0] == "err":
+                return parsed
+            has_cl = True
+            content_length = int(parsed[1])
+        if name_lower == b"transfer-encoding":
+            has_te = True
+            if has_cl:
+                return ("err", "RequestSmuggling")
+            parsed_te = _http_parse_te(raw, val_start, val_end, te_chunked)
+            if parsed_te[0] == "err":
+                return parsed_te
+            te_chunked = bool(parsed_te[1])
+        if has_cl and has_te:
+            return ("err", "RequestSmuggling")
+        header_count += 1
+        pos = line_end + 2
+
+    body_len = 0
+    if has_cl:
+        if n - pos < content_length:
+            return ("err", "TruncatedBody")
+        body_len = content_length
+    return ("ok", te_chunked, has_cl, body_len, header_count, minor)
+
+
+def _http_diff_cases() -> list[tuple[str, bytes]]:
+    cases: list[tuple[str, bytes]] = []
+    seen: set[bytes] = set()
+
+    def add(label: str, raw: bytes) -> None:
+        if raw and raw not in seen:
+            seen.add(raw)
+            cases.append((label, raw))
+
+    methods = [b"GET", b"POST", b"PUT", b"DELETE", b"HEAD"]
+    versions = [b"HTTP/1.1", b"HTTP/1.0"]
+    body_opts = [(None, b""), (b"0", b""), (b"5", b"abcde"), (b"5", b"abc")]
+    for method in methods:
+        for ver in versions:
+            for idx, (cl, body) in enumerate(body_opts):
+                headers = b"Host: example.com\r\n"
+                if cl is not None:
+                    headers += b"Content-Length: " + cl + b"\r\n"
+                raw = method + b" /p?q=1#f " + ver + b"\r\n" + headers + b"\r\n" + body
+                add(f"base-{method.decode().lower()}-{ver[-3:]}-{idx}", raw)
+
+    te_vals = [
+        b"chunked",
+        b"CHUNKED",
+        b"gzip, chunked",
+        b"deflate, chunked",
+        b"x-compress, chunked",
+        b"gzip",
+        b"identity-bogus",
+        b"chunked, gzip",
+        b"chunked, chunked",
+        b"gzip, chunked, deflate",
+        b"",
+        b" ",
+        b", chunked",
+        b"chunked,",
+        b"gzip,,chunked",
+        b"chunk ed",
+        b"chunked;q=1",
+        b"chunked\t",
+    ]
+    for i, te in enumerate(te_vals):
+        for with_cl in (0, 1):
+            headers = b"Host: a\r\nTransfer-Encoding: " + te + b"\r\n"
+            if with_cl:
+                headers += b"Content-Length: 0\r\n"
+            raw = b"POST /u HTTP/1.1\r\n" + headers + b"\r\n"
+            add(f"te-{i}-cl{with_cl}", raw)
+
+    cl_vals = [
+        b"0",
+        b"5",
+        b" 5 ",
+        b"+5",
+        b"-0",
+        b"-1",
+        b"5a",
+        b"",
+        b"5, 5",
+        b"10485760",
+        b"10485761",
+        b"999999999999999999999999",
+        b"00005",
+        b"0x10",
+        b"5\t",
+        b"-",
+        b" -1 ",
+    ]
+    for i, cl in enumerate(cl_vals):
+        raw = b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: " + cl + b"\r\n\r\nabcde"
+        add(f"cl-{i}", raw)
+
+    defects = [
+        b"GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: \x01bad\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: ok\x80high\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: ok\x7fdel\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: a\nb\r\n\r\n",
+        b"GET / HTTP/1.1\r\nX: a\x00b\r\n\r\n",
+        b"get / HTTP/1.1\r\n\r\n",
+        b"BOGUS\r\n\r\n",
+        b"GET\r\n\r\n",
+        b"GET  / HTTP/1.1\r\n\r\n",
+        b"GET / HTTP/1.1 \r\n\r\n",
+        b"GET / HTTP/1.2\r\n\r\n",
+        b"GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nabcde",
+        b"GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: zz\r\n\r\nabcde",
+        b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n"
+        b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /a\x7fb HTTP/1.1\r\n\r\n",
+        b"GET /a\x80b HTTP/1.1\r\n\r\n",
+        b"GET /a?b=c#d HTTP/1.1\r\n\r\n",
+        b"DELETE / HTTP/1.0\r\nContent-Length: 0\r\n\r\n",
+    ]
+    for i, raw in enumerate(defects):
+        add(f"defect-{i}", raw)
+
+    for count, label in ((64, "hdr-64"), (65, "hdr-65")):
+        raw = b"GET / HTTP/1.1\r\n" + b"X-H: 1\r\n" * count + b"\r\n"
+        add(label, raw)
+
+    for content_len, label in ((4091, "hline-4096"), (4092, "hline-4097")):
+        raw = b"GET / HTTP/1.1\r\nX-H: " + b"A" * content_len + b"\r\n\r\n"
+        add(label, raw)
+
+    base = (
+        b"POST /items/42?x=1 HTTP/1.1\r\nHost: a\r\n"
+        b"Transfer-Encoding: gzip, chunked\r\n\r\n"
+    )
+    for cut in range(0, len(base), 5):
+        add(f"trunc-{cut}", base[:cut])
+
+    prng = HttpPrng(0x159159)
+    methods_pool = [b"GET", b"POST", b"PUT", b"DELETE", b"HEAD"]
+    versions_pool = [b"HTTP/1.1", b"HTTP/1.0"]
+    target_alpha = b"/abcXYZ019-._~%?=&"
+    te_pool = [b"chunked", b"gzip, chunked", b"gzip", b"chunked, gzip", b"identity"]
+    for idx in range(120):
+        method = methods_pool[prng.below(len(methods_pool))]
+        ver = versions_pool[prng.below(2)]
+        target = b"/" + bytes(
+            target_alpha[prng.below(len(target_alpha))] for _ in range(prng.below(10))
+        )
+        headers = [b"Host: example.com"]
+        if prng.below(2) == 0:
+            headers.append(b"Content-Length: " + str(prng.below(9)).encode())
+        if prng.below(3) == 0:
+            te = te_pool[prng.below(len(te_pool))]
+            headers.append(b"Transfer-Encoding: " + te)
+        if prng.below(2) == 0:
+            vlen = prng.below(5)
+            headers.append(
+                b"X-Tag: " + bytes(b"abcdefghij"[prng.below(10)] for _ in range(vlen))
+            )
+        raw = method + b" " + target + b" " + ver + b"\r\n"
+        raw += b"\r\n".join(headers) + b"\r\n\r\n"
+        if prng.below(5) == 0:
+            raw += bytes(b"xyz"[prng.below(3)] for _ in range(prng.below(8)))
+        add(f"gen-{idx}", raw)
+
+    mut_base = (
+        b"POST /api/v1/items HTTP/1.1\r\nHost: api.local\r\n"
+        b"Content-Length: 11\r\n\r\nhello=world"
+    )
+    mutate_bytes = [0, 1, 10, 13, 32, 58, 65, 127, 128, 255]
+    for idx in range(60):
+        buf = bytearray(mut_base)
+        for _ in range(1 + prng.below(3)):
+            pos = prng.below(len(buf))
+            buf[pos] = mutate_bytes[prng.below(len(mutate_bytes))]
+        if prng.below(4) == 0:
+            buf = buf[: prng.below(len(buf) + 1)]
+        add(f"mut-{idx}", bytes(buf))
+
+    return cases
+
+
+def _render_c_byte_array(name: str, blob: bytes) -> str:
+    lines = [f"static const uint8_t {name}[] = {{"]
+    for i in range(0, len(blob), 16):
+        chunk = ", ".join(f"0x{b:02x}" for b in blob[i : i + 16])
+        lines.append(f"    {chunk},")
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def _build_http_diff_corpus() -> str:
+    cases = _http_diff_cases()
+    blob = bytearray()
+    rows: list[str] = []
+    for label, raw in cases:
+        offset = len(blob)
+        blob.extend(raw)
+        expected = _http_model(raw)
+        if expected[0] == "err":
+            rows.append(
+                f'    {{"{label}", {offset}, {len(raw)}, 1, '
+                f"(int32_t)HttpErr_Tag_{expected[1]}, 0, 0, 0, 0}},"
+            )
+        else:
+            _, is_chunked, has_cl, body_len, hcount, _minor = expected
+            rows.append(
+                f'    {{"{label}", {offset}, {len(raw)}, 0, -1, '
+                f"{int(bool(is_chunked))}, {int(bool(has_cl))}, "
+                f"{int(body_len)}, {int(hcount)}}},"
+            )
+    blob_bytes = bytes(blob) if blob else b"\x00"
+    parts = [
+        _render_c_byte_array("HTTP_DATA", blob_bytes),
+        "",
+        "typedef struct {",
+        "    const char *label;",
+        "    int32_t offset;",
+        "    int32_t len;",
+        "    int32_t is_err;",
+        "    int32_t err_tag;",
+        "    int32_t is_chunked;",
+        "    int32_t has_cl;",
+        "    int64_t body_len;",
+        "    int64_t header_count;",
+        "} HttpDiffCase;",
+        "",
+        "static const HttpDiffCase HTTP_DIFF_CASES[] = {",
+        *rows,
+        "};",
+        "",
+        "static void run_http_differential(void) {",
+        "    size_t ncases = sizeof(HTTP_DIFF_CASES) / sizeof(HTTP_DIFF_CASES[0]);",
+        "    for (size_t i = 0; i < ncases; i++) {",
+        "        const HttpDiffCase *c = &HTTP_DIFF_CASES[i];",
+        "        const char *raw = (const char *)(HTTP_DATA + (size_t)c->offset);",
+        "        HttpRequest *req = alloc_req(raw, (size_t)c->len);",
+        "        auto res = http_parse_request(req);",
+        "        if (c->is_err) {",
+        "            if (res.is_ok || (int32_t)res.u.err.tag != c->err_tag) {",
+        "                fprintf(stderr, \"DIFF [%s]: expected err %d, got is_ok=%d tag=%d\\n\",",
+        "                    c->label, (int)c->err_tag, (int)res.is_ok,",
+        "                    res.is_ok ? -1 : (int)res.u.err.tag);",
+        "                abort();",
+        "            }",
+        "        } else if (!res.is_ok",
+        "            || (int32_t)res.u.ok.is_chunked != c->is_chunked",
+        "            || (int32_t)res.u.ok.has_content_length != c->has_cl",
+        "            || res.u.ok.body_len != c->body_len",
+        "            || res.u.ok.header_count != c->header_count) {",
+        "            fprintf(stderr, \"DIFF [%s]: ok fields mismatch\\n\", c->label);",
+        "            abort();",
+        "        }",
+        "        free(req);",
+        "    }",
+        "    printf(\"[http1] deterministic differential corpus: %zu cases PASS\\n\", ncases);",
+        "}",
+    ]
+    return "\n".join(parts)
+
+
 HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -79,6 +526,184 @@ static void expect_err(
     }
     free(req);
 }
+
+typedef struct {
+    int8_t is_ok;
+    int32_t err_tag;
+    uint32_t method_code;
+    uint32_t version_minor;
+    int64_t target_start;
+    int64_t target_len;
+    int64_t header_count;
+    int64_t body_len;
+    int32_t has_cl;
+    int32_t chunked;
+} HttpSig;
+
+static uint64_t http_next_u64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static HttpSig parse_sig(const char *raw, size_t len) {
+    HttpSig sig;
+    memset(&sig, 0, sizeof(sig));
+    HttpRequest *req = alloc_req(raw, len);
+    auto res = http_parse_request(req);
+    if (res.is_ok) {
+        sig.is_ok = 1;
+        sig.err_tag = -1;
+        sig.method_code = res.u.ok.method_code;
+        sig.version_minor = res.u.ok.version_minor;
+        sig.target_start = res.u.ok.target_start;
+        sig.target_len = res.u.ok.target_len;
+        sig.header_count = res.u.ok.header_count;
+        sig.body_len = res.u.ok.body_len;
+        sig.has_cl = res.u.ok.has_content_length ? 1 : 0;
+        sig.chunked = res.u.ok.is_chunked ? 1 : 0;
+    } else {
+        sig.err_tag = (int32_t)res.u.err.tag;
+    }
+    free(req);
+    return sig;
+}
+
+static void run_http_truncation_sweep(void) {
+    const char *seeds[] = {
+        "GET /index.html HTTP/1.1\r\nHost: example.com\r\n"
+        "User-Agent: fmx/1.0\r\n\r\n",
+        "POST /api/v1/items HTTP/1.1\r\nHost: api.local\r\n"
+        "Content-Length: 11\r\n\r\nhello=world",
+        "PUT /res/42 HTTP/1.0\r\nContent-Length: 4\r\n\r\nabcd",
+        "DELETE /res/42 HTTP/1.1\r\nHost: api.local\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: api.local\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n",
+    };
+    size_t nseeds = sizeof(seeds) / sizeof(seeds[0]);
+    size_t checked = 0;
+    for (size_t s = 0; s < nseeds; s++) {
+        size_t full = strlen(seeds[s]);
+        HttpSig ok_sig = parse_sig(seeds[s], full);
+        assert(ok_sig.is_ok == 1);
+        for (size_t n = 0; n < full; n++) {
+            HttpSig a = parse_sig(seeds[s], n);
+            HttpSig b = parse_sig(seeds[s], n);
+            assert(a.is_ok == 0);
+            assert(a.err_tag == b.err_tag);
+            checked++;
+        }
+    }
+    printf("[http1] truncation sweep: %zu strict prefixes rejected deterministically\n", checked);
+}
+
+static void run_http_mutation_fuzz(void) {
+    const char *seeds[] = {
+        "GET /index.html HTTP/1.1\r\nHost: example.com\r\n"
+        "User-Agent: fmx/1.0\r\n\r\n",
+        "POST /api/v1/items HTTP/1.1\r\nHost: api.local\r\n"
+        "Content-Length: 11\r\n\r\nhello=world",
+        "PUT /res/42 HTTP/1.0\r\nContent-Length: 4\r\n\r\nabcd",
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: a\r\n"
+        "Transfer-Encoding: x-gzip, x-compress, compress, chunked\r\n\r\n",
+    };
+    size_t nseeds = sizeof(seeds) / sizeof(seeds[0]);
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    uint8_t buf[256];
+    for (int iter = 0; iter < 800; iter++) {
+        const char *base = seeds[(size_t)iter % nseeds];
+        size_t blen = strlen(base);
+        if (blen > sizeof(buf)) {
+            blen = sizeof(buf);
+        }
+        memcpy(buf, base, blen);
+        int nmut = 1 + (int)(http_next_u64(&state) % 4);
+        for (int m = 0; m < nmut; m++) {
+            size_t pos = (size_t)(http_next_u64(&state) % blen);
+            buf[pos] = (uint8_t)(http_next_u64(&state) & 0xFF);
+        }
+        size_t nlen = blen;
+        if (http_next_u64(&state) % 4 == 0) {
+            nlen = (size_t)(http_next_u64(&state) % (blen + 1));
+        }
+        HttpSig a = parse_sig((const char *)buf, nlen);
+        HttpSig b = parse_sig((const char *)buf, nlen);
+        assert(a.is_ok == b.is_ok);
+        assert(a.err_tag == b.err_tag);
+        assert(a.method_code == b.method_code && a.version_minor == b.version_minor);
+        assert(a.header_count == b.header_count && a.body_len == b.body_len);
+        assert(a.has_cl == b.has_cl && a.chunked == b.chunked);
+        if (a.is_ok) {
+            assert(a.header_count >= 0 && a.header_count <= 64);
+            assert(a.target_len > 0 && a.body_len >= 0);
+        }
+
+        HttpRequest *req = alloc_req((const char *)buf, nlen);
+        (void)http_parse_request(req);
+        (void)http_request_method(req);
+        int64_t hc = http_request_header_count(req);
+        assert(hc >= 0 && hc <= 64);
+        for (int64_t hi = -1; hi <= hc + 1; hi++) {
+            for (int64_t fi = -1; fi <= 4; fi++) {
+                int64_t sp = http_request_header_span(req, hi, fi);
+                if (hi < 0 || hi >= hc || fi < 0 || fi >= 4) {
+                    assert(sp == -1);
+                } else {
+                    assert(sp >= 0 && (size_t)sp <= nlen);
+                }
+            }
+        }
+        free(req);
+    }
+    printf("[http1] fixed-seed mutation fuzz: 800 iterations PASS\n");
+}
+
+static void run_http_edge_cases(void) {
+    const char *e1 = "GET / HTTP/1.1\r\nHost : a\r\n\r\n";
+    expect_err("ws-before-colon", e1, strlen(e1), HttpErr_Tag_MalformedHeader);
+    const char *e2 = "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n";
+    expect_err("obs-fold-generic", e2, strlen(e2), HttpErr_Tag_MalformedHeader);
+    const char *e3 = "GET / HTTP/1.1\r\nHost: a\r\nX: \001bad\r\n\r\n";
+    expect_err("ctrl-in-value", e3, strlen(e3), HttpErr_Tag_MalformedHeader);
+    const char *e4 = "GET / HTTP/1.1\r\nHost: a\r\nX: \177del\r\n\r\n";
+    expect_err("del-in-value", e4, strlen(e4), HttpErr_Tag_MalformedHeader);
+    const char *e5 = "GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n";
+    expect_err("cr-in-header", e5, strlen(e5), HttpErr_Tag_InvalidCrlf);
+    const char *e6 = "GET / HTTP/1.1\r\nHost: a\r\nX: a\nb\r\n\r\n";
+    expect_err("lf-in-header", e6, strlen(e6), HttpErr_Tag_InvalidCrlf);
+    const char e7[] = "GET / HTTP/1.1\r\nHost: a\r\nX: a\0b\r\n\r\n";
+    expect_err("nul-in-value", e7, sizeof(e7) - 1, HttpErr_Tag_NullByte);
+    const char *e8 = "POST /u HTTP/1.1\r\nContent-Length: +5\r\n\r\nabcde";
+    expect_err("cl-plus", e8, strlen(e8), HttpErr_Tag_InvalidContentLength);
+    const char *e9 = "POST /u HTTP/1.1\r\nContent-Length: \r\n\r\n";
+    expect_err("cl-empty", e9, strlen(e9), HttpErr_Tag_InvalidContentLength);
+    const char *e10 = "POST /u HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nabcde";
+    expect_err("cl-list", e10, strlen(e10), HttpErr_Tag_InvalidContentLength);
+    const char *e11 = "POST /u HTTP/1.1\r\nContent-Length: 10485761\r\n\r\n";
+    expect_err("cl-over-max", e11, strlen(e11), HttpErr_Tag_InvalidContentLength);
+    const char *e12 = "GET  / HTTP/1.1\r\n\r\n";
+    expect_err("double-space-target", e12, strlen(e12), HttpErr_Tag_InvalidTarget);
+    const char *e13 = "GET / HTTP/1.1 \r\n\r\n";
+    expect_err("version-trailing-space", e13, strlen(e13), HttpErr_Tag_InvalidVersion);
+    const char *e14 =
+        "GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nabcde";
+    expect_err("dup-cl-equal", e14, strlen(e14), HttpErr_Tag_DuplicateContentLength);
+    const char *e15 = "POST /u HTTP/1.1\r\nContent-Length: 00005\r\n\r\nabcde";
+    expect_ok(e15, strlen(e15), HttpMethod_Post, 1, 1, 5, "/u");
+    const char *e16 = "GET / HTTP/1.1\r\nHost: a\r\nX: ok\200high\r\n\r\n";
+    expect_ok(e16, strlen(e16), HttpMethod_Get, 1, 2, 0, "/");
+    printf("[http1] extra edge cases: 16 PASS\n");
+}
+
+/* __HTTP_DIFF_CORPUS__ */
 
 int main(void) {
     // --- 5 Valid HTTP/1.1 & HTTP/1.0 requests ---
@@ -370,6 +995,11 @@ int main(void) {
         " chunked\r\n\r\n";
     expect_err("te-obs-fold", te_adv_19, strlen(te_adv_19), HttpErr_Tag_MalformedHeader);
 
+    run_http_edge_cases();
+    run_http_truncation_sweep();
+    run_http_mutation_fuzz();
+    run_http_differential();
+
     printf(
         "fmx_http1 C23 ASan+UBSan PASS (valid=11, adversarial=43, state_size=%zuB)\n",
         sizeof(HttpRequest)
@@ -429,7 +1059,10 @@ def main() -> int:
         )
 
         host_c = work / "host_c.c"
-        host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        host_c.write_text(
+            HOST_C_SOURCE.replace("/* __HTTP_DIFF_CORPUS__ */", _build_http_diff_corpus()),
+            encoding="utf-8",
+        )
         host_bin = work / "host_c"
         run(
             [
