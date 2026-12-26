@@ -193,6 +193,207 @@ int main(void) {
     assert(out_b.tdata == beats[2].tdata && axis_beat_is_last(&out_b) == 1);
     assert(axis_skid_out_valid(&sb) == 0);
 
+    // 7. Exhaustive TKEEP helper corpus over all 256 byte masks
+    for (uint32_t m = 0; m < 256; ++m) {
+        uint32_t want_pc = 0;
+        for (uint32_t b = 0; b < 8; ++b) {
+            if (((m >> b) & 1U) != 0U) {
+                want_pc++;
+            }
+        }
+        assert(axis_tkeep_popcount((uint8_t)m) == want_pc);
+        assert(axis_tkeep_is_contiguous((uint8_t)m) == (((m & (m + 1U)) == 0U) ? 1 : 0));
+        if (m < 9U) {
+            assert(axis_tkeep_for_len(m) == (uint8_t)((1U << m) - 1U));
+        }
+    }
+    assert(axis_tkeep_for_len(9) == 0xFF);
+    assert(axis_tkeep_for_len(1000) == 0xFF);
+
+    // 8. Pack/unpack empty frame, max 512-byte frame & size gates
+    {
+        uint8_t dummy[1] = { 0 };
+        AxisBeat64 eb[64];
+        AxisFrameHeader eh;
+        int64_t eb_n = axis_pack_frame(dummy, 0, 1, 2, 3, eb, 1, &eh);
+        assert(eb_n == 1);
+        assert(eh.frame_bytes == 0 && eh.beat_count == 1);
+        assert(eb[0].tkeep == 0x00 && axis_beat_is_last(&eb[0]) == 1);
+        uint8_t un_empty[1] = { 0 };
+        uint64_t elen = 99;
+        assert(axis_unpack_frame(eb, 1, un_empty, 1, &elen) == 1);
+        assert(elen == 0);
+
+        uint8_t p512[512];
+        for (size_t i = 0; i < sizeof(p512); ++i) {
+            p512[i] = (uint8_t)(i * 7U + 3U);
+        }
+        assert(axis_pack_frame(p512, sizeof(p512), 0, 0, 0, eb, 63, &eh) == -3);
+        int64_t max_n = axis_pack_frame(p512, sizeof(p512), 0, 0, 0, eb, 64, &eh);
+        assert(max_n == 64);
+        assert(eh.frame_bytes == 512 && eh.beat_count == 64);
+        assert(axis_beat_is_last(&eb[63]) == 1 && eb[63].tkeep == 0xFF);
+        uint8_t un512[512];
+        uint64_t ulen = 0;
+        assert(axis_unpack_frame(eb, 64, un512, 511, &ulen) == -3);
+        assert(axis_unpack_frame(eb, 64, un512, 512, &ulen) == 64);
+        assert(ulen == 512 && memcmp(p512, un512, 512) == 0);
+
+        uint8_t p513[513];
+        memset(p513, 0x55, sizeof(p513));
+        assert(axis_pack_frame(p513, sizeof(p513), 0, 0, 0, eb, 64, &eh) == -8);
+        assert(axis_unpack_frame(eb, 0, un512, 512, &ulen) == -2);
+        assert(axis_unpack_frame(eb, 65, un512, 512, &ulen) == -8);
+    }
+
+    // 9. Unpack malformed beat corpus: flags, TKEEP and TLAST violations
+    {
+        uint8_t out[64] = { 0 };
+        uint64_t out_n = 0;
+        AxisBeat64 mb[3];
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+
+        mb[0].flags = (uint8_t)(mb[0].flags & ~2U);
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -6);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[0].tkeep = 0xFE;
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -4);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[0].tkeep = 0x00;
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -4);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[1].tkeep = 0x80;
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -4);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[2].tkeep = 0xF0;
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -4);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[0].flags = (uint8_t)(mb[0].flags | 1U);
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -7);
+
+        memcpy(mb, beats, sizeof(AxisBeat64) * 3);
+        mb[1].flags = (uint8_t)(mb[1].flags | 1U);
+        assert(axis_unpack_frame(mb, 3, out, sizeof(out), &out_n) == -7);
+    }
+
+    // 10. FIFO wrap-around, corrupt-count and pop-empty corpus
+    {
+        axis_fifo_init(&fifo);
+        AxisBeat64 popped;
+        assert(axis_fifo_pop(&fifo, &popped) == -2);
+        fifo.count = 33;
+        assert(axis_fifo_len(&fifo) == 32);
+        assert(axis_fifo_free(&fifo) == 0);
+        uint32_t dropped_before = fifo.dropped;
+        assert(axis_fifo_push(&fifo, beats[0]) == -1);
+        assert(fifo.dropped == dropped_before + 1);
+        assert(axis_fifo_drain_frame(&fifo, drained, 8) == -8);
+        axis_fifo_init(&fifo);
+        for (int i = 0; i < 40; ++i) {
+            AxisBeat64 b = beats[i % 3];
+            b.tdata = (uint64_t)i;
+            assert(axis_fifo_push(&fifo, b) == 0);
+            if (i >= 31) {
+                assert(axis_fifo_pop(&fifo, &popped) == 0);
+                assert(popped.tdata == (uint64_t)(i - 31));
+            }
+        }
+        while (axis_fifo_len(&fifo) > 0) {
+            assert(axis_fifo_pop(&fifo, &popped) == 0);
+        }
+        assert(axis_fifo_pop(&fifo, &popped) == -2);
+    }
+
+    // 11. Seeded FIFO random push/pop model differential
+    {
+        uint32_t rng = 0xC0FFEE11U;
+        AxisBeat64 model[32];
+        size_t mhead = 0, mtail = 0, mcnt = 0;
+        axis_fifo_init(&fifo);
+        for (int iter = 0; iter < 3000; ++iter) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            uint32_t op = rng % 2U;
+            if (op == 0) {
+                AxisBeat64 b = beats[rng % 3U];
+                b.tdata = (uint64_t)iter;
+                int64_t rc = axis_fifo_push(&fifo, b);
+                if (mcnt == 32) {
+                    assert(rc == -1);
+                } else {
+                    assert(rc == 0);
+                    model[mtail] = b;
+                    mtail = (mtail + 1) % 32;
+                    mcnt++;
+                }
+            } else {
+                AxisBeat64 got;
+                int64_t rc = axis_fifo_pop(&fifo, &got);
+                if (mcnt == 0) {
+                    assert(rc == -2);
+                } else {
+                    assert(rc == 0);
+                    assert(memcmp(&got, &model[mhead], sizeof(AxisBeat64)) == 0);
+                    mhead = (mhead + 1) % 32;
+                    mcnt--;
+                }
+            }
+            assert(axis_fifo_len(&fifo) == (uint32_t)mcnt);
+            assert(fifo.count == (uint32_t)mcnt);
+            assert(axis_fifo_free(&fifo) == (uint32_t)(32 - mcnt));
+        }
+    }
+
+    // 12. Seeded SkidBuffer 2-entry model differential
+    {
+        uint32_t rng = 0xC0FFEE12U;
+        AxisBeat64 model[2];
+        size_t mcnt = 0;
+        axis_skid_init(&sb);
+        AxisBeat64 outb;
+        memset(&outb, 0, sizeof(outb));
+        uint64_t seq = 1;
+        for (int iter = 0; iter < 2000; ++iter) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            uint8_t in_valid = (uint8_t)(rng & 1U);
+            uint8_t out_ready = (uint8_t)((rng >> 1) & 1U);
+            AxisBeat64 inb = beats[rng % 3U];
+            inb.tdata = seq++;
+            int64_t want = 0;
+            if (mcnt > 0 && out_ready != 0) {
+                want |= 2;
+            }
+            if (in_valid != 0 && mcnt < 2) {
+                want |= 1;
+            }
+            int64_t res = axis_skid_step(&sb, in_valid, inb, out_ready, &outb);
+            assert(res == want);
+            if ((res & 2) != 0) {
+                assert(memcmp(&outb, &model[0], sizeof(AxisBeat64)) == 0);
+                if (mcnt == 2) {
+                    model[0] = model[1];
+                    mcnt = 1;
+                } else {
+                    mcnt = 0;
+                }
+            }
+            if ((res & 1) != 0) {
+                assert(mcnt < 2);
+                model[mcnt++] = inb;
+            }
+            assert(axis_skid_in_ready(&sb) == (mcnt < 2 ? 1 : 0));
+            assert(axis_skid_out_valid(&sb) == (mcnt > 0 ? 1 : 0));
+        }
+    }
+
     printf(
         "[fmx_axi_stream] PASS: @packed 15B/11B structs, TKEEP/TLAST frame codec, "
         "AxisFifo32 & AxisSkidBuf backpressure gates"

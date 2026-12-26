@@ -196,6 +196,101 @@ int main(void) {
     assert(cobs_decode(dec, sizeof(dec), zero_code, 0) == -3);
     assert(cobs_encode(enc, 0, c2_in, 4) == -1);
 
+    /* 8. Extended malformed corpus for SLIP */
+    {
+        const uint8_t lone_esc[] = { 0xDB };
+        assert(slip_decode(dec, sizeof(dec), lone_esc, 1) == -2);
+        const uint8_t lead_esc[] = { 0xC0, 0xDB };
+        assert(slip_decode(dec, sizeof(dec), lead_esc, 2) == -2);
+        const uint8_t triple_end[] = { 0xC0, 0xC0, 0xC0 };
+        assert(slip_decode(dec, sizeof(dec), triple_end, 3) == -5);
+        const uint8_t esc_after_end[] = { 'a', 0xC0, 0xDB };
+        assert(slip_decode(dec, sizeof(dec), esc_after_end, 3) == -5);
+        const uint8_t double_lead_end[] = { 0xC0, 0xC0 };
+        assert(slip_decode(dec, sizeof(dec), double_lead_end, 2) == 0);
+        const uint8_t esc_invalid_1[] = { 0xDB, 0x00, 0xC0 };
+        assert(slip_decode(dec, sizeof(dec), esc_invalid_1, 3) == -3);
+        const uint8_t esc_invalid_2[] = { 0xDB, 0xDB, 0xC0 };
+        assert(slip_decode(dec, sizeof(dec), esc_invalid_2, 3) == -3);
+        const uint8_t esc_invalid_3[] = { 0xDB, 0xFF, 0xC0 };
+        assert(slip_decode(dec, sizeof(dec), esc_invalid_3, 3) == -3);
+        assert(slip_decode(dec, (size_t)(sizeof(raw1) - 1), exp1, sizeof(exp1)) == -1);
+        /* Back-to-back framed stream decodes one frame at a time */
+        uint8_t b2b[640];
+        b2b[0] = 0xC0;
+        memcpy(b2b + 1, exp1, sizeof(exp1));
+        memcpy(b2b + 1 + sizeof(exp1), exp1, sizeof(exp1));
+        n = slip_decode(dec, sizeof(dec), b2b, 1 + sizeof(exp1));
+        assert(n == (int64_t)sizeof(raw1) && memcmp(dec, raw1, sizeof(raw1)) == 0);
+    }
+
+    /* 9. Extended malformed corpus for COBS */
+    {
+        const uint8_t trunc_ff[] = { 0xFF, 0x01, 0x02, 0x03 };
+        assert(cobs_decode(dec, sizeof(dec), trunc_ff, sizeof(trunc_ff)) == -3);
+        const uint8_t lone_ff[] = { 0xFF };
+        assert(cobs_decode(dec, sizeof(dec), lone_ff, 1) == -3);
+        const uint8_t lone_02[] = { 0x02 };
+        assert(cobs_decode(dec, sizeof(dec), lone_02, 1) == -3);
+        const uint8_t trailing_zero_code[] = { 0x01, 0x00 };
+        assert(cobs_decode(dec, sizeof(dec), trailing_zero_code, 2) == -2);
+        const uint8_t emb_zero_data[] = { 0x02, 0x00 };
+        assert(cobs_decode(dec, sizeof(dec), emb_zero_data, 2) == -2);
+        const uint8_t zero_mid[] = { 0x01, 0x00, 0x01 };
+        assert(cobs_decode(dec, sizeof(dec), zero_mid, 3) == -2);
+        const uint8_t valid_enc[] = { 0x02, 0x41 };
+        assert(cobs_decode(dec, 0, valid_enc, 2) == -1);
+        const uint8_t valid_two[] = { 0x02, 0x41, 0x01 };
+        assert(cobs_decode(dec, 1, valid_two, 3) == -1);
+    }
+
+    /* 10. Seeded round-trip + mutation fuzz corpus (SLIP and COBS) */
+    {
+        uint32_t rng = 0xC0FFEE10U;
+        uint8_t fraw[300];
+        for (int iter = 0; iter < 800; ++iter) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            size_t flen = (size_t)(rng % 257U);
+            for (size_t i = 0; i < flen; ++i) {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                fraw[i] = (uint8_t)(rng & 0xFFU);
+            }
+            int64_t slen = slip_encode(enc, sizeof(enc), fraw, flen);
+            assert(slen >= 1 && slen <= (int64_t)sizeof(enc));
+            int64_t sdlen = slip_decode(dec, sizeof(dec), enc, (size_t)slen);
+            assert(sdlen == (int64_t)flen);
+            if (flen > 0) {
+                assert(memcmp(dec, fraw, flen) == 0);
+            }
+            int64_t clen = cobs_encode(enc, sizeof(enc), fraw, flen);
+            assert(clen >= 1 && clen <= (int64_t)sizeof(enc));
+            for (int64_t j = 0; j < clen; ++j) {
+                assert(enc[j] != 0x00);
+            }
+            int64_t cdlen = cobs_decode(dec, sizeof(dec), enc, (size_t)clen);
+            assert(cdlen == (int64_t)flen);
+            if (flen > 0) {
+                assert(memcmp(dec, fraw, flen) == 0);
+            }
+            /* Mutate encoded byte and random output capacity: decoders must
+               return a bounded status without OOB/UB under sanitizers. */
+            size_t mpos = (size_t)((rng >> 3) % (uint32_t)slen);
+            enc[mpos] ^= (uint8_t)((rng & 0x7FU) | 1U);
+            int64_t smrc = slip_decode(dec, (size_t)(rng % 641U), enc, (size_t)slen);
+            assert(smrc >= -5 && smrc <= (int64_t)sizeof(dec));
+            mpos = (size_t)((rng >> 5) % (uint32_t)clen);
+            int64_t clen_mut = cobs_encode(enc, sizeof(enc), fraw, flen);
+            assert(clen_mut == clen);
+            enc[mpos] ^= (uint8_t)((rng & 0x7FU) | 1U);
+            int64_t cmrc = cobs_decode(dec, (size_t)(rng % 641U), enc, (size_t)clen);
+            assert(cmrc >= -3 && cmrc <= (int64_t)sizeof(dec));
+        }
+    }
+
     printf("[fmx_slip_cobs] PASS: RFC 1055 SLIP + COBS vectors/roundtrip + adversarial gates");
     return 0;
 }
