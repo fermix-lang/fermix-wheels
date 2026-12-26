@@ -253,10 +253,7 @@ export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8])
             n = n >> 4;
         }
     }
-    var width: usize = min_width as usize;
-    if width > 16 {
-        width = 16;
-    }
+    let width: usize = min_width as usize;
     var total: usize = count;
     if width > total {
         total = width;
@@ -363,20 +360,17 @@ export "C" fn parse_u64_hex(src: [u8], inout out_val: u64) -> i64 {
         return STR_ERR_SYNTAX;
     }
     var acc: u64 = 0;
-    var digits: usize = 0;
     while idx < src.len {
         let d: i64 = parse_hex_digit(src[idx]);
         if d < 0 {
             return STR_ERR_SYNTAX;
         }
-        if digits >= 16 && acc != 0 {
-            return STR_ERR_OVERFLOW;
-        }
+        // Arbitrary leading zeros are allowed; overflow is decided by the
+        // numeric value, not the digit count.
         if (acc >> 60) != 0 {
             return STR_ERR_OVERFLOW;
         }
         acc = (acc << 4) | (d as u64);
-        digits = digits + 1;
         idx = idx + 1;
     }
     out_val = acc;

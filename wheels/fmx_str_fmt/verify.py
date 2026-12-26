@@ -68,6 +68,14 @@ int main(void) {
     n = fmt_u64_hex(0xdeadbeefULL, 0, 0, buf, sizeof(buf));
     assert(n == 8 && memcmp(buf, "deadbeef", 8) == 0);
 
+    // min_width > 16 pads instead of silently clamping to 16.
+    n = fmt_u64_hex(0xabULL, 0, 20, buf, sizeof(buf));
+    assert(n == 20 && memcmp(buf, "000000000000000000ab", 20) == 0);
+    n = fmt_u64_hex(0ULL, 1, 17, buf, sizeof(buf));
+    assert(n == 17 && memcmp(buf, "00000000000000000", 17) == 0);
+    uint8_t small_buf[16];
+    assert(fmt_u64_hex(0xabULL, 0, 20, small_buf, sizeof(small_buf)) == -1);
+
     // 4. Parsing u64, i64, hex with overflow & adversarial rejections
     uint64_t uval = 0;
     int64_t ival = 0;
@@ -89,6 +97,19 @@ int main(void) {
     assert(uval == 0xDEADBEEF01234567ULL);
     assert(parse_u64_hex((const uint8_t *)"0x10000000000000000", 19, &uval) == -4);
     assert(parse_u64_hex((const uint8_t *)"0x", 2, &uval) == -3);
+
+    // Arbitrary leading zeros are valid when the numeric value fits u64.
+    assert(parse_u64_hex((const uint8_t *)"00000000000000010", 17, &uval) == 0);
+    assert(uval == 0x10ULL);
+    assert(parse_u64_hex((const uint8_t *)"0X00000000000000000000000000000001", 34, &uval) == 0);
+    assert(uval == 1ULL);
+    assert(parse_u64_hex(
+        (const uint8_t *)"00000000000000000FFFFFFFFFFFFFFFF", 33, &uval) == 0);
+    assert(uval == UINT64_MAX);
+    assert(parse_u64_hex(
+        (const uint8_t *)"000000000000000010000000000000000", 33, &uval) == -4);
+    assert(parse_u64_hex(
+        (const uint8_t *)"0x0000000000000000FFFFFFFFFFFFFFFFFF", 36, &uval) == -4);
 
     printf("[fmx_str_fmt] PASS: search/trim + dec/hex fmt + INT64_MIN/UINT64_MAX overflow gates");
     return 0;
