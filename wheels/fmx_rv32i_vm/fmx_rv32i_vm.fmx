@@ -81,9 +81,7 @@ fn sext21(v: u32) -> u32 {
 }
 
 @no_recursion
-fn rd_mem8(in vm: Rv32Vm, addr: u32) -> u32 {
-    return vm.mem[addr as usize] as u32;
-}
+fn rd_mem8(in vm: Rv32Vm, addr: u32) -> u32 => vm.mem[addr as usize] as u32;
 
 @no_recursion
 fn wr_mem8(inout vm: Rv32Vm, addr: u32, v: u32) {
@@ -118,12 +116,10 @@ export "C" fn rv32_init(inout vm: Rv32Vm) {
     var i: usize = 0;
     while i < 32 {
         vm.x[i] = 0;
-        i = i + 1;
+        i += 1;
     }
-    i = 0;
-    while i < 1024 {
+    for i in 0..1024 {
         vm.mem[i] = 0;
-        i = i + 1;
     }
     vm.pc = 0;
     vm.halted = 0;
@@ -137,10 +133,8 @@ export "C" fn rv32_load(inout vm: Rv32Vm, addr: u32, data: [u8]) -> i64 {
     if end > 1024 {
         return RV_TRAP_MEM;
     }
-    var i: usize = 0;
-    while i < data.len {
+    for i in 0..data.len {
         vm.mem[(addr as usize) + i] = data[i];
-        i = i + 1;
     }
     return RV_STEP_OK;
 }
@@ -166,19 +160,13 @@ export "C" fn rv32_set_pc(inout vm: Rv32Vm, pc: u32) {
 }
 
 @no_recursion
-export "C" fn rv32_get_pc(in vm: Rv32Vm) -> u32 {
-    return vm.pc;
-}
+export "C" fn rv32_get_pc(in vm: Rv32Vm) -> u32 => vm.pc;
 
 @no_recursion
-export "C" fn rv32_is_halted(in vm: Rv32Vm) -> u32 {
-    return vm.halted;
-}
+export "C" fn rv32_is_halted(in vm: Rv32Vm) -> u32 => vm.halted;
 
 @no_recursion
-export "C" fn rv32_trap_value(in vm: Rv32Vm) -> i64 {
-    return vm.trap;
-}
+export "C" fn rv32_trap_value(in vm: Rv32Vm) -> i64 => vm.trap;
 
 @no_recursion
 export "C" fn rv32_step(inout vm: Rv32Vm) -> i64 {
@@ -440,13 +428,13 @@ export "C" fn rv32_step(inout vm: Rv32Vm) -> i64 {
         vm.pc = next_pc;
         vm.halted = 1;
         vm.trap = 0;
-        vm.cycles = vm.cycles + 1;
+        vm.cycles += 1;
         return RV_STEP_HALT;
     } else {
         return trap_abort(inout vm, RV_TRAP_ILLEGAL);
     }
     vm.pc = next_pc;
-    vm.cycles = vm.cycles + 1;
+    vm.cycles += 1;
     return RV_STEP_OK;
 }
 
@@ -458,7 +446,7 @@ export "C" fn rv32_run(inout vm: Rv32Vm, max_steps: u32) -> i64 {
         if rc < 0 {
             return rc;
         }
-        steps = steps + 1;
+        steps += 1;
         if rc == RV_STEP_HALT {
             return steps as i64;
         }
