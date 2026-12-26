@@ -332,14 +332,42 @@ export "C" fn axis_fifo_pop(inout q: AxisFifo32, inout out_beat: AxisBeat64) -> 
 
 @no_recursion
 export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisBeat64]) -> i64 {
-    var drained: usize = 0;
+    if q.count == 0 {
+        return ERR_EMPTY;
+    }
+    if q.count > AXIS_FIFO_CAP {
+        return ERR_FRAME_TOO_LARGE;
+    }
+
+    // Phase 1: non-destructive peek to locate TLAST and frame length.
     var found_last: u8 = 0;
+    var frame_len: usize = 0;
+    var i: usize = 0;
     loop(max = 32) {
-        if q.count == 0 {
+        if i >= (q.count as usize) {
             break;
         }
-        if drained >= out_beats.len {
-            return ERR_BUF_TOO_SMALL;
+        let idx: usize = (((q.head & 31) as usize) + i) & 31;
+        if (q.slots[idx].flags & AXIS_FLAG_TLAST) != 0 {
+            found_last = 1;
+            frame_len = i + 1;
+            break;
+        }
+        i += 1;
+    }
+
+    if found_last == 0 {
+        return ERR_MISSING_TLAST;
+    }
+    if frame_len > out_beats.len {
+        return ERR_BUF_TOO_SMALL;
+    }
+
+    // Phase 2: commit pop of the validated frame.
+    var drained: usize = 0;
+    loop(max = 32) {
+        if drained >= frame_len {
+            break;
         }
         var b: AxisBeat64 = zero_beat();
         let rc: i64 = axis_fifo_pop(inout q, inout b);
@@ -348,18 +376,8 @@ export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisB
         }
         out_beats[drained] = b;
         drained += 1;
-        if (b.flags & AXIS_FLAG_TLAST) != 0 {
-            found_last = 1;
-            break;
-        }
     }
-    if drained == 0 {
-        return ERR_EMPTY;
-    }
-    if found_last == 0 {
-        return ERR_MISSING_TLAST;
-    }
-    return drained as i64;
+    return frame_len as i64;
 }
 
 @no_recursion
