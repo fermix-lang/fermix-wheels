@@ -28,6 +28,168 @@ void fermix_trap_code(uint32_t code) {
     abort();
 }
 
+typedef struct {
+    size_t pt_len;
+    size_t aad_len;
+    const char *ct_hex;
+    const char *tag_hex;
+} AeadDiffCase;
+
+static const AeadDiffCase CHACHA_DIFF_CASES[] = {
+    {
+        0, 0,
+        "",
+        "77b5101482529546a07d52884a6c2dde"
+    },
+    {
+        0, 17,
+        "",
+        "751eddc409298be309124437002989e5"
+    },
+    {
+        17, 0,
+        "2efd52859caf250232479e1a1f361566bb",
+        "661b06d8c5557c9dca4d5cf0584ace57"
+    },
+    {
+        1, 0,
+        "2e",
+        "e5b1eb8f3db4744378152b82a587b8b5"
+    },
+    {
+        1, 1,
+        "2e",
+        "766b026ab662f99a16914c4f47c3983e"
+    },
+    {
+        15, 15,
+        "2efd52859caf250232479e1a1f3615",
+        "56bfa5e6396f39548e7ec14ee7cdd612"
+    },
+    {
+        16, 16,
+        "2efd52859caf250232479e1a1f361566",
+        "742c99d3f0f90b51e733c79562bb7654"
+    },
+    {
+        17, 17,
+        "2efd52859caf250232479e1a1f361566bb",
+        "2d5644f94009f1febe14d31e49af07be"
+    },
+    {
+        63, 63,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd",
+        "0f55a9f6b9fb3b91eaf3fa8041b94149"
+    },
+    {
+        64, 64,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd46",
+        "a9b1bb4f536fd5a0c9e3780eb9ed5242"
+    },
+    {
+        65, 65,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd4659",
+        "32c963a6cf6c28b194eb6a2934463851"
+    },
+    {
+        257, 1,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd465980ed3fe7ec23d96293086b47ecdd2c2aa49343ab899115e743db3b4f650277853fe32a510bb3346c48c58272ae9a575fa629130bff0fe334257d605a39915fda5d048d04b402078078d274f8a975bb3b5b4c9315008901dbe13737d2f8086e7038b961d9b54eeeceb6cef8e5b8b544d889410cc3aa87e0cd4383d629b1617a6ed4697ea0da6f93ca15496b9781566486f886b11d86225be33eb545d6902ca4efa80d4e0d12aeb639584470ae8738c3e37dba9f8f3bbdb418f656b703a05ce30d",
+        "2bbf9924b900c5090feec95d8918c4f9"
+    },
+    {
+        257, 257,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd465980ed3fe7ec23d96293086b47ecdd2c2aa49343ab899115e743db3b4f650277853fe32a510bb3346c48c58272ae9a575fa629130bff0fe334257d605a39915fda5d048d04b402078078d274f8a975bb3b5b4c9315008901dbe13737d2f8086e7038b961d9b54eeeceb6cef8e5b8b544d889410cc3aa87e0cd4383d629b1617a6ed4697ea0da6f93ca15496b9781566486f886b11d86225be33eb545d6902ca4efa80d4e0d12aeb639584470ae8738c3e37dba9f8f3bbdb418f656b703a05ce30d",
+        "ac4777a60f711939524a88de04d30cd5"
+    },
+    {
+        1, 15,
+        "2e",
+        "c5334ef1a9a61e8b056b8498f06fbb94"
+    },
+    {
+        15, 1,
+        "2efd52859caf250232479e1a1f3615",
+        "07f7595f462b14649fa489053e21b4bc"
+    },
+    {
+        64, 65,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd46",
+        "271a0cecabebb65fe50ec6ab6e95bf66"
+    },
+    {
+        65, 64,
+        "2efd52859caf250232479e1a1f361566bbe4cfbe30a54f6f5c0ce7a1108cf46745665953457eccf8cbf5ae264e45dd1b85375de2d8d282c9472f56b2c9a2bd4659",
+        "dbf6970b910de5743d627c87cf8cf333"
+    },
+};
+
+static void hex2bytes(const char *hex, uint8_t *out, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned int hi = (unsigned int)(
+            hex[2 * i] <= '9' ? hex[2 * i] - '0' : hex[2 * i] - 'a' + 10);
+        unsigned int lo = (unsigned int)(
+            hex[2 * i + 1] <= '9' ? hex[2 * i + 1] - '0' : hex[2 * i + 1] - 'a' + 10);
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+}
+
+static void check_diff_case(const AeadDiffCase *vc) {
+    uint8_t key[32], nonce[12], aad[300], pt[300], ct[300], tag[16], dec[300];
+    uint8_t exp_ct[300], exp_tag[16];
+    size_t pt_len = vc->pt_len;
+    size_t aad_len = vc->aad_len;
+    for (size_t i = 0; i < 32; ++i) key[i] = (uint8_t)(i * 5 + 1);
+    for (size_t i = 0; i < 12; ++i) nonce[i] = (uint8_t)(i * 7 + 0x30);
+    for (size_t i = 0; i < aad_len; ++i) aad[i] = (uint8_t)(i * 3 + 9);
+    for (size_t i = 0; i < pt_len; ++i) pt[i] = (uint8_t)(i * 11 + 7);
+
+    memset(ct, 0x11, sizeof(ct));
+    memset(tag, 0x22, sizeof(tag));
+    memset(exp_ct, 0, sizeof(exp_ct));
+    if (pt_len > 0) hex2bytes(vc->ct_hex, exp_ct, pt_len);
+    hex2bytes(vc->tag_hex, exp_tag, 16);
+    assert(chacha20_poly1305_seal(key, 32, nonce, 12, aad, aad_len,
+                                  pt, pt_len, ct, pt_len, tag, 16) == AeadError_Ok);
+    if (pt_len > 0) assert(memcmp(ct, exp_ct, pt_len) == 0);
+    assert(memcmp(tag, exp_tag, 16) == 0);
+
+    memset(dec, 0xa5, sizeof(dec));
+    assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, aad_len,
+                                  ct, pt_len, tag, 16, dec, pt_len) == AeadError_Ok);
+    if (pt_len > 0) assert(memcmp(dec, pt, pt_len) == 0);
+
+    /* 1-bit tag tamper must fail closed with untouched plaintext buffer */
+    tag[0] ^= 1U;
+    memset(dec, 0xa5, sizeof(dec));
+    assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, aad_len,
+                                  ct, pt_len, tag, 16, dec, pt_len) == AeadError_AuthFailed);
+    for (size_t i = 0; i < pt_len; ++i) assert(dec[i] == 0xa5);
+    tag[0] ^= 1U;
+
+    /* 1-bit ciphertext tamper must fail closed */
+    if (pt_len > 0) {
+        ct[pt_len - 1] ^= 0x40U;
+        memset(dec, 0xa5, sizeof(dec));
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, aad_len,
+                                      ct, pt_len, tag, 16, dec, pt_len)
+               == AeadError_AuthFailed);
+        for (size_t i = 0; i < pt_len; ++i) assert(dec[i] == 0xa5);
+        ct[pt_len - 1] ^= 0x40U;
+    }
+
+    /* 1-bit AAD tamper must fail closed */
+    if (aad_len > 0) {
+        aad[aad_len - 1] ^= 0x20U;
+        memset(dec, 0xa5, sizeof(dec));
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, aad_len,
+                                      ct, pt_len, tag, 16, dec, pt_len)
+               == AeadError_AuthFailed);
+        for (size_t i = 0; i < pt_len; ++i) assert(dec[i] == 0xa5);
+        aad[aad_len - 1] ^= 0x20U;
+    }
+}
+
+
 int main(void) {
     /* 1. RFC 8439 §2.5.2 Poly1305 test vector */
     const uint8_t poly_key[32] = {
@@ -108,6 +270,132 @@ int main(void) {
         chacha20_poly1305_open(key, 32, nonce, 12, aad, 12, ct, pt_len, tag, 16, dec, pt_len)
         == AeadError_AuthFailed
     );
+
+
+    /* Issue #177: differential boundary-length vectors (0/1/15/16/17/63/64/65/257B) */
+    for (size_t i = 0; i < sizeof(CHACHA_DIFF_CASES) / sizeof(CHACHA_DIFF_CASES[0]); ++i) {
+        check_diff_case(&CHACHA_DIFF_CASES[i]);
+    }
+
+    /* Issue #177: Wycheproof-style full bit-flip tamper matrix, fail-closed */
+    {
+        uint8_t key[32], nonce[12], aad[64], pt[65], ct[65], tag[16], dec[65];
+        for (size_t i = 0; i < 32; ++i) key[i] = (uint8_t)(i * 5 + 1);
+        for (size_t i = 0; i < 12; ++i) nonce[i] = (uint8_t)(i * 7 + 0x30);
+        for (size_t i = 0; i < 64; ++i) aad[i] = (uint8_t)(i * 3 + 9);
+        for (size_t i = 0; i < 65; ++i) pt[i] = (uint8_t)(i * 11 + 7);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, aad, 64, pt, 65, ct, 65, tag, 16)
+            == AeadError_Ok);
+        memset(dec, 0xa5, sizeof(dec));
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, 64, ct, 65, tag, 16, dec, 65)
+            == AeadError_Ok);
+        for (size_t i = 0; i < 65; ++i) assert(dec[i] == pt[i]);
+
+        for (size_t i = 0; i < 16; ++i) {
+            for (unsigned b = 0; b < 8; ++b) {
+                tag[i] ^= (uint8_t)(1U << b);
+                memset(dec, 0xa5, sizeof(dec));
+                assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, 64, ct, 65,
+                                              tag, 16, dec, 65) == AeadError_AuthFailed);
+                for (size_t k = 0; k < 65; ++k) assert(dec[k] == 0xa5);
+                tag[i] ^= (uint8_t)(1U << b);
+            }
+        }
+        for (size_t i = 0; i < 12; ++i) {
+            for (unsigned b = 0; b < 8; ++b) {
+                nonce[i] ^= (uint8_t)(1U << b);
+                memset(dec, 0xa5, sizeof(dec));
+                assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, 64, ct, 65,
+                                              tag, 16, dec, 65) == AeadError_AuthFailed);
+                for (size_t k = 0; k < 65; ++k) assert(dec[k] == 0xa5);
+                nonce[i] ^= (uint8_t)(1U << b);
+            }
+        }
+        for (size_t i = 0; i < 64; ++i) {
+            for (unsigned b = 0; b < 8; ++b) {
+                aad[i] ^= (uint8_t)(1U << b);
+                memset(dec, 0xa5, sizeof(dec));
+                assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, 64, ct, 65,
+                                              tag, 16, dec, 65) == AeadError_AuthFailed);
+                for (size_t k = 0; k < 65; ++k) assert(dec[k] == 0xa5);
+                aad[i] ^= (uint8_t)(1U << b);
+            }
+        }
+        for (size_t i = 0; i < 65; ++i) {
+            for (unsigned b = 0; b < 8; ++b) {
+                ct[i] ^= (uint8_t)(1U << b);
+                memset(dec, 0xa5, sizeof(dec));
+                assert(chacha20_poly1305_open(key, 32, nonce, 12, aad, 64, ct, 65,
+                                              tag, 16, dec, 65) == AeadError_AuthFailed);
+                for (size_t k = 0; k < 65; ++k) assert(dec[k] == 0xa5);
+                ct[i] ^= (uint8_t)(1U << b);
+            }
+        }
+    }
+
+    /* Issue #177: zero-capacity buffers and AEAD boundary validation */
+    {
+        uint8_t key[33], nonce[13], dummy[1] = { 0 }, one[1] = { 0 };
+        uint8_t ztag[17];
+        memset(key, 0, sizeof(key));
+        memset(nonce, 0, sizeof(nonce));
+        memset(ztag, 0, sizeof(ztag));
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_Ok);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_Ok);
+        assert(dummy[0] == 0);
+        ztag[0] ^= 1U;
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_AuthFailed);
+        assert(dummy[0] == 0);
+        ztag[0] ^= 1U;
+
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, one, 1,
+                                      dummy, 0, ztag, 16) == AeadError_BufferMismatch);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      one, 1, ztag, 16) == AeadError_BufferMismatch);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, one, 1,
+                                      ztag, 16, dummy, 0) == AeadError_BufferMismatch);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, one, 1) == AeadError_BufferMismatch);
+        assert(chacha20_poly1305_seal(key, 0, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_seal(key, 31, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_seal(key, 33, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_open(key, 0, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_open(key, 31, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_open(key, 33, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 0, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 11, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 13, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 0, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 11, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 13, dummy, 0, dummy, 0,
+                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 0) == AeadError_InvalidTagLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 15) == AeadError_InvalidTagLen);
+        assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      dummy, 0, ztag, 17) == AeadError_InvalidTagLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 0, dummy, 0) == AeadError_InvalidTagLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 15, dummy, 0) == AeadError_InvalidTagLen);
+        assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
+                                      ztag, 17, dummy, 0) == AeadError_InvalidTagLen);
+    }
 
     printf("[fmx_chacha20_poly1305] PASS: RFC 8439 Poly1305 + AEAD seal/open + tamper rejection\n");
     return 0;
