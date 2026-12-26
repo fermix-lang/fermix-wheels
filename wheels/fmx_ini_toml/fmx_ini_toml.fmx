@@ -28,7 +28,18 @@ pub frozen struct IniSpan {
 fn is_hspace(b: u8) -> bool => b == 32 || b == 9 || b == 13;
 
 @no_recursion
+fn ini_sat_inc_u32(v: u32) -> u32 {
+    if v == 4294967295 {
+        return v;
+    }
+    return v + 1;
+}
+
+@no_recursion
 fn slice_eq_range(src: [u8], start: usize, len: usize, target: [u8]) -> bool {
+    if start > src.len || len > src.len - start {
+        return false;
+    }
     if len != target.len {
         return false;
     }
@@ -193,7 +204,7 @@ export "C" fn ini_validate(src: [u8], inout out_entries: u32) -> i64 {
                 if rc != INI_OK {
                     return rc;
                 }
-                entries += 1;
+                entries = ini_sat_inc_u32(entries);
             }
         }
         if line_end < src.len {

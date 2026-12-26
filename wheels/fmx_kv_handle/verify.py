@@ -20,7 +20,24 @@ HOST_C_SOURCE = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "fmx_kv_handle_abi.h"
+
+typedef struct KvStoreMirror {
+    uint64_t keys[32];
+    int64_t vals[32];
+    uint8_t states[32];
+    uint32_t count;
+    uint32_t generation;
+} KvStoreMirror;
+
+static void mirror_load(const KvStore *st, KvStoreMirror *m) {
+    memcpy(m, st, sizeof(*m));
+}
+
+static void mirror_store(KvStore *st, const KvStoreMirror *m) {
+    memcpy(st, m, sizeof(*m));
+}
 
 void fermix_trap_code(uint32_t code) {
     fprintf(stderr, "fermix_trap_code(%u)\n", code);
@@ -70,6 +87,89 @@ int main(void) {
     assert(reuse_r.is_ok && reuse_r.u.ok == 32);
     __fmx_res_i64_KvErr gnew = kv_get(st, 99999U);
     assert(gnew.is_ok && gnew.u.ok == 4242);
+
+    /* 7. Tampered C-ABI struct fields: fail-closed / saturating, zero wrap */
+    KvStoreMirror m;
+    assert(sizeof(KvStoreMirror) <= (size_t)sz);
+    kv_init(st);
+    mirror_load(st, &m);
+    m.count = UINT32_MAX;
+    m.generation = 1U;
+    mirror_store(st, &m);
+    assert(kv_len(st) == 32U);
+    __fmx_res_i64_KvErr tamper_full = kv_put(st, 12345U, 1);
+    assert(!tamper_full.is_ok && tamper_full.u.err == KvErr_TableFull);
+    __fmx_res_i64_KvErr tamper_miss = kv_get(st, 12345U);
+    assert(!tamper_miss.is_ok && tamper_miss.u.err == KvErr_NotFound);
+
+    /* 8. Generation at UINT32_MAX saturates instead of wrapping to 0 */
+    kv_init(st);
+    mirror_load(st, &m);
+    m.generation = UINT32_MAX;
+    mirror_store(st, &m);
+    __fmx_res_i64_KvErr genmax_put = kv_put(st, 10U, 20);
+    assert(genmax_put.is_ok && genmax_put.u.ok == 1);
+    assert(kv_generation(st) == UINT32_MAX);
+    __fmx_res_i64_KvErr genmax_get = kv_get(st, 10U);
+    assert(genmax_get.is_ok && genmax_get.u.ok == 20);
+
+    /* 9. Delete with tampered count=0 must not underflow */
+    kv_init(st);
+    __fmx_res_i64_KvErr pre9 = kv_put(st, 77U, 88);
+    assert(pre9.is_ok);
+    mirror_load(st, &m);
+    m.count = 0U;
+    mirror_store(st, &m);
+    __fmx_res_i64_KvErr del0 = kv_delete(st, 77U);
+    assert(del0.is_ok && del0.u.ok == 0);
+    assert(kv_len(st) == 0U);
+
+    /* 10. Delete with count > cap clamps to cap before decrement */
+    kv_init(st);
+    __fmx_res_i64_KvErr pre10 = kv_put(st, 5U, 6);
+    assert(pre10.is_ok);
+    mirror_load(st, &m);
+    m.count = UINT32_MAX;
+    mirror_store(st, &m);
+    __fmx_res_i64_KvErr delmax = kv_delete(st, 5U);
+    assert(delmax.is_ok && delmax.u.ok == 31);
+    assert(kv_len(st) == 31U);
+
+    /* 11. Tampered states: unknown state bytes stay bounded by probe cap */
+    kv_init(st);
+    mirror_load(st, &m);
+    for (int i = 0; i < 32; ++i) m.states[i] = 0xFFU;
+    m.count = 32U;
+    m.generation = 1U;
+    mirror_store(st, &m);
+    assert(kv_len(st) == 32U);
+    __fmx_res_i64_KvErr gunk = kv_get(st, 1U);
+    assert(!gunk.is_ok && gunk.u.err == KvErr_NotFound);
+    __fmx_res_i64_KvErr punk = kv_put(st, 1U, 1);
+    assert(!punk.is_ok && punk.u.err == KvErr_TableFull);
+
+    /* 12. Free slot with tampered count=cap must not overflow count */
+    kv_init(st);
+    mirror_load(st, &m);
+    memset(m.states, 0, sizeof(m.states));
+    m.count = 32U;
+    m.generation = 1U;
+    mirror_store(st, &m);
+    __fmx_res_i64_KvErr pfull = kv_put(st, 1U, 1);
+    assert(!pfull.is_ok && pfull.u.err == KvErr_TableFull);
+    assert(kv_len(st) == 32U);
+
+    /* 13. Generation 0 fails closed across all mutating/query entry points */
+    kv_init(st);
+    mirror_load(st, &m);
+    m.generation = 0U;
+    mirror_store(st, &m);
+    __fmx_res_i64_KvErr g0_put = kv_put(st, 3U, 4);
+    assert(!g0_put.is_ok && g0_put.u.err == KvErr_InvalidGeneration);
+    __fmx_res_i64_KvErr g0_get = kv_get(st, 3U);
+    assert(!g0_get.is_ok && g0_get.u.err == KvErr_InvalidGeneration);
+    __fmx_res_i64_KvErr g0_del = kv_delete(st, 3U);
+    assert(!g0_del.is_ok && g0_del.u.err == KvErr_InvalidGeneration);
 
     free(st);
     printf("[fmx_kv_handle] PASS: FMX1 opaque handle (size=%lluB) + fallible ! KvErr ABI\n",

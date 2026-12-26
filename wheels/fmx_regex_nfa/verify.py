@@ -198,6 +198,42 @@ int main(void) {
     assert((double)(t1 - t0) / (double)CLOCKS_PER_SEC < 3.0);
     free(longs);
 
+    /* 8. Tampered RegexNfa fields fail closed without OOB reads/writes */
+    compile_ok("a");
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 1);
+    nfa.count = 100000;
+    assert(regex_state_count(&nfa) == 256U);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"a", 1) <= 1);
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) <= 1);
+    nfa.count = -7;
+    assert(regex_state_count(&nfa) == 0U);
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 0);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"a", 1) == 0);
+
+    compile_ok("abc");
+    nfa.start = 1000;
+    nfa.count = 10;
+    assert(regex_state_count(&nfa) == 10U);
+    assert(regex_search(&nfa, (const uint8_t *)"abc", 3) == 0);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"abc", 3) == 0);
+    nfa.start = -1;
+    assert(regex_search(&nfa, (const uint8_t *)"abc", 3) == 0);
+    nfa.start = 0;
+    nfa.count = 100000;
+    assert(regex_state_count(&nfa) == 256U);
+    assert(regex_search(&nfa, (const uint8_t *)"abc", 3) <= 1);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"abc", 3) <= 1);
+
+    compile_ok("a");
+    nfa.out1[0] = 100000;
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 0);
+    nfa.out1[0] = -100000;
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 0);
+    nfa.start = 0;
+    nfa.count = 1;
+    nfa.kind[0] = 200;
+    assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 0);
+
     printf("[fmx_regex_nfa] PASS: literals/groups/classes/anchors + "
         "malformed/capacity + ReDoS O(N*M)");
     return 0;
