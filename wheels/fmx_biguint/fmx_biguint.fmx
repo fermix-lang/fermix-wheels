@@ -57,7 +57,7 @@ fn load_big(a: BigUint, inout ok: bool) -> BigUint {
     var j: i64 = t.len;
     while j < MAX_LIMBS {
         t.limbs[j] = 0;
-        j = j + 1;
+        j += 1;
     }
     return t;
 }
@@ -80,7 +80,7 @@ fn cmp_values(a: BigUint, b: BigUint) -> i64 {
         if x > y {
             return 1;
         }
-        i = i - 1;
+        i -= 1;
     }
     return 0;
 }
@@ -94,8 +94,8 @@ fn bit_len_value(a: BigUint) -> i64 {
     var n: i64 = 0;
     var v: u64 = top;
     while v != 0 {
-        n = n + 1;
-        v = v >> 1;
+        n += 1;
+        v >>= 1;
     }
     return (a.len - 1) * 64 + n;
 }
@@ -121,8 +121,7 @@ fn add_values(a: BigUint, b: BigUint, inout out: BigUint) -> bool {
     out = zero_value();
     let max_len: i64 = if a.len >= b.len { a.len } else { b.len };
     var carry: u64 = 0;
-    var i: i64 = 0;
-    while i < max_len {
+    for i in 0..max_len {
         let x: u64 = if i < a.len { a.limbs[i] } else { 0 };
         let y: u64 = if i < b.len { b.limbs[i] } else { 0 };
         let s1: u64 = x + y;
@@ -131,7 +130,6 @@ fn add_values(a: BigUint, b: BigUint, inout out: BigUint) -> bool {
         let c2: u64 = if s2 < s1 { 1 } else { 0 };
         out.limbs[i] = s2;
         carry = c1 | c2;
-        i = i + 1;
     }
     if carry != 0 {
         if max_len >= MAX_LIMBS {
@@ -152,8 +150,7 @@ fn sub_values(a: BigUint, b: BigUint, inout out: BigUint) {
     // Requires a >= b.
     out = zero_value();
     var borrow: u64 = 0;
-    var i: i64 = 0;
-    while i < a.len {
+    for i in 0..a.len {
         let x: u64 = a.limbs[i];
         let y: u64 = if i < b.len { b.limbs[i] } else { 0 };
         let tmp: u64 = x - y;
@@ -162,7 +159,6 @@ fn sub_values(a: BigUint, b: BigUint, inout out: BigUint) {
         let b2: u64 = if tmp < borrow { 1 } else { 0 };
         out.limbs[i] = res;
         borrow = b1 | b2;
-        i = i + 1;
     }
     out.len = a.len;
     normalize(inout out);
@@ -177,8 +173,7 @@ fn mul_values(a: BigUint, b: BigUint, inout out: BigUint) -> BigUintErr {
     if a.len + b.len - 1 > MAX_LIMBS {
         return BigUintErr.CapacityExceeded;
     }
-    var i: i64 = 0;
-    while i < a.len {
+    for i in 0..a.len {
         let ai: u64 = a.limbs[i];
         var carry: u64 = 0;
         var j: i64 = 0;
@@ -189,15 +184,15 @@ fn mul_values(a: BigUint, b: BigUint, inout out: BigUint) -> BigUintErr {
             let old: u64 = out.limbs[idx];
             let s1: u64 = lo + old;
             if s1 < lo {
-                hi = hi + 1;
+                hi += 1;
             }
             let s2: u64 = s1 + carry;
             if s2 < s1 {
-                hi = hi + 1;
+                hi += 1;
             }
             out.limbs[idx] = s2;
             carry = hi;
-            j = j + 1;
+            j += 1;
         }
         let dst_idx: i64 = i + b.len;
         if dst_idx < MAX_LIMBS {
@@ -206,7 +201,6 @@ fn mul_values(a: BigUint, b: BigUint, inout out: BigUint) -> BigUintErr {
             out = zero_value();
             return BigUintErr.CapacityExceeded;
         }
-        i = i + 1;
     }
     var total: i64 = a.len + b.len;
     if total > MAX_LIMBS {
@@ -221,8 +215,7 @@ fn mul_values(a: BigUint, b: BigUint, inout out: BigUint) -> BigUintErr {
 fn mul_add_small(inout a: BigUint, m: u64, add: u64) -> bool {
     // a = a * m + add, for m <= 2^32 - 1. Returns true on capacity overflow.
     var carry: u64 = add;
-    var i: i64 = 0;
-    while i < a.len {
+    for i in 0..a.len {
         let limb: u64 = a.limbs[i];
         let a0: u64 = limb & MASK32;
         let a1: u64 = limb >> 32;
@@ -232,14 +225,13 @@ fn mul_add_small(inout a: BigUint, m: u64, add: u64) -> bool {
         let mid: u64 = (t0 >> 32) + (p1 & MASK32);
         a.limbs[i] = (t0 & MASK32) | (mid << 32);
         carry = (p1 >> 32) + (mid >> 32);
-        i = i + 1;
     }
     if carry != 0 {
         if a.len >= MAX_LIMBS {
             return true;
         }
         a.limbs[a.len] = carry;
-        a.len = a.len + 1;
+        a.len += 1;
     }
     return false;
 }
@@ -260,7 +252,7 @@ fn div_small(inout a: BigUint, d: u64) -> u64 {
         let q_lo: u64 = cur_lo / d;
         rem = cur_lo % d;
         a.limbs[i] = (q_hi << 32) | q_lo;
-        i = i - 1;
+        i -= 1;
     }
     normalize(inout a);
     return rem;
@@ -270,18 +262,16 @@ fn div_small(inout a: BigUint, d: u64) -> u64 {
 fn shift_left_one(inout rem: BigUint, bit: u64, inout extra: u64) {
     extra = 0;
     var carry: u64 = bit & 1;
-    var i: i64 = 0;
-    while i < rem.len {
+    for i in 0..rem.len {
         let v: u64 = rem.limbs[i];
         let next: u64 = v >> 63;
         rem.limbs[i] = (v << 1) | carry;
         carry = next;
-        i = i + 1;
     }
     if carry != 0 {
         if rem.len < MAX_LIMBS {
             rem.limbs[rem.len] = carry;
-            rem.len = rem.len + 1;
+            rem.len += 1;
         } else {
             extra = carry;
         }
@@ -293,8 +283,7 @@ fn sub_inplace_borrow(inout rem: BigUint, b: BigUint) {
     // rem = (rem - b) mod 2^(MAX_BITS); caller handles the extra top bit.
     let n: i64 = if rem.len >= b.len { rem.len } else { b.len };
     var borrow: u64 = 0;
-    var i: i64 = 0;
-    while i < n {
+    for i in 0..n {
         let x: u64 = if i < rem.len { rem.limbs[i] } else { 0 };
         let y: u64 = if i < b.len { b.limbs[i] } else { 0 };
         let tmp: u64 = x - y;
@@ -303,7 +292,6 @@ fn sub_inplace_borrow(inout rem: BigUint, b: BigUint) {
         let b2: u64 = if tmp < borrow { 1 } else { 0 };
         rem.limbs[i] = res;
         borrow = b1 | b2;
-        i = i + 1;
     }
     rem.len = n;
     normalize(inout rem);
@@ -317,15 +305,13 @@ fn shr_one_inplace(inout e: BigUint) {
         let v: u64 = e.limbs[i];
         e.limbs[i] = (v >> 1) | (carry << 63);
         carry = v & 1;
-        i = i - 1;
+        i -= 1;
     }
     normalize(inout e);
 }
 
 @no_recursion
-export "C" fn big_max_limbs() -> i64 {
-    return MAX_LIMBS;
-}
+export "C" fn big_max_limbs() -> i64 => MAX_LIMBS;
 
 @no_recursion
 export "C" fn big_from_u64(val: u64, inout out: BigUint) -> BigUintErr {
@@ -343,8 +329,7 @@ export "C" fn big_from_decimal(src: [u8], inout out: BigUint) -> BigUintErr {
     if src.len == 0 {
         return BigUintErr.InvalidDecimal;
     }
-    var i: usize = 0;
-    while i < src.len {
+    for i in 0..src.len {
         let b: u8 = src[i];
         if b < 48 || b > 57 {
             out = zero_value();
@@ -355,7 +340,6 @@ export "C" fn big_from_decimal(src: [u8], inout out: BigUint) -> BigUintErr {
             out = zero_value();
             return BigUintErr.CapacityExceeded;
         }
-        i = i + 1;
     }
     normalize(inout out);
     return BigUintErr.Ok;
@@ -386,15 +370,13 @@ export "C" fn big_to_decimal(a: BigUint, inout dst: [u8], inout out_len: i64) ->
             return BigUintErr.BufferTooSmall;
         }
         digits[count] = (48 + rem) as u8;
-        count = count + 1;
+        count += 1;
     }
     if dst.len < count {
         return BigUintErr.BufferTooSmall;
     }
-    var i: usize = 0;
-    while i < count {
+    for i in 0..count {
         dst[i] = digits[count - 1 - i];
-        i = i + 1;
     }
     out_len = count as i64;
     return BigUintErr.Ok;
@@ -576,12 +558,12 @@ export "C" fn big_div_rem(
             extra = 0;
             let q_idx: i64 = bit >> 6;
             let q_mask: u64 = (1 as u64) << ((bit & 63) as u64);
-            q.limbs[q_idx] = q.limbs[q_idx] | q_mask;
+            q.limbs[q_idx] |= q_mask;
             if q.len < q_idx + 1 {
                 q.len = q_idx + 1;
             }
         }
-        bit = bit - 1;
+        bit -= 1;
     }
     r = rem;
     return BigUintErr.Ok;
@@ -691,20 +673,18 @@ export "C" fn big_shl(a: BigUint, bits: u64, inout out: BigUint) -> BigUintErr {
     if needed > MAX_LIMBS {
         return BigUintErr.CapacityExceeded;
     }
-    var i: i64 = 0;
-    while i < av.len {
+    for i in 0..av.len {
         let v: u64 = av.limbs[i];
         let idx: i64 = word_shift + i;
         if bit_shift == 0 {
             out.limbs[idx] = v;
         } else {
-            out.limbs[idx] = out.limbs[idx] | (v << bit_shift);
+            out.limbs[idx] |= (v << bit_shift);
             let hi_part: u64 = v >> (64 - bit_shift);
             if hi_part != 0 {
-                out.limbs[idx + 1] = out.limbs[idx + 1] | hi_part;
+                out.limbs[idx + 1] |= hi_part;
             }
         }
-        i = i + 1;
     }
     out.len = needed;
     normalize(inout out);
@@ -731,17 +711,15 @@ export "C" fn big_shr(a: BigUint, bits: u64, inout out: BigUint) -> BigUintErr {
         return BigUintErr.Ok;
     }
     let new_len: i64 = av.len - word_shift;
-    var i: i64 = 0;
-    while i < new_len {
+    for i in 0..new_len {
         let src: i64 = i + word_shift;
         var v: u64 = av.limbs[src] >> bit_shift;
         if bit_shift != 0 {
             if src + 1 < av.len {
-                v = v | (av.limbs[src + 1] << (64 - bit_shift));
+                v |= (av.limbs[src + 1] << (64 - bit_shift));
             }
         }
         out.limbs[i] = v;
-        i = i + 1;
     }
     out.len = new_len;
     normalize(inout out);
