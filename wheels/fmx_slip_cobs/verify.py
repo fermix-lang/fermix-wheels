@@ -133,6 +133,59 @@ int main(void) {
     n = cobs_decode(dec, sizeof(dec), enc, (size_t)zl);
     assert(n == (int64_t)sizeof(zpat) && memcmp(dec, zpat, sizeof(zpat)) == 0);
 
+    /* COBS 0x00 immediately after 254-byte and 508-byte non-zero runs */
+    {
+        uint8_t run[512];
+        memset(run, 0x01, sizeof(run));
+
+        /* 254 + 0x00 -> len 257: [0xFF, 0x01*254, 0x01, 0x01] */
+        run[254] = 0x00;
+        n = cobs_encode(enc, sizeof(enc), run, 255);
+        assert(n == 257);
+        assert(enc[0] == 0xFF && enc[255] == 0x01 && enc[256] == 0x01);
+        n = cobs_decode(dec, sizeof(dec), enc, 257);
+        assert(n == 255 && memcmp(dec, run, 255) == 0);
+        assert(cobs_encode(enc, 256, run, 255) == -1);
+
+        /* 254 + 0x00 + 0x00 -> len 258: [0xFF, 0x01*254, 0x01, 0x01, 0x01] */
+        run[255] = 0x00;
+        n = cobs_encode(enc, sizeof(enc), run, 256);
+        assert(n == 258);
+        assert(enc[0] == 0xFF && enc[255] == 0x01 && enc[256] == 0x01 && enc[257] == 0x01);
+        n = cobs_decode(dec, sizeof(dec), enc, 258);
+        assert(n == 256 && memcmp(dec, run, 256) == 0);
+        assert(cobs_encode(enc, 257, run, 256) == -1);
+
+        /* 254 + 0x00 + 0x41 -> len 258: [0xFF, 0x01*254, 0x01, 0x02, 0x41] */
+        run[255] = 0x41;
+        n = cobs_encode(enc, sizeof(enc), run, 256);
+        assert(n == 258);
+        assert(enc[0] == 0xFF && enc[255] == 0x01 && enc[256] == 0x02 && enc[257] == 0x41);
+        n = cobs_decode(dec, sizeof(dec), enc, 258);
+        assert(n == 256 && memcmp(dec, run, 256) == 0);
+        assert(cobs_encode(enc, 257, run, 256) == -1);
+
+        /* 508 + 0x00 -> len 512: [0xFF, 0x01*254, 0xFF, 0x01*254, 0x01, 0x01] */
+        memset(run, 0x01, sizeof(run));
+        run[508] = 0x00;
+        n = cobs_encode(enc, sizeof(enc), run, 509);
+        assert(n == 512);
+        assert(enc[0] == 0xFF && enc[255] == 0xFF && enc[510] == 0x01 && enc[511] == 0x01);
+        n = cobs_decode(dec, sizeof(dec), enc, 512);
+        assert(n == 509 && memcmp(dec, run, 509) == 0);
+        assert(cobs_encode(enc, 511, run, 509) == -1);
+
+        /* 508 + 0x00 + 0x41 -> len 513: [0xFF, 0x01*254, 0xFF, 0x01*254, 0x01, 0x02, 0x41] */
+        run[509] = 0x41;
+        n = cobs_encode(enc, sizeof(enc), run, 510);
+        assert(n == 513);
+        assert(enc[0] == 0xFF && enc[255] == 0xFF &&
+               enc[510] == 0x01 && enc[511] == 0x02 && enc[512] == 0x41);
+        n = cobs_decode(dec, sizeof(dec), enc, 513);
+        assert(n == 510 && memcmp(dec, run, 510) == 0);
+        assert(cobs_encode(enc, 512, run, 510) == -1);
+    }
+
     /* 7. COBS adversarial malformed inputs */
     const uint8_t emb_zero[] = { 0x02, 0x41, 0x00 };
     assert(cobs_decode(dec, sizeof(dec), emb_zero, sizeof(emb_zero)) == -2);
