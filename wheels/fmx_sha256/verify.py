@@ -117,6 +117,70 @@ int main(void) {
     sha256_update_byte(st, (int64_t)'x');
     assert(st->buf_len == (999 & 63) + 1);
 
+    // 9. Differential vectors vs Python hashlib.sha256 over fill(i % 251):
+    //    lengths 0/1/55/56/63/64/65/128/1024 (block and padding boundaries).
+    static const size_t diff_lens[] = { 0u, 1u, 55u, 56u, 63u, 64u, 65u, 128u, 1024u };
+    static const char *const diff_hex[] = {
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+            "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59",
+            "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562",
+            "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488",
+            "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108",
+            "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781",
+            "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5",
+            "2bce1ba628720664be4b9fdd77aae0678e5f0f3f02fc6ff641ec879094f6a404",
+    };
+    uint8_t diff_buf[1024];
+    for (size_t i = 0; i < sizeof(diff_buf); i++) {
+        diff_buf[i] = (uint8_t)(i % 251);
+    }
+    for (size_t vi = 0; vi < sizeof(diff_lens) / sizeof(diff_lens[0]); vi++) {
+        char out[65];
+        sha256_oneshot(diff_buf, diff_lens[vi], out);
+        assert(strcmp(out, diff_hex[vi]) == 0);
+    }
+
+    // Streaming differential: non-destructive finalize at 55/56/63/64/65/128
+    // prefixes inside the 1024-byte message matches the corresponding hashlib vectors.
+    {
+        Sha256State *sst = (Sha256State *)calloc(1, sizeof(Sha256State));
+        assert(sst != nullptr);
+        sha256_init(sst);
+        for (size_t i = 0; i < 1024; i++) {
+            sha256_update_byte(sst, (int64_t)diff_buf[i]);
+            if (i + 1 == 55 || i + 1 == 56 || i + 1 == 63 || i + 1 == 64
+                || i + 1 == 65 || i + 1 == 128) {
+                char prefix_hex[65];
+                format_digest(sha256_finalize(sst), prefix_hex);
+                for (size_t vi = 0; vi < sizeof(diff_lens) / sizeof(diff_lens[0]); vi++) {
+                    if (diff_lens[vi] == i + 1) {
+                        assert(strcmp(prefix_hex, diff_hex[vi]) == 0);
+                    }
+                }
+            }
+        }
+        char final_hex[65];
+        format_digest(sha256_finalize(sst), final_hex);
+        assert(strcmp(final_hex, diff_hex[8]) == 0);
+
+        // Irregular chunked streaming must match the byte-wise digest.
+        sha256_init(sst);
+        const size_t chunks[] = { 31, 1, 23, 64, 7, 129, 1, 500, 268 };
+        size_t pos = 0;
+        for (size_t ci = 0; ci < sizeof(chunks) / sizeof(chunks[0]); ci++) {
+            size_t end = pos + chunks[ci];
+            if (end > 1024) end = 1024;
+            for (; pos < end; pos++) {
+                sha256_update_byte(sst, (int64_t)diff_buf[pos]);
+            }
+        }
+        assert(pos == 1024);
+        format_digest(sha256_finalize(sst), final_hex);
+        assert(strcmp(final_hex, diff_hex[8]) == 0);
+        free(sst);
+    }
+
     free(st);
     printf("fmx_sha256 C23 ASan+UBSan PASS (vectors=8, state_size=%zuB)\n", sizeof(Sha256State));
     return 0;
