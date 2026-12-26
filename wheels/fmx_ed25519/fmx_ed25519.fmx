@@ -228,9 +228,6 @@ fn sha512_finalize(inout st: Sha512State, inout out: [u8]) {
     let bits: u64 = st.total_bytes << 3;
     sha512_update_byte(inout st, 128);
     while st.buf_len != 112 {
-        if st.buf_len == 0 {
-            sha512_compress(inout st);
-        }
         sha512_update_byte(inout st, 0);
     }
     // 128-bit length: high 64 bits are zero for practical message sizes.

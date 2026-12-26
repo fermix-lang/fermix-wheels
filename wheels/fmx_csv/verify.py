@@ -94,6 +94,58 @@ int main(void) {
     assert(csv_reader_init(&r) == 0);
     assert(csv_next_field(bad4, 3, &r, &f) == -3);
 
+    // 3. Tampered C-ABI structs must fail-closed or saturate without UB/wrap
+    const uint8_t *ok = (const uint8_t *)"a,b";
+    r.pos = UINT64_MAX;
+    r.row = UINT32_MAX;
+    r.col = UINT32_MAX;
+    r.pending_empty = 1;
+    r.done = 0;
+    assert(csv_next_field(ok, 3, &r, &f) == 1);
+    assert(f.start == 3 && f.len == 0 && f.row == UINT32_MAX && f.col == UINT32_MAX);
+    assert(f.end_of_row == 1 && r.done == 1 && r.row == UINT32_MAX);
+    assert(csv_next_field(ok, 3, &r, &f) == 0);
+
+    r.pos = UINT64_MAX;
+    r.row = 0;
+    r.col = 0;
+    r.pending_empty = 0;
+    r.done = 0;
+    assert(csv_next_field(ok, 3, &r, &f) == 0);
+
+    r.pos = 0;
+    r.row = UINT32_MAX;
+    r.col = UINT32_MAX;
+    r.pending_empty = 0;
+    r.done = 0;
+    assert(csv_next_field(ok, 3, &r, &f) == 1);
+    assert(f.len == 1 && f.row == UINT32_MAX && f.col == UINT32_MAX);
+    assert(csv_next_field(ok, 3, &r, &f) == 1);
+    assert(f.len == 1 && f.end_of_row == 1 && f.row == UINT32_MAX && f.col == UINT32_MAX);
+    assert(r.col == 0 && r.row == UINT32_MAX);
+
+    r.pos = 0;
+    r.row = 0;
+    r.col = 0;
+    r.pending_empty = 1;
+    r.done = 1;
+    assert(csv_next_field(ok, 3, &r, &f) == 0);
+
+    CsvField tf = {0};
+    tf.start = UINT64_MAX;
+    tf.len = 0;
+    assert(csv_unescape_field(ok, 3, tf, buf, sizeof(buf)) == -4);
+    tf.start = 0;
+    tf.len = UINT64_MAX;
+    assert(csv_unescape_field(ok, 3, tf, buf, sizeof(buf)) == -4);
+    tf.start = 4;
+    tf.len = 0;
+    assert(csv_unescape_field(ok, 3, tf, buf, sizeof(buf)) == -4);
+    tf.start = 0;
+    tf.len = 1;
+    tf.quoted = 0xFFFFFFFFU;
+    assert(csv_unescape_field(ok, 3, tf, buf, sizeof(buf)) == 1 && buf[0] == 'a');
+
     printf("[fmx_csv] PASS: RFC 4180 CSV + doubled quotes + CRLF/LF + rejections");
     return 0;
 }

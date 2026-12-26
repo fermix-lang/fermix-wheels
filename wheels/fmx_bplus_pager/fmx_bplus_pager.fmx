@@ -102,7 +102,7 @@ fn page_seal(inout p: Pager, pid: u32) {
 
 @no_recursion
 fn page_crc_ok(in p: Pager, pid: u32) -> bool {
-    if pid >= p.page_count {
+    if pid >= PAGE_POOL as u32 || pid >= p.page_count {
         return false;
     }
     let stored: u32 = rd_u32(in p, pid, 0);
@@ -123,6 +123,32 @@ fn page_valid(in p: Pager, pid: u32) -> bool {
         return false;
     }
     if kind == 2 && (n > INT_CAP as u32 || n == 0) {
+        return false;
+    }
+    return true;
+}
+
+@no_recursion
+fn pager_meta_ok(in p: Pager) -> bool {
+    if p.page_count > PAGE_POOL as u32 {
+        return false;
+    }
+    if p.root < -1 {
+        return false;
+    }
+    if p.root >= 0 && (p.root as u32) >= p.page_count {
+        return false;
+    }
+    if p.first_leaf != NO_PAGE && p.first_leaf >= p.page_count {
+        return false;
+    }
+    if p.free_head != NO_PAGE && p.free_head >= p.page_count {
+        return false;
+    }
+    if p.root < 0 && p.first_leaf != NO_PAGE {
+        return false;
+    }
+    if p.root >= 0 && p.first_leaf == NO_PAGE {
         return false;
     }
     return true;
@@ -176,6 +202,9 @@ fn zero_page(inout p: Pager, pid: u32) {
 fn alloc_page(inout p: Pager, kind: u8) -> i32 {
     var pid: u32 = 0;
     if p.free_head != NO_PAGE {
+        if p.free_head >= PAGE_POOL as u32 {
+            return -1;
+        }
         pid = p.free_head;
         p.free_head = rd_u16(in p, pid, 8);
         zero_page(inout p, pid);
@@ -197,6 +226,9 @@ fn alloc_page(inout p: Pager, kind: u8) -> i32 {
 
 @no_recursion
 fn free_page(inout p: Pager, pid: u32) {
+    if pid >= PAGE_POOL as u32 {
+        return;
+    }
     zero_page(inout p, pid);
     wr_u8(inout p, pid, 4, 0);
     wr_u16(inout p, pid, 6, 0);
@@ -209,10 +241,13 @@ fn free_page(inout p: Pager, pid: u32) {
 
 @no_recursion
 fn pool_available(in p: Pager) -> u32 {
-    var avail: u32 = (PAGE_POOL as u32) - p.page_count;
+    var avail: u32 = 0;
+    if p.page_count < PAGE_POOL as u32 {
+        avail = (PAGE_POOL as u32) - p.page_count;
+    }
     var cur: u32 = p.free_head;
     var steps: u32 = 0;
-    while cur != NO_PAGE && steps < PAGE_POOL as u32 {
+    while cur != NO_PAGE && cur < PAGE_POOL as u32 && steps < PAGE_POOL as u32 {
         avail += 1;
         cur = rd_u16(in p, cur, 8);
         steps += 1;
@@ -233,6 +268,9 @@ export "C" fn bpt_init(inout p: Pager) {
 
 @no_recursion
 export "C" fn bpt_get(inout p: Pager, key: u64, inout out_val: u64) -> i64 {
+    if !pager_meta_ok(in p) {
+        return BPT_CORRUPT;
+    }
     if p.root < 0 {
         return BPT_NOT_FOUND;
     }
@@ -272,6 +310,9 @@ export "C" fn bpt_get(inout p: Pager, key: u64, inout out_val: u64) -> i64 {
 
 @no_recursion
 export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
+    if !pager_meta_ok(in p) {
+        return BPT_CORRUPT;
+    }
     if p.root < 0 {
         let np: i32 = alloc_page(inout p, 1);
         if np < 0 {
@@ -529,6 +570,9 @@ export "C" fn bpt_insert(inout p: Pager, key: u64, val: u64) -> i64 {
 
 @no_recursion
 export "C" fn bpt_delete(inout p: Pager, key: u64) -> i64 {
+    if !pager_meta_ok(in p) {
+        return BPT_CORRUPT;
+    }
     if p.root < 0 {
         return BPT_NOT_FOUND;
     }
@@ -615,6 +659,9 @@ export "C" fn bpt_range_scan(
     if out_keys.len != out_vals.len {
         return BPT_BUFFER;
     }
+    if !pager_meta_ok(in p) {
+        return BPT_CORRUPT;
+    }
     if p.root < 0 {
         return 0;
     }
@@ -675,10 +722,18 @@ export "C" fn bpt_range_scan(
 }
 
 @no_recursion
-export "C" fn bpt_page_count(in p: Pager) -> u32 => p.page_count;
+export "C" fn bpt_page_count(in p: Pager) -> u32 {
+    if p.page_count > PAGE_POOL as u32 {
+        return PAGE_POOL as u32;
+    }
+    return p.page_count;
+}
 
 @no_recursion
 export "C" fn bpt_tree_height(in p: Pager) -> i64 {
+    if !pager_meta_ok(in p) {
+        return -1;
+    }
     if p.root < 0 {
         return 0;
     }
@@ -704,6 +759,9 @@ export "C" fn bpt_tree_height(in p: Pager) -> i64 {
 
 @no_recursion
 export "C" fn bpt_check_invariants(in p: Pager) -> i64 {
+    if !pager_meta_ok(in p) {
+        return 1;
+    }
     // 1. CRC-32 valid for every allocated page (active or free).
     var i: usize = 0;
     while i < p.page_count as usize {

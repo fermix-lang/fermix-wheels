@@ -157,6 +157,99 @@ int main(void) {
     assert(hmac_sha256_update_byte(st, 65) == -1);
     free(st);
 
+    // 4. Differential vectors vs Python hmac.new(key, msg, hashlib.sha256):
+    //    key/msg lengths across 0/1/55/56/63/64/65/128/1024 boundaries.
+    {
+        static const size_t key_lens[] = {
+            0u, 1u, 55u, 56u, 63u, 64u, 65u, 128u, 1024u,
+            55u, 65u, 64u, 65u, 1u, 1024u
+        };
+        static const size_t msg_lens[] = {
+            0u, 1u, 55u, 56u, 63u, 64u, 65u, 128u, 1024u,
+            65u, 55u, 65u, 64u, 1024u, 1u
+        };
+        static const char *const tag_hex[] = {
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+            "a6d76548fe8ed070bb909d99999aab3123ea3de416a2d58bcefb8f867962bb86",
+            "21e0d3b8fc8c814c110d69433b75814d331566592e1718d3cd922575f14334ef",
+            "723ceeb2d4c4b0942d5d62c63e68e88dc6386f2da41ee6795c6cbf1856dc5b0e",
+            "45f0e6089031a1792d92dbf459d2c03d3ac83b40a32325a3eb8b6de4342d6823",
+            "05ddda412d58d27904355fea5a5872168f4d04282bf5e42240f6cd098bd78887",
+            "8f1c476f8bf85954840a64324e049ca012c793c75f29b0d9d3b1c71dcdf801ff",
+            "8f6d7fe333561a7355ac90bc3f6c97330b66d0deb5f2ab07ef6ea852d8c0b74a",
+            "36c4fa768ccae2825198c317826bf565df860ac799e4dd9a0f15349c275142e2",
+            "9520606fe35c56abb157f72d2b9641c0f6dfb760078f12ef5b65088a7c97f138",
+            "a4c64c179d5e9172710f943f1549b3dde36b438767c8c369164387382ac83221",
+            "dc74895b6780c83e1a8f7d5130e34d5e7aeed0529e35ae0e6061b8d335635f5d",
+            "87a2fb0b49246d8fa3492974c8ba090d9dc419cd1487204339dc8d9422e8c2f3",
+            "04378d8720f02960d19492846af3774a61b0ad8ef2be5a1f8f056b068917f647",
+            "d86b39b746ac58b67e2392d8ef118858c264ad8aa77b140cfedb4eb19f5cc179",
+        };
+        uint8_t *kbuf = (uint8_t *)malloc(1024);
+        uint8_t *mbuf = (uint8_t *)malloc(1024);
+        assert(kbuf != nullptr && mbuf != nullptr);
+        for (size_t i = 0; i < 1024; i++) {
+            kbuf[i] = (uint8_t)(i % 251);
+            mbuf[i] = (uint8_t)((i * 7 + 3) % 256);
+        }
+        for (size_t ci = 0; ci < sizeof(key_lens) / sizeof(key_lens[0]); ci++) {
+            char got[65];
+            hmac_oneshot(kbuf, key_lens[ci], mbuf, msg_lens[ci], got);
+            assert(strcmp(got, tag_hex[ci]) == 0);
+        }
+
+        // Streaming differential: feed 128B key/128B message in irregular chunks.
+        {
+            HmacSha256State *st2 =
+                (HmacSha256State *)calloc(1, sizeof(HmacSha256State));
+            assert(st2 != nullptr);
+            hmac_sha256_init(st2);
+            size_t kpos = 0;
+            const size_t kchunks[] = { 1, 7, 55, 1, 64 };
+            for (size_t ki = 0; ki < sizeof(kchunks) / sizeof(kchunks[0]); ki++) {
+                size_t end = kpos + kchunks[ki];
+                for (; kpos < end; kpos++) {
+                    assert(hmac_sha256_key_byte(st2, (int64_t)kbuf[kpos]) == 0);
+                }
+            }
+            assert(kpos == 128);
+            assert(hmac_sha256_key_finish(st2) == 0);
+            size_t mpos = 0;
+            const size_t mchunks[] = { 1, 6, 55, 1, 63, 2 };
+            for (size_t mi = 0; mi < sizeof(mchunks) / sizeof(mchunks[0]); mi++) {
+                size_t end = mpos + mchunks[mi];
+                for (; mpos < end; mpos++) {
+                    assert(hmac_sha256_update_byte(st2, (int64_t)mbuf[mpos]) == 0);
+                }
+            }
+            assert(mpos == 128);
+            char stream_hex[65];
+            format_tag(hmac_sha256_finalize(st2), stream_hex);
+            assert(strcmp(stream_hex, tag_hex[7]) == 0);
+            free(st2);
+        }
+
+        // 5. Exhaustive single-bit MAC tamper rejection (all 256 tag bits).
+        {
+            HmacSha256Tag orig = t1;
+            int64_t words[8];
+            assert(sizeof(HmacSha256Tag) == sizeof(words));
+            memcpy(words, &orig, sizeof(words));
+            for (size_t w = 0; w < 8; w++) {
+                for (int bit = 0; bit < 32; bit++) {
+                    int64_t flipped[8];
+                    memcpy(flipped, words, sizeof(flipped));
+                    flipped[w] ^= ((int64_t)1 << bit);
+                    HmacSha256Tag bad;
+                    memcpy(&bad, flipped, sizeof(bad));
+                    assert(hmac_sha256_verify_eq(orig, bad) == 0);
+                }
+            }
+        }
+        free(mbuf);
+        free(kbuf);
+    }
+
     printf(
         "fmx_hmac_sha256 C23 ASan+UBSan PASS (rfc4231=7, edge=3, ct_verify=3, state_size=%zuB)\n",
         sizeof(HmacSha256State)

@@ -12,6 +12,14 @@ const CSV_ERR_BAD_QUOTE: i64 = -2;
 const CSV_ERR_BARE_CR: i64 = -3;
 const CSV_ERR_BUF_SMALL: i64 = -4;
 
+@no_recursion
+fn csv_sat_inc_u32(v: u32) -> u32 {
+    if v == 4294967295 {
+        return v;
+    }
+    return v + 1;
+}
+
 pub frozen struct CsvReader {
     pos: u64,
     row: u32,
@@ -61,7 +69,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
             out_field.end_of_row = 1;
             r.pending_empty = 0;
             r.done = 1;
-            r.row += 1;
+            r.row = csv_sat_inc_u32(r.row);
             r.col = 0;
             return CSV_OK;
         }
@@ -93,14 +101,14 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
                     out_field.end_of_row = 1;
                     r.pos = src.len as u64;
                     r.done = 1;
-                    r.row += 1;
+                    r.row = csv_sat_inc_u32(r.row);
                     r.col = 0;
                     return CSV_OK;
                 }
                 if src[after] == 44 {
                     out_field.end_of_row = 0;
                     r.pos = (after + 1) as u64;
-                    r.col += 1;
+                    r.col = csv_sat_inc_u32(r.col);
                     if after + 1 >= src.len {
                         r.pending_empty = 1;
                     }
@@ -109,7 +117,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
                 if src[after] == 10 {
                     out_field.end_of_row = 1;
                     r.pos = (after + 1) as u64;
-                    r.row += 1;
+                    r.row = csv_sat_inc_u32(r.row);
                     r.col = 0;
                     return CSV_OK;
                 }
@@ -117,7 +125,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
                     if after + 1 < src.len && src[after + 1] == 10 {
                         out_field.end_of_row = 1;
                         r.pos = (after + 2) as u64;
-                        r.row += 1;
+                        r.row = csv_sat_inc_u32(r.row);
                         r.col = 0;
                         return CSV_OK;
                     }
@@ -142,7 +150,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
             out_field.len = (i - pos) as u64;
             out_field.end_of_row = 0;
             r.pos = (i + 1) as u64;
-            r.col += 1;
+            r.col = csv_sat_inc_u32(r.col);
             if i + 1 >= src.len {
                 r.pending_empty = 1;
             }
@@ -153,7 +161,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
             out_field.len = (i - pos) as u64;
             out_field.end_of_row = 1;
             r.pos = (i + 1) as u64;
-            r.row += 1;
+            r.row = csv_sat_inc_u32(r.row);
             r.col = 0;
             return CSV_OK;
         }
@@ -163,7 +171,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
                 out_field.len = (i - pos) as u64;
                 out_field.end_of_row = 1;
                 r.pos = (i + 2) as u64;
-                r.row += 1;
+                r.row = csv_sat_inc_u32(r.row);
                 r.col = 0;
                 return CSV_OK;
             }
@@ -178,7 +186,7 @@ export "C" fn csv_next_field(src: [u8], inout r: CsvReader, inout out_field: Csv
     out_field.end_of_row = 1;
     r.pos = src.len as u64;
     r.done = 1;
-    r.row += 1;
+    r.row = csv_sat_inc_u32(r.row);
     r.col = 0;
     return CSV_OK;
 }

@@ -206,6 +206,42 @@ int main(void) {
     bsp.len = strlen(s_mzero);
     assert(ini_parse_i64((const uint8_t *)s_mzero, bsp.len, bsp, &ival) == 0 && ival == 0);
 
+    // Tampered IniSpan bounds must fail closed (no cast wrap / OOB read)
+    const char *s_true = "true";
+    IniSpan tsp = {0};
+    tsp.start = UINT64_MAX;
+    tsp.len = 0;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == -6);
+    assert(ini_parse_i64((const uint8_t *)s_max, strlen(s_max), tsp, &ival) == -6);
+    tsp.start = 0;
+    tsp.len = UINT64_MAX;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == -6);
+    assert(ini_parse_i64((const uint8_t *)s_max, strlen(s_max), tsp, &ival) == -6);
+    tsp.start = UINT64_MAX;
+    tsp.len = UINT64_MAX;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == -6);
+    assert(ini_parse_i64((const uint8_t *)s_max, strlen(s_max), tsp, &ival) == -6);
+    tsp.start = strlen(s_max) + 1;
+    tsp.len = 0;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == -6);
+    assert(ini_parse_i64((const uint8_t *)s_max, strlen(s_max), tsp, &ival) == -6);
+    tsp.start = 0;
+    tsp.len = 0;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == -6);
+    assert(ini_parse_i64((const uint8_t *)s_max, strlen(s_max), tsp, &ival) == -6);
+
+    // Nonzero quoted/reserved metadata on a valid span remains benign
+    tsp.start = 0;
+    tsp.len = 4;
+    tsp.quoted = 1;
+    tsp.reserved = UINT32_MAX;
+    bval = 7;
+    assert(ini_parse_bool((const uint8_t *)s_true, 4, tsp, &bval) == 0 && bval == 1);
+    tsp.len = 3;
+    tsp.start = 2;
+    ival = 0;
+    assert(ini_parse_i64((const uint8_t *)"xx-42", 5, tsp, &ival) == 0 && ival == -42);
+
     printf(
         "[fmx_ini_toml] PASS: sections + i64 boundaries + trailing-garbage parity\n"
     );
