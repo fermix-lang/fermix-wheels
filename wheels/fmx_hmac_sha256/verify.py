@@ -61,6 +61,12 @@ static HmacSha256Tag hmac_oneshot(
     HmacSha256Tag tag = hmac_sha256_finalize(st);
     // Out-of-phase update_byte must fail cleanly after finalize.
     assert(hmac_sha256_update_byte(st, 0) == -1);
+    // Repeated finalize calls must be idempotent and return identical tags.
+    HmacSha256Tag tag2 = hmac_sha256_finalize(st);
+    assert(hmac_sha256_verify_eq(tag, tag2) == 1);
+    HmacSha256Tag tag3 = hmac_sha256_finalize(st);
+    assert(hmac_sha256_verify_eq(tag, tag3) == 1);
+    assert(hmac_sha256_update_byte(st, 0) == -1);
     format_tag(tag, out);
     free(st);
     return tag;

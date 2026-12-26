@@ -290,6 +290,18 @@ export "C" fn hmac_sha256_update_byte(inout st: HmacSha256State, byte_val: i64) 
 }
 
 export "C" fn hmac_sha256_finalize(inout st: HmacSha256State) -> HmacSha256Tag {
+    if st.phase == 2 {
+        return HmacSha256Tag.{
+            h0: st.h[0],
+            h1: st.h[1],
+            h2: st.h[2],
+            h3: st.h[3],
+            h4: st.h[4],
+            h5: st.h[5],
+            h6: st.h[6],
+            h7: st.h[7],
+        };
+    }
     let inner: HmacSha256Tag = sha_finish(inout st);
 
     // Compute outer hash: SHA-256((K0 ^ opad) || inner_digest), opad = 0x5c.
