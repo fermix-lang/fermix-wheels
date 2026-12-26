@@ -99,8 +99,8 @@ export "C" fn hexdump_line(base_offset: u64, chunk: [u8], inout out: [u8]) -> He
         res.err = HexErr.ChunkTooLarge;
         return res;
     }
-    // Format: 8 hex offset + 2 spaces + 49 hex bytes/spaces + 1 space + '|' + up to 16 ascii + "|\n" <= 80 bytes
-    let total_needed: usize = 62 + chunk.len;
+    // Format: 8 hex + 2 sp + 49 hex/sp + 1 sp + '|' + chunk.len ascii + "|\n" = 63 + chunk.len (<= 79)
+    let total_needed: usize = 63 + chunk.len;
     if out.len < total_needed {
         res.err = HexErr.BufferTooSmall;
         return res;
