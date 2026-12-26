@@ -67,6 +67,28 @@ int main(void) {
     assert(hmap_len(&m) == 0);
     assert(hmap_get(&m, 100, &out) == -1);
 
+    // 4. Corrupted C-ABI struct: count/tombstones must never underflow or wrap
+    HashMap64 bad = {0};
+    hmap_init(&bad);
+    assert(hmap_put(&bad, 42, 4242) == 0);
+    bad.count = 0;
+    assert(hmap_remove(&bad, 42) == 0);
+    assert(bad.count == 0);
+    assert(bad.tombstones == 1);
+
+    bad.tombstones = 0;
+    assert(hmap_put(&bad, 77, 777) == 0);
+    assert(bad.tombstones == 0);
+    assert(hmap_get(&bad, 77, &out) == 0 && out == 777);
+
+    bad = (HashMap64){0};
+    hmap_init(&bad);
+    assert(hmap_put(&bad, 9, 90) == 0);
+    bad.tombstones = UINT32_MAX;
+    assert(hmap_remove(&bad, 9) == 0);
+    assert(bad.tombstones == UINT32_MAX);
+    assert(bad.count == 0);
+
     printf("[fmx_hashmap] PASS: FNV-1a 64-bit + 64-slot full/update + tombstone reuse churn");
     return 0;
 }

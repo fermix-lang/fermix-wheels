@@ -26,6 +26,20 @@ typedef int64_t (*fn_byte_t)(void *, int64_t);
 typedef int64_t (*fn_query_t)(void *);
 typedef void (*fn_clear_t)(void *);
 
+/* Mirrors the public Base64State C-ABI layout for corrupted-state tests. */
+typedef struct RawBase64State {
+    int64_t url_safe;
+    int64_t padding_flag;
+    int64_t acc;
+    int64_t bits;
+    int64_t quad_pos;
+    int64_t pad_seen;
+    int64_t finished;
+    int64_t err_code;
+    uint8_t out_buf[1024];
+    int64_t out_len;
+} RawBase64State;
+
 static void *must_sym(void *handle, const char *name) {
     void *sym = dlsym(handle, name);
     if (sym == nullptr) {
@@ -261,6 +275,61 @@ int main(int argc, char **argv) {
     assert(fn_out_byte(st, 0) == -1);
     assert(fn_out_byte(st, -1) == -1);
     cases += 2;
+
+    // 8. b64_encode_finish capacity check is atomic (no partial emit/finished)
+    assert(sizeof(RawBase64State) == sz);
+    RawBase64State *raw = (RawBase64State *)st;
+
+    // bits=4 needs 2 chars with padding; only 1 slot left -> fail atomically
+    fn_init_enc(st, 0, 1);
+    assert(fn_enc_byte(st, 'f') == 0);
+    assert(fn_enc_byte(st, 'o') == 0);
+    assert(fn_out_len(st) == 2);
+    raw->out_len = 1023;
+    raw->out_buf[1023] = 0xAA;
+    assert(fn_enc_fin(st) == -1);
+    assert(raw->out_len == 1023);
+    assert(raw->finished == 0);
+    assert(raw->out_buf[1023] == 0xAA);
+    cases++;
+
+    // bits=2 needs 3 chars with padding; no slot left -> fail atomically
+    fn_init_enc(st, 0, 1);
+    assert(fn_enc_byte(st, 'f') == 0);
+    assert(fn_out_len(st) == 1);
+    raw->out_len = 1024;
+    raw->out_buf[1023] = 0xBB;
+    assert(fn_enc_fin(st) == -1);
+    assert(raw->out_len == 1024);
+    assert(raw->finished == 0);
+    assert(raw->out_buf[1023] == 0xBB);
+    cases++;
+
+    // Exact-fit boundary with padding: 1022 + 2 == 1024 succeeds.
+    fn_init_enc(st, 0, 1);
+    assert(fn_enc_byte(st, 'f') == 0);
+    assert(fn_enc_byte(st, 'o') == 0);
+    raw->out_len = 1022;
+    raw->out_buf[1022] = 0xCC;
+    raw->out_buf[1023] = 0xDD;
+    assert(fn_enc_fin(st) == 0);
+    assert(raw->out_len == 1024);
+    assert(raw->finished == 1);
+    assert(raw->out_buf[1022] == '8');
+    assert(raw->out_buf[1023] == '=');
+    cases++;
+
+    // Exact-fit boundary without padding: 1023 + 1 == 1024 succeeds.
+    fn_init_enc(st, 0, 0);
+    assert(fn_enc_byte(st, 'f') == 0);
+    assert(fn_enc_byte(st, 'o') == 0);
+    raw->out_len = 1023;
+    raw->out_buf[1023] = 0xEE;
+    assert(fn_enc_fin(st) == 0);
+    assert(raw->out_len == 1024);
+    assert(raw->finished == 1);
+    assert(raw->out_buf[1023] == '8');
+    cases++;
 
     free(st);
     dlclose(handle);
