@@ -217,6 +217,76 @@ int main(void) {
     Lz4Outcome tiny_co = lz4_compress(c, 18, 4);
     assert(tiny_co.is_ok == 0 && tiny_co.err_code == 1);
 
+    // Additional adversarial: multiple malformed streams
+    // 10. Token 0x0F (high literal count) followed by only 1 literal then truncated
+    const uint8_t bad_hi_lit_trunc[] = { 0x0F, 'a' };
+    expect_decompress_err(c, bad_hi_lit_trunc, sizeof(bad_hi_lit_trunc), 64, 2);
+
+    // 11. Valid literals then offset equal to output position (max valid distance)
+    // Token: 0x40 means 0 literals + match. Need literal first to create output.
+    // Actually: token 0x10 means 1 literal, then 4 bytes offset. dist must be <= op.
+    // 'a' then offset=2, dist=2 > op=1 => OOB
+    const uint8_t bad_dist_too_far[] = { 0x10, 'a', 0x02, 0x00, 0x00, 0x00 };
+    expect_decompress_err(c, bad_dist_too_far, sizeof(bad_dist_too_far), 64, 3);
+
+    // 12. Match at very end with extended length chain that exceeds input
+    const uint8_t bad_ext_len_overflow[] = {
+        0x0F, 'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o', // 16 literals
+        0x0F, // token for 16+ literals (need more)
+        0xFF, 0xFF, 0xFF, 0xFF, // extended length (incomplete)
+        0x01, 0x00 // partial offset
+    };
+    expect_decompress_err(c, bad_ext_len_overflow, sizeof(bad_ext_len_overflow), 256, 2);
+
+    // 13. Compress then decompress with output buffer too small (OutputTooSmall)
+    {
+        uint8_t tiny_out[4];
+        Lz4Codec *tc = malloc(sizeof(Lz4Codec));
+        assert(tc != nullptr);
+        tc->src = malloc(64);
+        tc->dst = malloc(4);
+        assert(tc->src != nullptr && tc->dst != nullptr);
+        memcpy(tc->src, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 32);
+        Lz4Outcome co = lz4_compress(tc, 32, 4);
+        assert(co.is_ok == 1 && co.bytes >= 5);
+        memcpy(tc->src, tc->dst, (size_t)co.bytes);
+        Lz4Outcome dc = lz4_decompress(tc, co.bytes, 32);
+        assert(dc.is_ok == 0 && dc.err_code == 2); // OutputTooSmall
+        free(tc->src); free(tc->dst); free(tc);
+    }
+
+    // 14. Multiple round-trip differential: different data patterns
+    {
+        struct { const char *name; const uint8_t *data; size_t len; } diffs[] = {
+            { "zeros_1k", NULL, 1024 },
+            { "incrementing", NULL, 2048 },
+            { "alternating", NULL, 512 },
+        };
+        for (int di = 0; di < 3; di++) {
+            uint8_t *plain = malloc(diffs[di].len);
+            assert(plain != nullptr);
+            if (di == 0) {
+                memset(plain, 0, diffs[di].len);
+            } else if (di == 1) {
+                for (size_t j = 0; j < diffs[di].len; j++) plain[j] = (uint8_t)(j & 0xFF);
+            } else {
+                for (size_t j = 0; j < diffs[di].len; j++) plain[j] = (uint8_t)(j % 2 ? 0xAB : 0xCD);
+            }
+            memcpy(c->src, plain, diffs[di].len);
+            int64_t bnd = lz4_compress_bound((int64_t)diffs[di].len);
+            Lz4Outcome rco = lz4_compress(c, (int64_t)diffs[di].len, bnd);
+            assert(rco.is_ok == 1);
+            memcpy(c->src, c->dst, (size_t)rco.bytes);
+            Lz4Outcome rdc = lz4_decompress(c, rco.bytes, (int64_t)diffs[di].len);
+            assert(rdc.is_ok == 1 && (size_t)rdc.bytes == diffs[di].len);
+            if (memcmp(c->dst, plain, diffs[di].len) != 0) {
+                fprintf(stderr, "differential round-trip failed: %s\n", diffs[di].name);
+                abort();
+            }
+            free(plain);
+        }
+    }
+
     // 7. Throughput benchmark (64 KiB structured logs x 25 iters)
     const int iters = 25;
     int64_t b_cap = lz4_compress_bound((int64_t)log_size);
@@ -242,7 +312,7 @@ int main(void) {
 
     printf(
         "fmx_lz4 C23 PASS (log_ratio=%.2fx, rand_ratio=%.2fx, "
-        "comp=%.1f MB/s, dec=%.1f MB/s, corrupt=10/10)\n",
+        "comp=%.1f MB/s, dec=%.1f MB/s, corrupt=14/14, diff=3/3)\n",
         log_ratio,
         rand_ratio,
         comp_mb_s,

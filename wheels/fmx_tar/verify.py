@@ -214,6 +214,91 @@ int main(void) {{
     /* 19. Verify TarErr_InvalidPath discriminant == 8 (C ABI stability) */
     assert((uint32_t)TarErr_InvalidPath == 8u);
 
+    /* 20. Adversarial: truncated header (block shorter than 512 bytes) */
+    uint8_t short_block[256];
+    memcpy(short_block, kArchive, 256);
+    assert(tar_parse_header(short_block, 256, 0).err == TarErr_Truncated);
+
+    /* 21. Adversarial: header with size field having leading space then no digits */
+    uint8_t space_size[512];
+    memcpy(space_size, kArchive, 512);
+    memcpy(space_size + 124, "           ", 11);
+    recompute_ustar_checksum(space_size);
+    TarEntry e_space = tar_parse_header(space_size, 512, 0);
+    assert(e_space.err == TarErr_Ok);
+    assert(e_space.size == 0); /* all spaces => zero-size */
+
+    /* 22. Adversarial: mtime field at maximum valid octal (11 octal digits) */
+    uint8_t max_mtime[512];
+    memcpy(max_mtime, kArchive, 512);
+    memcpy(max_mtime + 136, "77777777777\\0", 12);
+    recompute_ustar_checksum(max_mtime);
+    TarEntry e_max = tar_parse_header(max_mtime, 512, 0);
+    assert(e_max.err == TarErr_Ok);
+    assert(e_max.mtime == 0x7FFFFFFFFFULL); /* 11 octal 7s = 77777777777 */
+
+    /* 23. Differential: build with our builder, parse back, verify fields match */
+    {{
+        uint8_t diff_blk[512];
+        const uint8_t diff_name[] = "differential/test.tar";
+        uint64_t diff_size = 987654;
+        uint64_t diff_mode = 0755;
+        uint64_t diff_mtime = 1700000000;
+        assert(tar_build_ustar_header(diff_blk, 512, diff_name, 21, diff_mode,
+                                      diff_size, diff_mtime, '0') == TarErr_Ok);
+        TarEntry diff_e = tar_parse_header(diff_blk, 512, 0);
+        assert(diff_e.err == TarErr_Ok);
+        assert(diff_e.size == diff_size);
+        assert(diff_e.mode == diff_mode);
+        assert(diff_e.mtime == diff_mtime);
+        /* Verify name via get_name */
+        uint8_t name_buf[100];
+        uint32_t name_len = tar_get_name(diff_blk, 512, name_buf, sizeof(name_buf));
+        assert(name_len == 21);
+        assert(memcmp(name_buf, diff_name, 21) == 0);
+    }}
+
+    /* 24. Adversarial: multi-entry scan with corrupted middle entry */
+    {{
+        /* Build a 3-block "archive": block0=valid, block1=corrupted, block2=valid */
+        uint8_t multi_archive[1536];
+        memcpy(multi_archive, kArchive, 512);
+        /* Corrupt middle block with bad checksum */
+        memcpy(multi_archive + 512, kArchive, 512);
+        multi_archive[512 + 148] = 'X'; /* corrupt magic */
+        memcpy(multi_archive + 1024, kArchive, 512);
+        /* Scan: should find entry 0, stop at entry 1 (corrupt) */
+        uint8_t scan_buf[1536];
+        memset(scan_buf, 0, sizeof(scan_buf));
+        memcpy(scan_buf, multi_archive, 1536);
+        TarScanResult sr = tar_scan(scan_buf, 1536);
+        assert(sr.count >= 1);
+        assert(sr.entries[0].err == TarErr_Ok);
+    }}
+
+    /* 25. Adversarial: deeply nested path (many directory components) */
+    {{
+        uint8_t deep_blk[512];
+        const uint8_t deep_name[] = "a/b/c/d/e/f/g/h/i/j/k.txt";
+        uint32_t deep_len = 28;
+        assert(tar_build_ustar_header(deep_blk, 512, deep_name, deep_len, 0644, 0, 0, '0') == TarErr_Ok);
+        assert(tar_parse_header(deep_blk, 512, 0).err == TarErr_Ok);
+        uint8_t dname[100];
+        uint32_t dlen = tar_get_name(deep_blk, 512, dname, sizeof(dname));
+        assert(dlen == deep_len);
+    }}
+
+    /* 26. Adversarial: zero-size file with padding bytes present in archive */
+    {{
+        uint8_t zero_blk[512];
+        const uint8_t z_name[] = "empty.txt";
+        assert(tar_build_ustar_header(zero_blk, 512, z_name, 9, 0644, 0, 0, '0') == TarErr_Ok);
+        TarEntry z_e = tar_parse_header(zero_blk, 512, 0);
+        assert(z_e.err == TarErr_Ok);
+        assert(z_e.size == 0);
+        assert(z_e.padding == 0);
+    }}
+
     printf("[fmx_tar] PASS: USTAR vectors + builder + 19 adversarial checks\\n");
     return 0;
 }}
@@ -339,6 +424,40 @@ def main() -> int:
             td,
         )
         run([str(host_bin)], td)
+
+        # Differential cross-validation: verify our uSTAR archive is parseable by Python tarfile
+        import tarfile
+        import io
+        tar_buf = io.BytesIO(archive_bytes)
+        with tarfile.open(fileobj=tar_buf, mode="r") as tf:
+            members = tf.getmembers()
+            assert len(members) >= 1, "Python tarfile could not parse our archive"
+            m = members[0]
+            assert m.name == "readme.txt", f"Unexpected name: {m.name}"
+            assert m.size == 35, f"Unexpected size: {m.size}"
+
+        # Differential: verify Python tarfile headers match our C parser's expected fields
+        # Build multiple archives with varying sizes/modes and validate header structure
+        for test_size, test_mode in [(0, 0o644), (511, 0o755), (512, 0o600), (1024, 0o444)]:
+            py_buf = io.BytesIO()
+            with tarfile.open(fileobj=py_buf, mode="w", format=tarfile.USTAR_FORMAT) as pytf:
+                py_info = tarfile.TarInfo(f"diff/test_{test_size}.txt")
+                py_info.size = test_size
+                py_info.mode = test_mode
+                py_info.mtime = 0
+                pytf.addfile(py_info, io.BytesIO(b"\\x00" * test_size))
+            py_data = py_buf.getvalue()
+            # Validate header fields that our C parser would read
+            hdr = py_data[:512]
+            name_field = hdr[0:100].split(b"\\x00")[0].decode()
+            size_field = hdr[124:136].split(b"\\x00")[0].split(b" ")[0].decode().strip()
+            mode_field = hdr[100:108].split(b"\\x00")[0].split(b" ")[0].decode().strip()
+            assert name_field == f"diff/test_{test_size}.txt"
+            parsed_size = int(size_field, 8) if size_field else 0
+            assert parsed_size == test_size
+            parsed_mode = int(mode_field, 8) if mode_field else 0
+            assert parsed_mode == test_mode
+
     return 0
 
 

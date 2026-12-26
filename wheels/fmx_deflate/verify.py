@@ -298,6 +298,44 @@ def build_adversarial() -> list[tuple[str, bytes, int]]:
     w.align()
     adv.append(("dynamic_empty_dist_table_match", w.to_bytes(), -6))
 
+    # 18. Dynamic HDIST too large (HDIST_raw=30 => ndist=31 > 30)
+    w = BitWriter()
+    w.write_bits(1, 1)  # final
+    w.write_bits(2, 2)  # dynamic
+    w.write_bits(0, 5)  # HLIT_raw = 0
+    w.write_bits(30, 5)  # HDIST_raw = 30 => ndist=31 > 30 => -10
+    w.write_bits(0, 4)  # HCLEN_raw = 0
+    w.align()
+    for _ in range(4):
+        w.write_bits(0, 3)
+    adv.append(("dynamic_hdist_too_large", w.to_bytes(), -10))
+
+    # 19. Truncated dynamic block header (only 1 byte after block type)
+    adv.append(("truncated_dynamic_header", bytes([0x0A]), -1))
+
+    # 20. Stored block with LEN=100 but only 10 bytes of payload
+    adv.append(
+        (
+            "stored_len_exceeds_payload",
+            bytes([0x01, 0x64, 0x00, 0x9B, 0xFF, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41]),
+            -1,
+        )
+    )
+
+    # 21. Stored block with wrong NLEN complement (LEN=5, NLEN=0x0005 instead of 0xFFFA)
+    adv.append(
+        ("stored_wrong_nlen", bytes([0x01, 0x05, 0x00, 0x05, 0x00, 0x41, 0x42, 0x43, 0x44, 0x45]), -3)
+    )
+
+    # 22. Truncated fixed block with partial literal data
+    adv.append(("truncated_fixed_partial", bytes([0x0B]), -1))
+
+    # 23. Empty stream (0 bytes)
+    adv.append(("empty_stream", b"", -1))
+
+    # 24. Single byte with final=1, type=0 but no room for LEN/NLEN
+    adv.append(("stored_single_byte", bytes([0x01]), -1))
+
     return adv
 
 
@@ -352,6 +390,21 @@ def build_valid_vectors() -> list[tuple[str, bytes, bytes]]:
     # Append one bit for EOB code 0 (canonical single symbol code) in a new byte.
     stream.append(0x00)
     vectors.append(("dynamic_singleton_eob", b"", bytes(stream)))
+
+    # Differential: all 256 byte values (stored block via zlib level 0)
+    all_bytes = bytes(range(256))
+    all_bytes_comp = raw(all_bytes, 0)
+    vectors.append(("stored_all_256_bytes", all_bytes, all_bytes_comp))
+
+    # Differential: highly repetitive data (bomb-like but within output cap)
+    repetitive = b"ABCD" * 1024
+    repetitive_comp = raw(repetitive, 9)
+    vectors.append(("dynamic_repetitive_4096", repetitive, repetitive_comp))
+
+    # Differential: medium binary pattern
+    binary_pattern = bytes([(i * 13 + 7) % 256 for i in range(1024)])
+    binary_comp = raw(binary_pattern, 6)
+    vectors.append(("dynamic_binary_1024", binary_pattern, binary_comp))
 
     return vectors
 
@@ -435,7 +488,30 @@ int main(void) {
         free(out);
     }
 
-    printf("[fmx_deflate] PASS: stored/fixed/dynamic zlib vectors + %zu malformed streams rejected",
+    /* Compression bomb: 4096 zeros compressed to 20 bytes, output cap 1024 => -8 */
+    {
+        uint8_t bomb[] = {0xed,0xc1,0x01,0x0d,0x00,0x00,0x00,0xc2,0xa0,0xf7,
+                          0x4f,0x6d,0x0f,0x07,0x14,0x00,0x00,0x00,0xf0,0x6e};
+        uint8_t small_buf[1024];
+        int64_t bomb_rc = deflate_decompress(small_buf, 1024, bomb, sizeof(bomb));
+        if (bomb_rc != -8) {
+            fprintf(stderr, "compression_bomb: got %lld want -8\n", (long long)bomb_rc);
+            abort();
+        }
+    }
+
+    /* Empty stored block (final=1, type=0, LEN=0, NLEN=0xFFFF) => 0 bytes */
+    {
+        uint8_t empty_stored[] = {0x01, 0x00, 0x00, 0xFF, 0xFF};
+        uint8_t out[1];
+        int64_t rc = deflate_decompress(out, 1, empty_stored, sizeof(empty_stored));
+        if (rc != 0) {
+            fprintf(stderr, "empty_stored: got %lld want 0\n", (long long)rc);
+            abort();
+        }
+    }
+
+    printf("[fmx_deflate] PASS: stored/fixed/dynamic zlib vectors + %zu malformed streams rejected + bomb/empty",
         sizeof(ADV) / sizeof(ADV[0]));
     return 0;
 }
