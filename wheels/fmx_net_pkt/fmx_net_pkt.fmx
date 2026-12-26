@@ -138,7 +138,13 @@ export "C" fn net_parse_arp(pkt: [u8], inout out_hdr: ArpHeader) -> i64 {
     let hlen: u8 = pkt[4];
     let plen: u8 = pkt[5];
     let oper: u16 = read_be16(pkt, 6);
+    // Strict RFC 826 Ethernet/IPv4 ARP: htype=1 (Ethernet), ptype=0x0800 (IPv4),
+    // oper in {1 (request), 2 (reply)}. RARP/InARP and non-Ethernet hardware
+    // types are rejected fail-closed with NET_ERR_PROTOCOL.
     if hlen != 6 || plen != 4 {
+        return NET_ERR_PROTOCOL;
+    }
+    if htype != 1 || ptype != 0x0800 || (oper != 1 && oper != 2) {
         return NET_ERR_PROTOCOL;
     }
     out_hdr.htype = htype;
