@@ -196,6 +196,75 @@ int main(void) {
     assert(!ring_pop_byte(&r).is_ok);
     assert(!varint_decode_u64(&r).is_ok);
 
+    // 12c. Tampered C-ABI struct fields must fail closed without OOB/UB
+    ring_clear(&r);
+    r.head = 100;
+    r.tail = 100;
+    r.len = 0;
+    assert(ring_len(&r) == 0);
+    assert(ring_free(&r) == 64);
+    assert(!ring_push_byte(&r, 0x01).is_ok);
+    assert(ring_push_byte(&r, 0x01).u.err == CodecErr_Full);
+    assert(!ring_pop_byte(&r).is_ok);
+    assert(!ring_peek_at(&r, 0).is_ok);
+    assert(!varint_encode_u64(&r, 1).is_ok);
+    assert(!varint_decode_u64(&r).is_ok);
+    assert(!varint_decode_u32(&r).is_ok);
+
+    ring_clear(&r);
+    r.head = UINT64_MAX;
+    r.tail = 63;
+    r.len = 0;
+    assert(ring_len(&r) == 0);
+    assert(!ring_push_byte(&r, 0x02).is_ok);
+    assert(!ring_pop_byte(&r).is_ok);
+    assert(!ring_peek_at(&r, 0).is_ok);
+    assert(!varint_decode_i64(&r).is_ok);
+    assert(ring_clear(&r) == 0 && ring_len(&r) == 0 && ring_free(&r) == 64);
+    assert(ring_push_byte(&r, 0x02).is_ok && ring_pop_byte(&r).u.ok == 0x02);
+
+    ring_clear(&r);
+    r.len = 65ULL;
+    assert(ring_len(&r) == 64);
+    assert(ring_free(&r) == 0);
+    assert(ring_push_byte(&r, 0x01).u.err == CodecErr_Full);
+    assert(ring_pop_byte(&r).u.err == CodecErr_Empty);
+    assert(ring_peek_at(&r, 0).u.err == CodecErr_Empty);
+    assert(varint_encode_u64(&r, 1).u.err == CodecErr_Full);
+    assert(varint_decode_u64(&r).u.err == CodecErr_Empty);
+    assert(varint_decode_u32(&r).u.err == CodecErr_Empty);
+
+    ring_clear(&r);
+    r.head = 0;
+    r.tail = 0;
+    r.len = UINT64_MAX;
+    assert(ring_len(&r) == 64);
+    assert(ring_free(&r) == 0);
+    assert(ring_push_byte(&r, 0x01).u.err == CodecErr_Full);
+    assert(ring_pop_byte(&r).u.err == CodecErr_Empty);
+    assert(ring_peek_at(&r, UINT64_MAX).u.err == CodecErr_Empty);
+
+    // Full sized len with tampered non-canonical head/tail is rejected.
+    ring_clear(&r);
+    r.head = 1;
+    r.tail = 2;
+    r.len = 64;
+    assert(ring_len(&r) == 64 && ring_free(&r) == 0);
+    assert(ring_push_byte(&r, 0x01).u.err == CodecErr_Full);
+    assert(ring_pop_byte(&r).u.err == CodecErr_Empty);
+
+    // Peek offsets beyond len (including u64::MAX) fail closed; valid offsets work.
+    ring_clear(&r);
+    for (uint64_t i = 0; i < 4; i++) {
+        assert(ring_push_byte(&r, (uint8_t)(0x10 + i)).is_ok);
+    }
+    for (uint64_t off = 4; off < 8; off++) {
+        assert(!ring_peek_at(&r, off).is_ok);
+    }
+    assert(ring_peek_at(&r, UINT64_MAX).u.err == CodecErr_Empty);
+    auto pk_ok = ring_peek_at(&r, 2);
+    assert(pk_ok.is_ok && pk_ok.u.ok == 0x12);
+
     // 13. Throughput benchmark: 200,000 Varint+ZigZag i64 encode+decode ops
     ring_clear(&r);
     const uint64_t iters = 200000ULL;
