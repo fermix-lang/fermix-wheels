@@ -269,6 +269,77 @@ int main(void) {
     }
     assert(bpt_insert(&p, 999999, 1) == BPT_FULL);
 
+    /* 7. Tampered Pager metadata fields fail closed / clamp safely */
+    Pager good;
+    bpt_init(&good);
+    for (uint64_t i = 0; i < 30; ++i) {
+        assert(bpt_insert(&good, i * 5 + 1, i * 9 + 2) == BPT_OK);
+    }
+    assert(good.page_count > 1 && good.page_count < (uint32_t)PAGE_POOL);
+    check_inv(&good, "tamper baseline");
+
+    p = good;
+    p.page_count = UINT32_MAX;
+    assert(bpt_page_count(&p) <= (uint32_t)PAGE_POOL);
+    assert(bpt_tree_height(&p) == -1);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_insert(&p, 7777, 1) == BPT_CORRUPT);
+    assert(bpt_delete(&p, 1) == BPT_CORRUPT);
+    assert(bpt_range_scan(&p, 0, 100000, keys, 256, vals, 256) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.root = 100000;
+    assert(bpt_tree_height(&p) == -1);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_insert(&p, 7777, 1) == BPT_CORRUPT);
+    assert(bpt_delete(&p, 1) == BPT_CORRUPT);
+    assert(bpt_range_scan(&p, 0, 100000, keys, 256, vals, 256) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.root = -2;
+    assert(bpt_tree_height(&p) == -1);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_insert(&p, 7777, 1) == BPT_CORRUPT);
+    assert(bpt_delete(&p, 1) == BPT_CORRUPT);
+    assert(bpt_range_scan(&p, 0, 100000, keys, 256, vals, 256) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.root = (int32_t)p.page_count;
+    assert(bpt_tree_height(&p) == -1);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_insert(&p, 7777, 1) == BPT_CORRUPT);
+    assert(bpt_delete(&p, 1) == BPT_CORRUPT);
+    assert(bpt_range_scan(&p, 0, 100000, keys, 256, vals, 256) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.free_head = 9999;
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_insert(&p, 7777, 1) == BPT_CORRUPT);
+    assert(bpt_delete(&p, 1) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.first_leaf = 1000;
+    assert(bpt_range_scan(&p, 0, 100000, keys, 256, vals, 256) == BPT_CORRUPT);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.root = -1;
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_tree_height(&p) == -1);
+    assert(bpt_check_invariants(&p) != 0);
+
+    p = good;
+    p.page_count = (uint32_t)PAGE_POOL + 1U;
+    assert(bpt_page_count(&p) == (uint32_t)PAGE_POOL);
+    assert(bpt_get(&p, 1, &val) == BPT_CORRUPT);
+    assert(bpt_check_invariants(&p) != 0);
+
     printf("[fmx_bplus_pager] PASS: inserts/splits/range/delete/random-model + "
            "CRC-32 + capacity invariants");
     return 0;

@@ -11,6 +11,22 @@ const KV_CAP: usize = 32;
 const KV_MASK: usize = 31;
 const FMX1_MAGIC: u32 = 0x464D5831;
 
+@no_recursion
+fn kv_sat_inc_count(v: u32) -> u32 {
+    if v >= 32 {
+        return 32;
+    }
+    return v + 1;
+}
+
+@no_recursion
+fn kv_sat_inc_gen(v: u32) -> u32 {
+    if v == 4294967295 {
+        return v;
+    }
+    return v + 1;
+}
+
 pub enum KvErr {
     NotFound,
     TableFull,
@@ -51,7 +67,12 @@ export "C" fn kv_init(inout st: KvStore) {
 }
 
 @no_recursion
-export "C" fn kv_len(inout st: KvStore) -> u32 => st.count;
+export "C" fn kv_len(inout st: KvStore) -> u32 {
+    if st.count > 32 {
+        return 32;
+    }
+    return st.count;
+}
 
 @no_recursion
 export "C" fn kv_generation(inout st: KvStore) -> u32 => st.generation;
@@ -67,6 +88,9 @@ export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
     if st.generation == 0 {
         fail KvErr.InvalidGeneration;
     }
+    if st.count > 32 {
+        fail KvErr.TableFull;
+    }
     var slot: usize = kv_hash_slot(key);
     var first_tomb: i64 = -1;
     var probes: usize = 0;
@@ -76,6 +100,9 @@ export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
         }
         let state: u8 = st.states[slot];
         if state == 0 {
+            if st.count >= 32 {
+                fail KvErr.TableFull;
+            }
             var dst: usize = slot;
             if first_tomb >= 0 {
                 dst = first_tomb as usize;
@@ -83,13 +110,13 @@ export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
             st.keys[dst] = key;
             st.vals[dst] = val;
             st.states[dst] = 1;
-            st.count += 1;
-            st.generation += 1;
+            st.count = kv_sat_inc_count(st.count);
+            st.generation = kv_sat_inc_gen(st.generation);
             return st.count as i64;
         }
         if state == 1 && st.keys[slot] == key {
             st.vals[slot] = val;
-            st.generation += 1;
+            st.generation = kv_sat_inc_gen(st.generation);
             return st.count as i64;
         }
         if state == 2 && first_tomb < 0 {
@@ -99,12 +126,15 @@ export "C" fn kv_put(inout st: KvStore, key: u64, val: i64) -> i64 ! KvErr {
         probes += 1;
     }
     if first_tomb >= 0 {
+        if st.count >= 32 {
+            fail KvErr.TableFull;
+        }
         let dst2: usize = first_tomb as usize;
         st.keys[dst2] = key;
         st.vals[dst2] = val;
         st.states[dst2] = 1;
-        st.count += 1;
-        st.generation += 1;
+        st.count = kv_sat_inc_count(st.count);
+        st.generation = kv_sat_inc_gen(st.generation);
         return st.count as i64;
     }
     fail KvErr.TableFull;
@@ -151,8 +181,13 @@ export "C" fn kv_delete(inout st: KvStore, key: u64) -> i64 ! KvErr {
         }
         if state == 1 && st.keys[slot] == key {
             st.states[slot] = 2;
-            st.count -= 1;
-            st.generation += 1;
+            if st.count > 32 {
+                st.count = 32;
+            }
+            if st.count > 0 {
+                st.count -= 1;
+            }
+            st.generation = kv_sat_inc_gen(st.generation);
             return st.count as i64;
         }
         slot = (slot + 1) & KV_MASK;

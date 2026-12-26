@@ -707,8 +707,23 @@ export "C" fn regex_compile(inout n: RegexNfa, pattern: [u8]) -> RegexErr {
 }
 
 @no_recursion
+fn rx_safe_count(n: RegexNfa) -> usize {
+    if n.count <= 0 {
+        return 0;
+    }
+    if n.count > 256 {
+        return 256;
+    }
+    return n.count as usize;
+}
+
+@no_recursion
 fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, in_len: usize) {
     if start_state < 0 {
+        return;
+    }
+    let cnt: usize = rx_safe_count(n);
+    if (start_state as usize) >= cnt {
         return;
     }
     var stack: [i32; 256] = [0; 256];
@@ -718,10 +733,13 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
     while sp > 0 {
         sp -= 1;
         let s: i32 = stack[sp];
-        if s < 0 || s >= n.count {
+        if s < 0 {
             continue;
         }
         let si: usize = s as usize;
+        if si >= cnt {
+            continue;
+        }
         if set[si] != 0 {
             continue;
         }
@@ -771,7 +789,8 @@ fn rx_closure(n: RegexNfa, inout set: [u8; 256], start_state: i32, pos: usize, i
 
 @no_recursion
 fn rx_has_match(n: RegexNfa, set: [u8; 256]) -> bool {
-    for i in 0..(n.count as usize) {
+    let cnt: usize = rx_safe_count(n);
+    for i in 0..cnt {
         if set[i] == 1 && n.kind[i] == K_MATCH {
             return true;
         }
@@ -781,7 +800,8 @@ fn rx_has_match(n: RegexNfa, set: [u8; 256]) -> bool {
 
 @no_recursion
 fn rx_run(inout n: RegexNfa, input: [u8], full: bool) -> u8 {
-    if n.start < 0 || n.count <= 0 {
+    let cnt: usize = rx_safe_count(n);
+    if n.start < 0 || cnt == 0 || (n.start as usize) >= cnt {
         return 0;
     }
     var cur: [u8; 256] = [0; 256];
@@ -809,7 +829,7 @@ fn rx_run(inout n: RegexNfa, input: [u8], full: bool) -> u8 {
         let b: u8 = input[pos];
         let bit_idx: usize = (b >> 3) as usize;
         let bit_mask: u8 = (1 as u8) << ((b & 7) as u8);
-        for i in 0..(n.count as usize) {
+        for i in 0..cnt {
             if cur[i] == 1 {
                 let k: u8 = n.kind[i];
                 var go: bool = false;
@@ -852,6 +872,9 @@ export "C" fn regex_fullmatch(inout n: RegexNfa, input: [u8]) -> u8 => rx_run(in
 export "C" fn regex_state_count(inout n: RegexNfa) -> u32 {
     if n.count <= 0 {
         return 0;
+    }
+    if n.count > 256 {
+        return 256;
     }
     return n.count as u32;
 }
