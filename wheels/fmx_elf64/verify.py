@@ -367,9 +367,54 @@ int main(int argc, char **argv) {
     assert(fn_push(p, 0) == -1);
     cases++;
 
+    // 22. Fail-closed partial commit: valid RX seg 0 + WX seg 1 -> ERR_WX_VIOLATION (-20)
+    memset(bad, 0, sizeof(bad));
+    write_ehdr(bad, 2, 62, 0x400100ULL, 64, 2);
+    write_phdr(bad, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, 0x1000);
+    write_phdr(bad, 120, 1, 7, 0x180, 0x401180ULL, 64, 64, 0x1000);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -20);
+    assert(fn_is_valid(p) == 0);
+    assert(fn_entry(p) == 0 && fn_machine(p) == 0 && fn_type(p) == 0 && fn_load_count(p) == 0);
+    assert(fn_seg_vaddr(p, 0) == 0 && fn_seg_offset(p, 0) == 0);
+    assert(fn_seg_filesz(p, 0) == 0 && fn_seg_memsz(p, 0) == 0);
+    assert(fn_seg_flags(p, 0) == 0 && fn_seg_align(p, 0) == 0);
+    cases++;
+
+    // 23. Fail-closed partial commit: valid RX seg 0 + bad entry -> ERR_ENTRY_OUT_OF_RANGE (-21)
+    memset(bad, 0, sizeof(bad));
+    write_ehdr(bad, 2, 62, 0x999999ULL, 64, 1);
+    write_phdr(bad, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, 0x1000);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -21);
+    assert(fn_is_valid(p) == 0);
+    assert(fn_entry(p) == 0 && fn_machine(p) == 0 && fn_type(p) == 0 && fn_load_count(p) == 0);
+    assert(fn_seg_vaddr(p, 0) == 0 && fn_seg_offset(p, 0) == 0);
+    assert(fn_seg_filesz(p, 0) == 0 && fn_seg_memsz(p, 0) == 0);
+    assert(fn_seg_flags(p, 0) == 0 && fn_seg_align(p, 0) == 0);
+    cases++;
+
+    // 24. Post-mutation stale-metadata fail-closed: valid parse then push byte clears valid
+    memset(img, 0, sizeof(img));
+    write_ehdr(img, 2, 62, 0x400100ULL, 64, 1);
+    write_phdr(img, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, 0x1000);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, img, 512) == 0);
+    assert(fn_is_valid(p) == 1);
+    assert(fn_entry(p) == 0x400100ULL && fn_load_count(p) == 1);
+    assert(fn_push(p, 0) == 0);
+    assert(fn_is_valid(p) == 0);
+    assert(fn_entry(p) == 0 && fn_machine(p) == 0 && fn_type(p) == 0 && fn_load_count(p) == 0);
+    assert(fn_seg_vaddr(p, 0) == 0 && fn_seg_offset(p, 0) == 0);
+    assert(fn_seg_filesz(p, 0) == 0 && fn_seg_memsz(p, 0) == 0);
+    assert(fn_seg_flags(p, 0) == 0 && fn_seg_align(p, 0) == 0);
+    cases++;
+
     free(p);
     dlclose(handle);
-    printf("fmx_elf64 C23 ASan+UBSan PASS (cases=%d, state_size=%zuB align=%zuB)\n", cases, sz, al);
+    printf(
+        "fmx_elf64 C23 ASan+UBSan PASS (cases=%d, state_size=%zuB align=%zuB)\n",
+        cases,
+        sz,
+        al
+    );
     return 0;
 }
 """
