@@ -20,6 +20,162 @@ HOST_C_SOURCE = r"""
 
 #include "fmx_hashmap_lib.h"
 
+static uint64_t ref_fnv1a64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t splitmix_step(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void check_hmap_struct_invariants(const HashMap64 *m) {
+    assert(m->count <= 64);
+    assert(m->tombstones <= 64);
+    assert((uint64_t)m->count + (uint64_t)m->tombstones <= 64);
+    uint32_t occupied = 0;
+    uint32_t tombstones = 0;
+    for (int i = 0; i < 64; ++i) {
+        assert(m->states[i] <= 2);
+        if (m->states[i] == 1) {
+            occupied++;
+        } else if (m->states[i] == 2) {
+            tombstones++;
+        }
+    }
+    assert(occupied == m->count);
+    assert(tombstones == m->tombstones);
+}
+
+static void test_fnv1a_seeded_differential(void) {
+    uint8_t buf[256];
+    for (int i = 0; i < 256; ++i) {
+        buf[i] = (uint8_t)i;
+    }
+    assert(hmap_hash_bytes(buf, 256) == ref_fnv1a64(buf, 256));
+    uint64_t rng = 0x6C62272E07BB0142ULL;
+    for (int trial = 0; trial < 500; ++trial) {
+        uint64_t r = splitmix_step(&rng);
+        size_t len = (size_t)(r % 96ULL);
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = (uint8_t)(splitmix_step(&rng) & 0xFFULL);
+        }
+        assert(hmap_hash_bytes(buf, len) == ref_fnv1a64(buf, len));
+    }
+}
+
+static void test_seeded_churn_model(void) {
+    uint64_t ref_keys[64];
+    int64_t ref_vals[64];
+    int ref_n = 0;
+    memset(ref_keys, 0, sizeof(ref_keys));
+    memset(ref_vals, 0, sizeof(ref_vals));
+
+    HashMap64 m;
+    hmap_init(&m);
+    uint64_t rng = 0x0DDB1A5E5BADC0DEULL;
+    int saw_full = 0;
+    int saw_update = 0;
+    int saw_remove = 0;
+    int saw_miss = 0;
+    int saw_clear = 0;
+
+    /* Warm-up to capacity so churn exercises full rejection and tombstone reuse */
+    for (uint64_t k = 0; k < 64; ++k) {
+        assert(hmap_put(&m, k, (int64_t)k) == 0);
+        ref_keys[ref_n] = k;
+        ref_vals[ref_n] = (int64_t)k;
+        ref_n++;
+    }
+    assert(hmap_put(&m, 64, 1) == -2);
+    check_hmap_struct_invariants(&m);
+    saw_full++;
+
+    for (int step = 0; step < 2000; ++step) {
+        uint64_t r = splitmix_step(&rng);
+        uint64_t key = (r >> 8) % 96ULL;
+        int64_t val = (int64_t)((r >> 20) % 100000ULL) - 50000;
+        int op = (int)(r % 100ULL);
+
+        int slot = -1;
+        for (int i = 0; i < ref_n; ++i) {
+            if (ref_keys[i] == key) {
+                slot = i;
+                break;
+            }
+        }
+
+        if (op < 48) {
+            int64_t rc = hmap_put(&m, key, val);
+            if (slot >= 0) {
+                assert(rc == 1);
+                ref_vals[slot] = val;
+                saw_update++;
+            } else if (ref_n == 64) {
+                assert(rc == -2);
+                saw_full++;
+            } else {
+                assert(rc == 0);
+                ref_keys[ref_n] = key;
+                ref_vals[ref_n] = val;
+                ref_n++;
+            }
+        } else if (op < 75) {
+            int64_t rc = hmap_remove(&m, key);
+            if (slot >= 0) {
+                assert(rc == 0);
+                ref_keys[slot] = ref_keys[ref_n - 1];
+                ref_vals[slot] = ref_vals[ref_n - 1];
+                ref_n--;
+                saw_remove++;
+            } else {
+                assert(rc == -1);
+                saw_miss++;
+            }
+        } else if (op < 99) {
+            int64_t out = 0x5A5A5A5A5A5A5A5ALL;
+            int64_t got = hmap_get(&m, key, &out);
+            if (slot >= 0) {
+                assert(got == 0 && out == ref_vals[slot]);
+                assert(hmap_contains(&m, key) == 1);
+            } else {
+                assert(got == -1);
+                assert(hmap_contains(&m, key) == 0);
+            }
+        } else {
+            hmap_clear(&m);
+            ref_n = 0;
+            saw_clear++;
+        }
+
+        assert(hmap_len(&m) == (uint32_t)ref_n);
+        check_hmap_struct_invariants(&m);
+
+        if (step % 10 == 0) {
+            for (int i = 0; i < ref_n; ++i) {
+                int64_t out = 0;
+                assert(hmap_get(&m, ref_keys[i], &out) == 0);
+                assert(out == ref_vals[i]);
+                assert(hmap_contains(&m, ref_keys[i]) == 1);
+            }
+        }
+    }
+    assert(saw_full > 0 && saw_update > 0 && saw_remove > 0);
+    assert(saw_miss > 0 && saw_clear > 0);
+
+    for (int i = 0; i < ref_n; ++i) {
+        int64_t out = 0;
+        assert(hmap_get(&m, ref_keys[i], &out) == 0 && out == ref_vals[i]);
+    }
+}
+
 int main(void) {
     // 1. Official FNV-1a 64-bit vectors
     assert(hmap_hash_bytes((const uint8_t *)"", 0) == 0xcbf29ce484222325ULL);
@@ -88,6 +244,9 @@ int main(void) {
     assert(hmap_remove(&bad, 9) == 0);
     assert(bad.tombstones == UINT32_MAX);
     assert(bad.count == 0);
+
+    test_fnv1a_seeded_differential();
+    test_seeded_churn_model();
 
     printf("[fmx_hashmap] PASS: FNV-1a 64-bit + 64-slot full/update + tombstone reuse churn");
     return 0;

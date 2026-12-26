@@ -125,6 +125,190 @@ static uint64_t rng_next(void) {
     return rng_state * 0x2545F4914F6CDD1DULL;
 }
 
+static void model_rebuild(Model *m, const IntervalTree *t) {
+    m->n = 0;
+    for (int i = 0; i < 128; ++i) {
+        if (t->used[i] != 0) {
+            assert(m->n < 128);
+            m->s[m->n] = t->start[i];
+            m->e[m->n] = t->end[i];
+            m->n++;
+        }
+    }
+    assert((int)t->count == m->n);
+    model_sort(m);
+}
+
+static void test_degenerate_and_extreme_intervals(void) {
+    IntervalTree t;
+    it_init(&t);
+    check_tree(&t);
+
+    /* Empty/inverted ranges are rejected and leave tree untouched */
+    assert(it_add(&t, 0, 0) == -1);
+    assert(it_add(&t, 5, 4) == -1);
+    assert(it_add(&t, UINT64_MAX, UINT64_MAX) == -1);
+    assert(it_remove(&t, 0, 0) == -1);
+    assert(it_remove(&t, 9, 4) == -1);
+    assert(it_remove(&t, UINT64_MAX, UINT64_MAX) == -1);
+    check_tree(&t);
+    assert(t.count == 0);
+
+    /* Adjacent width-1 intervals coalesce across a chain */
+    assert(it_add(&t, 10, 11) == 0);
+    assert(it_add(&t, 11, 12) == 0);
+    assert(it_add(&t, 9, 10) == 0);
+    check_tree(&t);
+    assert(t.count == 1);
+    IntervalResult r = it_query(&t, 9, 12);
+    assert(r.found == 1 && r.start == 9 && r.end == 12 && r.count == 1);
+
+    /* Removing an interior single point splits into two width-1 pieces */
+    assert(it_remove(&t, 10, 11) == 1);
+    check_tree(&t);
+    assert(t.count == 2);
+    r = it_query(&t, 9, 12);
+    assert(r.count == 2);
+    r = it_query(&t, 9, 10);
+    assert(r.found == 1 && r.start == 9 && r.end == 10);
+    r = it_query(&t, 11, 12);
+    assert(r.found == 1 && r.start == 11 && r.end == 12);
+    assert(it_remove(&t, 0, 100) == 2);
+    check_tree(&t);
+    assert(t.count == 0);
+
+    /* Removing a non-overlapping range returns 0 without mutation */
+    assert(it_add(&t, 100, 110) == 0);
+    assert(it_remove(&t, 0, 50) == 0);
+    assert(it_remove(&t, 110, 120) == 0);
+    assert(it_remove(&t, 105, 106) == 1);
+    check_tree(&t);
+    assert(t.count == 2);
+    assert(it_remove(&t, 0, 200) == 2);
+    check_tree(&t);
+    assert(t.count == 0);
+
+    /* Near-overflow and full uint64 range handling */
+    assert(it_add(&t, UINT64_MAX - 10, UINT64_MAX) == 0);
+    assert(it_add(&t, UINT64_MAX - 20, UINT64_MAX - 10) == 0);
+    check_tree(&t);
+    assert(t.count == 1);
+    r = it_query(&t, UINT64_MAX - 20, UINT64_MAX - 10);
+    assert(r.found == 1 && r.start == UINT64_MAX - 20 && r.end == UINT64_MAX);
+    assert(it_remove(&t, UINT64_MAX - 1, UINT64_MAX) == 1);
+    check_tree(&t);
+    r = it_query(&t, UINT64_MAX - 2, UINT64_MAX - 1);
+    assert(r.found == 1 && r.start == UINT64_MAX - 20 && r.end == UINT64_MAX - 1);
+    assert(it_add(&t, 0, UINT64_MAX) == 0); /* merges into [0, UINT64_MAX) */
+    check_tree(&t);
+    assert(t.count == 1);
+    r = it_query(&t, 0, 1);
+    assert(r.found == 1 && r.start == 0 && r.end == UINT64_MAX);
+    r = it_query(&t, UINT64_MAX - 1, UINT64_MAX);
+    assert(r.found == 1 && r.count == 1);
+    r = it_query(&t, 5, 5);
+    assert(r.found == 0 && r.count == 0);
+    r = it_query(&t, 9, 4);
+    assert(r.found == 0 && r.count == 0);
+    assert(it_remove(&t, 0, UINT64_MAX) == 1);
+    check_tree(&t);
+    assert(t.count == 0);
+}
+
+static void test_capacity_split_and_saturation(void) {
+    IntervalTree t;
+    it_init(&t);
+    for (int i = 0; i < 128; ++i) {
+        uint64_t s = (uint64_t)i * 8;
+        assert(it_add(&t, s, s + 4) == 0);
+        check_tree(&t);
+    }
+    assert(t.count == 128);
+
+    /* Splitting at capacity needs one more node: rejected fail-closed */
+    assert(it_remove(&t, 8 * 7 + 1, 8 * 7 + 2) == -2);
+    check_tree(&t);
+    assert(t.count == 128);
+    IntervalResult r = it_query(&t, 56, 60);
+    assert(r.found == 1 && r.start == 56 && r.end == 60 && r.count == 1);
+
+    /* Full removal frees a node, then the interval can be re-added */
+    assert(it_remove(&t, 56, 60) == 1);
+    check_tree(&t);
+    assert(t.count == 127);
+    assert(it_remove(&t, 57, 58) == 0);
+    assert(it_add(&t, 56, 60) == 0);
+    check_tree(&t);
+    assert(t.count == 128);
+
+    /* Merge-before-insert still succeeds at capacity */
+    assert(it_add(&t, 0, 20) == 0); /* merges [0,4), [8,12), [16,20) */
+    check_tree(&t);
+    assert(t.count == 126);
+    r = it_query(&t, 0, 20);
+    assert(r.found == 1 && r.start == 0 && r.end == 20 && r.count == 1);
+    assert(it_add(&t, 20, 24) == 0); /* bridges [0,20) and [24,28) */
+    check_tree(&t);
+    assert(t.count == 125);
+    r = it_query(&t, 0, 28);
+    assert(r.found == 1 && r.start == 0 && r.end == 28 && r.count == 1);
+}
+
+static void test_high_range_seeded_model(void) {
+    IntervalTree t;
+    it_init(&t);
+    Model m;
+    memset(&m, 0, sizeof(m));
+    for (int step = 0; step < 1200; ++step) {
+        uint64_t r = rng_next();
+        uint64_t a;
+        if ((r & 1ULL) != 0) {
+            a = (r & 0xFFFFFFFFFFFFF000ULL);
+        } else {
+            a = (r >> 4) % 600ULL;
+        }
+        uint64_t b = (rng_next() % 24ULL) + 1ULL;
+        int op = (int)((r >> 9) % 100ULL);
+        if (op < 60) {
+            int64_t rc = it_add(&t, a, a + b);
+            if (rc == 0) {
+                model_add(&m, a, a + b);
+            } else {
+                assert(rc == -2);
+            }
+        } else if (op < 85) {
+            uint64_t w = (rng_next() % b) + 1ULL;
+            uint64_t lo = a + (rng_next() % (b - w + 1ULL));
+            int64_t rc = it_remove(&t, lo, lo + w);
+            if (rc >= 0) {
+                model_remove(&m, lo, lo + w);
+            } else {
+                assert(rc == -2);
+                model_rebuild(&m, &t);
+            }
+        } else {
+            uint64_t qs = a + (rng_next() % 8ULL);
+            uint64_t qe = qs + (rng_next() % 40ULL);
+            IntervalResult q = it_query(&t, qs, qe);
+            uint32_t expected = model_query_count(&m, qs, qe);
+            assert(q.count == expected);
+            if (q.found) {
+                int ok = 0;
+                for (int k = 0; k < m.n; ++k) {
+                    if (m.s[k] == q.start && m.e[k] == q.end) {
+                        ok = 1;
+                    }
+                }
+                assert(ok && q.start < qe && q.end > qs);
+            } else {
+                assert(expected == 0);
+            }
+        }
+        check_tree(&t);
+        assert((int)t.count == m.n);
+    }
+}
+
 int main(void) {
     IntervalTree t;
     it_init(&t);
@@ -288,6 +472,10 @@ int main(void) {
             (void)idx;
         }
     }
+
+    test_degenerate_and_extreme_intervals();
+    test_capacity_split_and_saturation();
+    test_high_range_seeded_model();
 
     printf(
         "[fmx_interval_tree] PASS: coalesce/split/overlap + 2500-step model equivalence + "
