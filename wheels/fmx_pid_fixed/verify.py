@@ -22,6 +22,134 @@ HOST_C_SOURCE = r"""
 
 #define Q16(x) ((int32_t)((x) * 65536.0))
 
+static int32_t ref_clamp_i32(int64_t v, int32_t lo, int32_t hi) {
+    if (v < (int64_t)lo) {
+        return lo;
+    }
+    if (v > (int64_t)hi) {
+        return hi;
+    }
+    return (int32_t)v;
+}
+
+static int32_t ref_sat_add32(int32_t a, int32_t b) {
+    return ref_clamp_i32((int64_t)a + (int64_t)b, INT32_MIN, INT32_MAX);
+}
+
+static int32_t ref_sat_sub32(int32_t a, int32_t b) {
+    return ref_clamp_i32((int64_t)a - (int64_t)b, INT32_MIN, INT32_MAX);
+}
+
+static int32_t ref_mul_sat(int32_t a, int32_t b) {
+    int64_t prod = (int64_t)a * (int64_t)b;
+    return ref_clamp_i32((prod + 32768) >> 16, INT32_MIN, INT32_MAX);
+}
+
+static int32_t ref_div_sat(int32_t num, int32_t den) {
+    if (den == 0) {
+        if (num > 0) {
+            return INT32_MAX;
+        }
+        if (num < 0) {
+            return INT32_MIN;
+        }
+        return 0;
+    }
+    int64_t scaled = (int64_t)num * 65536;
+    return ref_clamp_i32(scaled / (int64_t)den, INT32_MIN, INT32_MAX);
+}
+
+static uint32_t ref_xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static int32_t ref_pid_step(PidQ16State *sh, int32_t sp, int32_t meas, int32_t manual_out) {
+    if (sh->mode == 0) {
+        int32_t clamped = ref_clamp_i32(manual_out, sh->out_min, sh->out_max);
+        sh->prev_meas = meas;
+        sh->last_out = clamped;
+        sh->initialized = 1;
+        return clamped;
+    }
+    int32_t err = ref_sat_sub32(sp, meas);
+    int32_t p_term = ref_mul_sat(sh->kp, err);
+    int32_t d_term = 0;
+    if (sh->initialized != 0) {
+        int32_t d_meas = ref_sat_sub32(meas, sh->prev_meas);
+        int32_t rate = ref_div_sat(d_meas, sh->dt);
+        int32_t kd_rate = ref_mul_sat(sh->kd, rate);
+        d_term = ref_sat_sub32(0, kd_rate);
+    }
+    int32_t ki_err = ref_mul_sat(sh->ki, err);
+    int32_t i_delta = ref_mul_sat(ki_err, sh->dt);
+    int32_t pd = ref_sat_add32(p_term, d_term);
+    int32_t pre_u = ref_sat_add32(pd, sh->integrator);
+    uint8_t allow_int = 1;
+    if (pre_u >= sh->out_max && i_delta > 0) {
+        allow_int = 0;
+    }
+    if (pre_u <= sh->out_min && i_delta < 0) {
+        allow_int = 0;
+    }
+    if (allow_int != 0) {
+        int32_t next_i = ref_sat_add32(sh->integrator, i_delta);
+        sh->integrator = ref_clamp_i32(next_i, sh->out_min, sh->out_max);
+    }
+    int32_t raw_u = ref_sat_add32(pd, sh->integrator);
+    int32_t u = ref_clamp_i32(raw_u, sh->out_min, sh->out_max);
+    sh->prev_meas = meas;
+    sh->last_out = u;
+    sh->initialized = 1;
+    return u;
+}
+
+static int64_t ref_pid_set_mode(PidQ16State *sh, uint8_t new_mode, int32_t cur, int32_t man) {
+    if (new_mode != 0 && new_mode != 1) {
+        return -3;
+    }
+    int32_t clamped = ref_clamp_i32(man, sh->out_min, sh->out_max);
+    if (sh->mode == 0 && new_mode == 1) {
+        sh->integrator = clamped;
+        sh->prev_meas = cur;
+        sh->last_out = clamped;
+        sh->initialized = 1;
+    } else if (new_mode == 0) {
+        sh->last_out = clamped;
+    }
+    sh->mode = new_mode;
+    return 0;
+}
+
+static int64_t ref_pid_set_limits(PidQ16State *sh, int32_t lo, int32_t hi) {
+    if (lo > hi) {
+        return -2;
+    }
+    sh->out_min = lo;
+    sh->out_max = hi;
+    sh->integrator = ref_clamp_i32(sh->integrator, lo, hi);
+    sh->last_out = ref_clamp_i32(sh->last_out, lo, hi);
+    return 0;
+}
+
+static void assert_pid_equal(const PidQ16State *a, const PidQ16State *b) {
+    assert(a->kp == b->kp);
+    assert(a->ki == b->ki);
+    assert(a->kd == b->kd);
+    assert(a->dt == b->dt);
+    assert(a->out_min == b->out_min);
+    assert(a->out_max == b->out_max);
+    assert(a->integrator == b->integrator);
+    assert(a->prev_meas == b->prev_meas);
+    assert(a->last_out == b->last_out);
+    assert(a->mode == b->mode);
+    assert(a->initialized == b->initialized);
+}
+
 int main(void) {
     // 1. Q16.16 saturating multiplication edge cases
     assert(pid_q16_mul_sat(Q16(2.5), Q16(4.0)) == Q16(10.0));
@@ -96,6 +224,189 @@ int main(void) {
     assert(pid_q16_step_batch(&pid, sps, 4, ms, 3, os, 4) == -4);
     assert(pid_q16_step_batch(&pid, sps, 4, ms, 4, os, 4) == 4);
     assert(os[0] > 0 && os[3] > os[0]);
+
+    // 7. pid_q16_mul_sat edge matrix and seeded differential
+    {
+        const int32_t edges[12] = {0, 1, -1, 65536, -65536, 32768,
+                                   -32768, Q16(1.5), Q16(-2.25),
+                                   INT32_MAX, INT32_MIN, 12345};
+        for (int i = 0; i < 12; ++i) {
+            for (int j = 0; j < 12; ++j) {
+                assert(pid_q16_mul_sat(edges[i], edges[j]) ==
+                       ref_mul_sat(edges[i], edges[j]));
+            }
+        }
+        uint32_t rng = 0x9317D001U;
+        for (int iter = 0; iter < 5000; ++iter) {
+            int32_t a = (int32_t)ref_xorshift32(&rng);
+            int32_t b = (int32_t)ref_xorshift32(&rng);
+            assert(pid_q16_mul_sat(a, b) == ref_mul_sat(a, b));
+        }
+    }
+
+    // 8. Tunings, limits, mode and manual-step parameter gates
+    {
+        PidQ16State g;
+        assert(pid_q16_init(&g, Q16(1.0), 0, 0, 0, Q16(-5.0), Q16(5.0)) == -1);
+        assert(pid_q16_init(&g, Q16(1.0), 0, 0, -7, Q16(-5.0), Q16(5.0)) == -1);
+        assert(pid_q16_init(&g, Q16(1.0), 0, 0, Q16(1.0), Q16(5.0), Q16(-5.0)) == -2);
+        assert(pid_q16_init(&g, Q16(1.0), 0, 0, Q16(1.0), Q16(5.0), Q16(5.0)) == 0);
+
+        assert(pid_q16_set_tunings(&g, Q16(2.0), Q16(3.0), Q16(4.0), 0) == -1);
+        assert(pid_q16_set_tunings(&g, Q16(2.0), Q16(3.0), Q16(4.0), -3) == -1);
+        assert(g.dt == Q16(1.0));
+        assert(pid_q16_set_tunings(&g, Q16(2.0), Q16(3.0), Q16(4.0), Q16(0.25)) == 0);
+        assert(g.kp == Q16(2.0) && g.ki == Q16(3.0) && g.kd == Q16(4.0));
+        assert(g.dt == Q16(0.25));
+
+        assert(pid_q16_set_limits(&g, Q16(6.0), Q16(1.0)) == -2);
+        assert(g.out_min == Q16(5.0) && g.out_max == Q16(5.0));
+
+        // Tightening limits clamps integrator and last_out in-range
+        PidQ16State l;
+        assert(pid_q16_init(&l, Q16(0.0), Q16(2.0), Q16(0.0), Q16(1.0),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(&l, Q16(3.0), 0, 0) == Q16(6.0));
+        assert(l.integrator == Q16(6.0));
+        assert(pid_q16_set_limits(&l, Q16(-2.0), Q16(2.0)) == 0);
+        assert(l.integrator == Q16(2.0));
+        assert(l.last_out == Q16(2.0));
+
+        // Invalid mode leaves state untouched; MANUAL clamps manual_out
+        assert(pid_q16_set_mode(&g, 2, 0, 0) == -3);
+        assert(pid_q16_set_mode(&g, 255, 0, 0) == -3);
+        assert(g.mode == 1);
+        assert(pid_q16_set_mode(&g, 0, Q16(1.0), Q16(9.0)) == 0);
+        assert(g.mode == 0 && g.last_out == Q16(5.0));
+        assert(pid_q16_step(&g, 0, Q16(2.0), Q16(-9.0)) == Q16(5.0));
+        assert(g.prev_meas == Q16(2.0) && g.last_out == Q16(5.0));
+        assert(g.initialized == 1);
+        // MANUAL -> AUTO preloads clamped manual output; AUTO -> AUTO is inert
+        assert(pid_q16_set_mode(&g, 1, Q16(2.0), Q16(3.0)) == 0);
+        assert(g.integrator == Q16(5.0) && g.prev_meas == Q16(2.0));
+        assert(pid_q16_set_mode(&g, 1, Q16(4.0), Q16(-4.0)) == 0);
+        assert(g.integrator == Q16(5.0) && g.prev_meas == Q16(2.0));
+    }
+
+    // 9. Batch length/size gates and MANUAL-mode batch behavior
+    {
+        static int32_t bigs[1025];
+        static int32_t bigm[1025];
+        static int32_t bigo[1025];
+        PidQ16State b;
+        assert(pid_q16_init(&b, Q16(1.0), Q16(1.0), 0, Q16(1.0),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        int32_t s4[4] = {Q16(1.0), Q16(2.0), Q16(3.0), Q16(4.0)};
+        int32_t m4[4] = {0, 0, 0, 0};
+        int32_t o4[4] = {0};
+        assert(pid_q16_step_batch(&b, s4, 4, m4, 4, o4, 3) == -4);
+        assert(pid_q16_step_batch(&b, s4, 4, m4, 3, o4, 4) == -4);
+        assert(pid_q16_step_batch(&b, s4, 3, m4, 4, o4, 4) == -4);
+        for (int i = 0; i < 1025; ++i) {
+            bigs[i] = i;
+            bigm[i] = 0;
+            bigo[i] = 0;
+        }
+        assert(pid_q16_step_batch(&b, bigs, 1025, bigm, 1025, bigo, 1025) == -5);
+        assert(pid_q16_step_batch(&b, s4, 0, m4, 0, o4, 0) == 0);
+        assert(pid_q16_step_batch(&b, s4, 4, m4, 4, o4, 4) == 4);
+        assert(pid_q16_step_batch(&b, bigs, 1024, bigm, 1024, bigo, 1025) == -4);
+        assert(pid_q16_step_batch(&b, bigs, 1024, bigm, 1024, bigo, 1024) == 1024);
+
+        PidQ16State man;
+        assert(pid_q16_init(&man, Q16(1.0), 0, 0, Q16(1.0),
+                            Q16(-4.0), Q16(4.0)) == 0);
+        assert(pid_q16_set_mode(&man, 0, 0, Q16(2.5)) == 0);
+        int32_t os[4] = {0, 0, 0, 0};
+        assert(pid_q16_step_batch(&man, s4, 4, m4, 4, os, 4) == 4);
+        for (int i = 0; i < 4; ++i) {
+            assert(os[i] == Q16(2.5));
+        }
+        assert(man.last_out == Q16(2.5));
+    }
+
+    // 10. Seeded PID state model differential with mode & limit churn
+    {
+        uint32_t rng = 0x91DF00D3U;
+        for (int cfg = 0; cfg < 24; ++cfg) {
+            int32_t kp = (int32_t)(ref_xorshift32(&rng) % (4U * 65536U)) - 2 * 65536;
+            int32_t ki = (int32_t)(ref_xorshift32(&rng) % (4U * 65536U)) - 2 * 65536;
+            int32_t kd = (int32_t)(ref_xorshift32(&rng) % (4U * 65536U)) - 2 * 65536;
+            int32_t dt = (int32_t)(1U + ref_xorshift32(&rng) % (4U * 65536U));
+            int32_t span = (int32_t)(1U + ref_xorshift32(&rng) % (12U * 65536U));
+            int32_t lo = -(int32_t)(ref_xorshift32(&rng) % (uint32_t)span) - 1;
+            int32_t hi = (int32_t)(ref_xorshift32(&rng) % (uint32_t)span) + 1;
+            PidQ16State st;
+            assert(pid_q16_init(&st, kp, ki, kd, dt, lo, hi) == 0);
+            PidQ16State sh = st;
+            for (int step = 0; step < 200; ++step) {
+                uint32_t op = ref_xorshift32(&rng) % 16U;
+                if (op == 0) {
+                    uint8_t nm = (uint8_t)(ref_xorshift32(&rng) & 1U);
+                    int32_t cur = (int32_t)ref_xorshift32(&rng);
+                    int32_t man = (int32_t)ref_xorshift32(&rng);
+                    assert(pid_q16_set_mode(&st, nm, cur, man) ==
+                           ref_pid_set_mode(&sh, nm, cur, man));
+                } else if (op == 1) {
+                    int32_t nlo = -(int32_t)(ref_xorshift32(&rng) % 200000U);
+                    int32_t nhi = (int32_t)(ref_xorshift32(&rng) % 200000U);
+                    assert(pid_q16_set_limits(&st, nlo, nhi) ==
+                           ref_pid_set_limits(&sh, nlo, nhi));
+                } else if (op == 2) {
+                    pid_q16_reset(&st);
+                    sh.integrator = 0;
+                    sh.prev_meas = 0;
+                    sh.last_out = ref_clamp_i32(0, sh.out_min, sh.out_max);
+                    sh.initialized = 0;
+                } else {
+                    int32_t sp, meas;
+                    if (ref_xorshift32(&rng) % 10U == 0) {
+                        sp = (int32_t)ref_xorshift32(&rng);
+                        meas = (int32_t)ref_xorshift32(&rng);
+                    } else {
+                        sp = (int32_t)(ref_xorshift32(&rng) % (8U * 65536U)) -
+                             4 * 65536;
+                        meas = (int32_t)(ref_xorshift32(&rng) % (8U * 65536U)) -
+                               4 * 65536;
+                    }
+                    int32_t man = (int32_t)ref_xorshift32(&rng);
+                    int32_t got = pid_q16_step(&st, sp, meas, man);
+                    int32_t want = ref_pid_step(&sh, sp, meas, man);
+                    assert(got == want);
+                    assert(got >= st.out_min && got <= st.out_max);
+                }
+                assert_pid_equal(&st, &sh);
+                assert(st.integrator >= st.out_min && st.integrator <= st.out_max);
+                assert(st.last_out >= st.out_min && st.last_out <= st.out_max);
+            }
+        }
+    }
+
+    // 11. Batch execution matches step-by-step on identical initial states
+    {
+        PidQ16State a_batch, a_step;
+        assert(pid_q16_init(&a_batch, Q16(1.2), Q16(0.4), Q16(0.08), Q16(0.5),
+                            Q16(-8.0), Q16(8.0)) == 0);
+        assert(pid_q16_init(&a_step, Q16(1.2), Q16(0.4), Q16(0.08), Q16(0.5),
+                            Q16(-8.0), Q16(8.0)) == 0);
+        int32_t sps[16];
+        int32_t ms[16];
+        int32_t outs_batch[16];
+        int32_t outs_step[16];
+        uint32_t rng = 0xBA7C4001U;
+        for (int i = 0; i < 16; ++i) {
+            sps[i] = (int32_t)(ref_xorshift32(&rng) % (10U * 65536U)) - 5 * 65536;
+            ms[i] = (int32_t)(ref_xorshift32(&rng) % (10U * 65536U)) - 5 * 65536;
+        }
+        assert(pid_q16_step_batch(&a_batch, sps, 16, ms, 16, outs_batch, 16) == 16);
+        for (int i = 0; i < 16; ++i) {
+            outs_step[i] = pid_q16_step(&a_step, sps[i], ms[i], a_step.last_out);
+        }
+        for (int i = 0; i < 16; ++i) {
+            assert(outs_batch[i] == outs_step[i]);
+        }
+        assert_pid_equal(&a_batch, &a_step);
+    }
 
     printf(
         "[fmx_pid_fixed] PASS: Q16.16 saturating PID (anti-windup, derivative-on-measurement, "
