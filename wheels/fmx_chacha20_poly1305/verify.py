@@ -336,65 +336,66 @@ int main(void) {
     /* Issue #177: zero-capacity buffers and AEAD boundary validation */
     {
         uint8_t key[33], nonce[13], dummy[1] = { 0 }, one[1] = { 0 };
+        uint8_t outz[1] = { 0 };
         uint8_t ztag[17];
         memset(key, 0, sizeof(key));
         memset(nonce, 0, sizeof(nonce));
         memset(ztag, 0, sizeof(ztag));
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_Ok);
+                                      outz, 0, ztag, 16) == AeadError_Ok);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_Ok);
-        assert(dummy[0] == 0);
+                                      ztag, 16, outz, 0) == AeadError_Ok);
+        assert(outz[0] == 0);
         ztag[0] ^= 1U;
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_AuthFailed);
-        assert(dummy[0] == 0);
+                                      ztag, 16, outz, 0) == AeadError_AuthFailed);
+        assert(outz[0] == 0);
         ztag[0] ^= 1U;
 
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, one, 1,
-                                      dummy, 0, ztag, 16) == AeadError_BufferMismatch);
+                                      outz, 0, ztag, 16) == AeadError_BufferMismatch);
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
                                       one, 1, ztag, 16) == AeadError_BufferMismatch);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, one, 1,
-                                      ztag, 16, dummy, 0) == AeadError_BufferMismatch);
+                                      ztag, 16, outz, 0) == AeadError_BufferMismatch);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
                                       ztag, 16, one, 1) == AeadError_BufferMismatch);
         assert(chacha20_poly1305_seal(key, 0, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_seal(key, 31, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_seal(key, 33, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidKeyLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_open(key, 0, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_open(key, 31, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_open(key, 33, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidKeyLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidKeyLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 0, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 11, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 13, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 16) == AeadError_InvalidNonceLen);
+                                      outz, 0, ztag, 16) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 0, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 11, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 13, dummy, 0, dummy, 0,
-                                      ztag, 16, dummy, 0) == AeadError_InvalidNonceLen);
+                                      ztag, 16, outz, 0) == AeadError_InvalidNonceLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 0) == AeadError_InvalidTagLen);
+                                      outz, 0, ztag, 0) == AeadError_InvalidTagLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 15) == AeadError_InvalidTagLen);
+                                      outz, 0, ztag, 15) == AeadError_InvalidTagLen);
         assert(chacha20_poly1305_seal(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      dummy, 0, ztag, 17) == AeadError_InvalidTagLen);
+                                      outz, 0, ztag, 17) == AeadError_InvalidTagLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 0, dummy, 0) == AeadError_InvalidTagLen);
+                                      ztag, 0, outz, 0) == AeadError_InvalidTagLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 15, dummy, 0) == AeadError_InvalidTagLen);
+                                      ztag, 15, outz, 0) == AeadError_InvalidTagLen);
         assert(chacha20_poly1305_open(key, 32, nonce, 12, dummy, 0, dummy, 0,
-                                      ztag, 17, dummy, 0) == AeadError_InvalidTagLen);
+                                      ztag, 17, outz, 0) == AeadError_InvalidTagLen);
     }
 
     printf("[fmx_chacha20_poly1305] PASS: RFC 8439 Poly1305 + AEAD seal/open + tamper rejection\n");

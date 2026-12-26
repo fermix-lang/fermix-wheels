@@ -495,46 +495,47 @@ int main(void) {
     /* Issue #177: zero-capacity buffers and AEAD boundary validation */
     {
         uint8_t key[33], iv[12], dummy[1] = { 0 }, one[1] = { 0 };
+        uint8_t outz[1] = { 0 };
         uint8_t ztag[17];
         memset(key, 0, sizeof(key));
         memset(iv, 0, sizeof(iv));
         memset(ztag, 0, sizeof(ztag));
-        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, dummy, 0, ztag, 16)
+        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, outz, 0, ztag, 16)
             == AesGcmError_Ok);
-        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 16, outz, 0)
             == AesGcmError_Ok);
-        assert(dummy[0] == 0);
+        assert(outz[0] == 0);
         ztag[0] ^= 1U;
-        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 16, outz, 0)
             == AesGcmError_AuthFailed);
-        assert(dummy[0] == 0);
+        assert(outz[0] == 0);
         ztag[0] ^= 1U;
 
-        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, dummy, 1, ztag, 16)
+        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, outz, 1, ztag, 16)
             == AesGcmError_BufferMismatch);
-        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, one, 1, dummy, 0, ztag, 16)
+        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, one, 1, outz, 0, ztag, 16)
             == AesGcmError_BufferMismatch);
         assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 16, one, 1)
             == AesGcmError_BufferMismatch);
-        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, one, 1, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, one, 1, ztag, 16, outz, 0)
             == AesGcmError_BufferMismatch);
-        assert(aes_gcm_seal(key, 0, iv, 12, dummy, 0, dummy, 0, dummy, 0, ztag, 16)
+        assert(aes_gcm_seal(key, 0, iv, 12, dummy, 0, dummy, 0, outz, 0, ztag, 16)
             == AesGcmError_InvalidKeyLen);
-        assert(aes_gcm_seal(key, 33, iv, 12, dummy, 0, dummy, 0, dummy, 0, ztag, 16)
+        assert(aes_gcm_seal(key, 33, iv, 12, dummy, 0, dummy, 0, outz, 0, ztag, 16)
             == AesGcmError_InvalidKeyLen);
-        assert(aes_gcm_open(key, 0, iv, 12, dummy, 0, dummy, 0, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 0, iv, 12, dummy, 0, dummy, 0, ztag, 16, outz, 0)
             == AesGcmError_InvalidKeyLen);
-        assert(aes_gcm_open(key, 33, iv, 12, dummy, 0, dummy, 0, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 33, iv, 12, dummy, 0, dummy, 0, ztag, 16, outz, 0)
             == AesGcmError_InvalidKeyLen);
-        assert(aes_gcm_open(key, 16, iv, 0, dummy, 0, dummy, 0, ztag, 16, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 0, dummy, 0, dummy, 0, ztag, 16, outz, 0)
             == AesGcmError_InvalidNonceLen);
-        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, dummy, 0, ztag, 0)
+        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, outz, 0, ztag, 0)
             == AesGcmError_InvalidTagLen);
-        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, dummy, 0, ztag, 17)
+        assert(aes_gcm_seal(key, 16, iv, 12, dummy, 0, dummy, 0, outz, 0, ztag, 17)
             == AesGcmError_InvalidTagLen);
-        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 15, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 15, outz, 0)
             == AesGcmError_InvalidTagLen);
-        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 0, dummy, 0)
+        assert(aes_gcm_open(key, 16, iv, 12, dummy, 0, dummy, 0, ztag, 0, outz, 0)
             == AesGcmError_InvalidTagLen);
     }
 
