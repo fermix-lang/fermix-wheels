@@ -247,11 +247,151 @@ static void test_differential_stress_512bit(void) {
     }
 }
 
+static void test_limit_truncation_boundaries(void) {
+    uint64_t a[2] = {~0ULL, ~0ULL};
+    for (size_t lim = 0; lim <= 129; ++lim) {
+        assert(bitset_find_first_zero(a, 2, lim) == -1);
+        assert(bitset_find_first_one(a, 2, lim) == (lim == 0 ? -1 : 0));
+    }
+    a[1] &= ~(1ULL << 2); /* bit 66 is the unique zero */
+    assert(bitset_find_first_zero(a, 2, 66) == -1);
+    assert(bitset_find_first_zero(a, 2, 67) == 66);
+    assert(bitset_find_first_zero(a, 2, 1000) == 66);
+    a[1] |= (1ULL << 2);
+    a[0] = 0; /* bits 0..63 zero, bit 64+ set */
+    for (size_t lim = 0; lim <= 64; ++lim) {
+        assert(bitset_find_first_one(a, 2, lim) == -1);
+    }
+    assert(bitset_find_first_one(a, 2, 65) == 64);
+    assert(bitset_find_first_one(a, 2, 1000) == 64);
+}
+
+static void test_word_boundary_matrix(void) {
+    static const size_t word_counts[] = {1, 2, 3, 5, 8, 17};
+    uint64_t a[17];
+    uint64_t b[17];
+    uint64_t ref_a[17];
+    uint64_t ref_b[17];
+    uint64_t rng = 0xB7E151628AED2A6BULL;
+
+    for (size_t wi = 0; wi < sizeof(word_counts) / sizeof(word_counts[0]); ++wi) {
+        size_t nw = word_counts[wi];
+        size_t cap = nw * 64;
+        for (size_t i = 0; i < nw; ++i) {
+            a[i] = xorshift64(&rng);
+            b[i] = xorshift64(&rng);
+        }
+        memcpy(ref_a, a, nw * sizeof(uint64_t));
+        memcpy(ref_b, b, nw * sizeof(uint64_t));
+        assert(bitset_popcount(a, nw) == ref_popcount(ref_a, nw));
+
+        /* Limits straddling every word boundary plus capacity clamp */
+        for (size_t w = 0; w <= nw; ++w) {
+            size_t base = w * 64;
+            size_t lims[4];
+            size_t nl = 0;
+            lims[nl++] = base;
+            if (base > 0) {
+                lims[nl++] = base - 1;
+            }
+            if (base + 1 <= cap + 1) {
+                lims[nl++] = base + 1;
+            }
+            lims[nl++] = cap + 5;
+            for (size_t li = 0; li < nl; ++li) {
+                size_t lim = lims[li];
+                assert(bitset_find_first_zero(a, nw, lim) == ref_ffz(ref_a, nw, lim));
+                assert(bitset_find_first_one(a, nw, lim) == ref_ffo(ref_a, nw, lim));
+            }
+        }
+
+        /* Single-bit set/test/clear at word boundaries and OOB */
+        size_t probes[8] = {0, 63, 64, 65, 127, cap - 1, cap, cap + 1};
+        for (size_t pi = 0; pi < 8; ++pi) {
+            size_t bit = probes[pi];
+            if (bit >= cap) {
+                assert(bitset_set(a, nw, bit) == -1);
+                assert(bitset_clear(a, nw, bit) == -1);
+                assert(bitset_test(a, nw, bit) == -1);
+                continue;
+            }
+            assert(bitset_set(a, nw, bit) == 0);
+            ref_a[bit >> 6] |= (1ULL << (bit & 63));
+            assert(bitset_test(a, nw, bit) == 1);
+            assert(memcmp(a, ref_a, nw * sizeof(uint64_t)) == 0);
+            assert(bitset_popcount(a, nw) == ref_popcount(ref_a, nw));
+        }
+        for (size_t pi = 0; pi < 8; ++pi) {
+            size_t bit = probes[pi];
+            if (bit >= cap) {
+                continue;
+            }
+            assert(bitset_clear(a, nw, bit) == 0);
+            ref_a[bit >> 6] &= ~(1ULL << (bit & 63));
+            assert(bitset_test(a, nw, bit) == 0);
+            assert(bitset_popcount(a, nw) == ref_popcount(ref_a, nw));
+        }
+
+        /* Cross-word set_range and degenerate/OOB range rejections */
+        assert(bitset_clear_all(a, nw) == 0);
+        memset(ref_a, 0, nw * sizeof(uint64_t));
+        if (nw >= 2) {
+            assert(bitset_set_range(a, nw, 63, 2) == 0);
+            ref_a[0] |= (1ULL << 63);
+            ref_a[1] |= 1ULL;
+            assert(memcmp(a, ref_a, nw * sizeof(uint64_t)) == 0);
+            assert(bitset_popcount(a, nw) == 2);
+            assert(bitset_set_range(a, nw, 62, 4) == 0);
+            for (size_t k = 0; k < 4; ++k) {
+                size_t idx = 62 + k;
+                ref_a[idx >> 6] |= (1ULL << (idx & 63));
+            }
+            assert(memcmp(a, ref_a, nw * sizeof(uint64_t)) == 0);
+            assert(bitset_popcount(a, nw) == 4);
+        } else {
+            assert(bitset_set_range(a, nw, 63, 1) == 0);
+            ref_a[0] |= (1ULL << 63);
+            assert(bitset_popcount(a, nw) == 1);
+            assert(bitset_set_range(a, nw, 63, 2) == -1);
+        }
+        assert(bitset_set_range(a, nw, cap, 0) == 0);
+        assert(bitset_set_range(a, nw, cap, 1) == -1);
+        assert(bitset_set_range(a, nw, cap - 1, 2) == -1);
+        assert(bitset_find_first_zero(a, nw, cap) == ref_ffz(ref_a, nw, cap));
+        assert(bitset_find_first_one(a, nw, cap) == ref_ffo(ref_a, nw, cap));
+
+        /* Mismatched lengths must be rejected fail-closed */
+        assert(bitset_and_into(a, nw, b, nw - 1) == -1);
+        assert(bitset_or_into(a, nw, b, nw - 1) == -1);
+        assert(bitset_and_into(a, nw - 1, b, nw) == -1);
+        assert(bitset_or_into(a, nw - 1, b, nw) == -1);
+
+        /* Same-length AND/OR against independent reference words */
+        assert(bitset_clear_all(a, nw) == 0);
+        memset(ref_a, 0, nw * sizeof(uint64_t));
+        assert(bitset_set_all(b, nw) == 0);
+        memset(ref_b, 0xFF, nw * sizeof(uint64_t));
+        assert(bitset_or_into(a, nw, b, nw) == 0);
+        for (size_t i = 0; i < nw; ++i) {
+            ref_a[i] |= ref_b[i];
+        }
+        assert(memcmp(a, ref_a, nw * sizeof(uint64_t)) == 0);
+        assert(bitset_popcount(a, nw) == (int64_t)cap);
+        assert(bitset_and_into(a, nw, b, nw) == 0);
+        assert(bitset_popcount(a, nw) == (int64_t)cap);
+        assert(bitset_find_first_zero(a, nw, cap) == -1);
+        assert(bitset_find_first_zero(a, nw, cap + 64) == -1);
+        assert(bitset_find_first_one(a, nw, cap) == 0);
+    }
+}
+
 int main(void) {
     test_empty_slice();
     test_exhaustive_bits_and_patterns();
     test_ranges_and_bitwise_boundaries();
     test_differential_stress_512bit();
+    test_limit_truncation_boundaries();
+    test_word_boundary_matrix();
     printf(
         "[fmx_bitset] PASS: empty/exhaustive CTZ/overflow/512-bit "
         "differential stress + freestanding c89/c99/c23"
