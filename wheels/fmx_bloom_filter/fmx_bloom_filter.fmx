@@ -27,11 +27,9 @@ pub frozen struct BloomHashes {
 @flatten
 fn bloom_fnv1a64(item: [u8]) -> u64 {
     var h: u64 = FNV_OFFSET;
-    var i: usize = 0;
-    while i < item.len {
-        h = h ^ (item[i] as u64);
-        h = h * FNV_PRIME;
-        i = i + 1;
+    for i in 0..item.len {
+        h ^= item[i] as u64;
+        h *= FNV_PRIME;
     }
     return h;
 }
@@ -39,15 +37,15 @@ fn bloom_fnv1a64(item: [u8]) -> u64 {
 @flatten
 fn bloom_splitmix64(x: u64) -> u64 {
     var z: u64 = x + GOLDEN64;
-    z = (z ^ (z >> 30)) * 13787848793156543929;
-    z = (z ^ (z >> 27)) * 10723151780598845931;
+    z ^= z >> 30;
+    z *= 13787848793156543929;
+    z ^= z >> 27;
+    z *= 10723151780598845931;
     return z ^ (z >> 31);
 }
 
 @flatten
-fn bloom_bit_mask(bit: u64) -> u8 {
-    return (1 as u8) << ((bit & 7) as u8);
-}
+fn bloom_bit_mask(bit: u64) -> u8 => (1 as u8) << ((bit & 7) as u8);
 
 @no_recursion
 export "C" fn bloom_hash_pair(item: [u8]) -> BloomHashes {
@@ -82,10 +80,9 @@ export "C" fn bloom_insert(inout bits: [u8], item: [u8], k: u32) -> u32 ! BloomE
     }
     let nbits: u64 = nbytes * 8;
     let h: BloomHashes = bloom_hash_pair(item);
-    var i: u32 = 0;
     var newly: u32 = 0;
-    loop(max = 8) {
-        if i >= k {
+    for i in 0..8 {
+        if (i as u32) >= k {
             break;
         }
         let step: u64 = h.h2 * (i as u64);
@@ -97,10 +94,9 @@ export "C" fn bloom_insert(inout bits: [u8], item: [u8], k: u32) -> u32 ! BloomE
         let mask: u8 = bloom_bit_mask(bit);
         let old: u8 = bits[byte_idx];
         if (old & mask) == 0 {
-            bits[byte_idx] = old | mask;
-            newly = newly + 1;
+            bits[byte_idx] |= mask;
+            newly += 1;
         }
-        i = i + 1;
     }
     return newly;
 }
@@ -119,9 +115,8 @@ export "C" fn bloom_query(bits: [u8], item: [u8], k: u32) -> u8 ! BloomErr {
     }
     let nbits: u64 = nbytes * 8;
     let h: BloomHashes = bloom_hash_pair(item);
-    var i: u32 = 0;
-    loop(max = 8) {
-        if i >= k {
+    for i in 0..8 {
+        if (i as u32) >= k {
             break;
         }
         let step: u64 = h.h2 * (i as u64);
@@ -134,7 +129,6 @@ export "C" fn bloom_query(bits: [u8], item: [u8], k: u32) -> u8 ! BloomErr {
         if (bits[byte_idx] & mask) == 0 {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
@@ -142,21 +136,14 @@ export "C" fn bloom_query(bits: [u8], item: [u8], k: u32) -> u8 ! BloomErr {
 @no_recursion
 export "C" fn bloom_popcount(bits: [u8]) -> u32 {
     var total: u32 = 0;
-    var i: usize = 0;
-    while i < bits.len {
+    for i in 0..bits.len {
         var v: u8 = bits[i];
-        var j: u8 = 0;
-        loop(max = 8) {
-            if j >= 8 {
-                break;
-            }
+        for j in 0..8 {
             if (v & 1) != 0 {
-                total = total + 1;
+                total += 1;
             }
-            v = v >> 1;
-            j = j + 1;
+            v >>= 1;
         }
-        i = i + 1;
     }
     return total;
 }
@@ -170,14 +157,12 @@ export "C" fn bloom_union_into(inout dst: [u8], src: [u8]) -> u32 ! BloomErr {
         fail BloomErr.SizeMismatch;
     }
     var changed: u32 = 0;
-    var i: usize = 0;
-    while i < dst.len {
+    for i in 0..dst.len {
         let merged: u8 = dst[i] | src[i];
         if merged != dst[i] {
             dst[i] = merged;
-            changed = changed + 1;
+            changed += 1;
         }
-        i = i + 1;
     }
     return changed;
 }
