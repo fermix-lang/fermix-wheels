@@ -246,10 +246,130 @@ static void test_slab_pool_boundaries_and_stress(void) {
     }
 }
 
+static void test_corrupted_c_abi_structs(void) {
+    // 1. BumpArena with inconsistent offset > capacity must fail closed:
+    //    no unsigned wrap in used/remaining/mark, alloc rejected, restore gated.
+    BumpArena bad = {0};
+    uint64_t off = 0;
+    assert(arena_init(&bad, 64) == 0);
+    bad.offset = UINT64_MAX;
+    bad.alloc_count = 7;
+    assert(arena_used(&bad) == 64);
+    assert(arena_remaining(&bad) == 0);
+    assert(arena_mark(&bad) == 64);
+    off = 0xCAFEULL;
+    assert(arena_alloc(&bad, 0, 1, &off) == -2);
+    assert(off == 0xCAFEULL);
+    assert(arena_alloc(&bad, 1, 16, &off) == -2);
+    assert(off == 0xCAFEULL);
+    assert(arena_used(&bad) == 64 && arena_remaining(&bad) == 0);
+    assert(arena_restore(&bad, 65) == -3);
+    assert(arena_restore(&bad, UINT64_MAX) == -3);
+    assert(arena_used(&bad) == 64);
+
+    // Restore must reject marks beyond capacity even below a tampered offset.
+    bad.offset = 1000;
+    bad.capacity = 64;
+    assert(arena_restore(&bad, 500) == -3);
+    assert(arena_used(&bad) == 64 && arena_remaining(&bad) == 0);
+    assert(arena_mark(&bad) == 64);
+    assert(arena_restore(&bad, 64) == 0);
+    assert(arena_used(&bad) == 64 && arena_remaining(&bad) == 0);
+
+    // Capacity tampered below a previously valid offset.
+    assert(arena_init(&bad, 256) == 0);
+    assert(arena_alloc(&bad, 64, 1, &off) == 0 && off == 0);
+    bad.capacity = 32;
+    assert(arena_used(&bad) == 32);
+    assert(arena_remaining(&bad) == 0);
+    assert(arena_mark(&bad) == 32);
+    assert(arena_restore(&bad, 40) == -3);
+    assert(arena_alloc(&bad, 0, 1, &off) == -2);
+    assert(arena_restore(&bad, 16) == 0);
+    assert(arena_used(&bad) == 16 && arena_remaining(&bad) == 16);
+
+    // alloc_count saturation: no unsigned wrap to zero.
+    assert(arena_init(&bad, 64) == 0);
+    bad.alloc_count = UINT64_MAX;
+    assert(arena_alloc(&bad, 8, 8, &off) == 0 && off == 0);
+    assert(bad.alloc_count == UINT64_MAX);
+    assert(arena_used(&bad) == 8 && arena_remaining(&bad) == 56);
+    assert(arena_init(&bad, 64) == 0);
+    bad.alloc_count = UINT64_MAX - 1ULL;
+    assert(arena_alloc(&bad, 1, 1, &off) == 0);
+    assert(bad.alloc_count == UINT64_MAX);
+    assert(arena_alloc(&bad, 1, 1, &off) == 0);
+    assert(bad.alloc_count == UINT64_MAX);
+
+    // 2. SlabPool with tampered active_count must clamp instead of wrapping.
+    SlabPool bp = {0};
+    assert(slab_init(&bp) == 0);
+    uint64_t h = 0;
+    assert(slab_alloc(&bp, &h) == 0);
+    assert((h & 0xFFFFFFFFULL) == 0ULL);
+    assert(slab_active_count(&bp) == 1);
+    bp.active_count = 0;
+    assert(slab_free(&bp, h) == 0);
+    assert(bp.active_count == 0);
+    assert(slab_active_count(&bp) == 0);
+    assert(slab_is_valid(&bp, h) == 0);
+    assert((bp.occupied_mask & 1ULL) == 0ULL);
+
+    assert(slab_init(&bp) == 0);
+    uint64_t h0 = 0;
+    assert(slab_alloc(&bp, &h0) == 0);
+    bp.active_count = UINT32_MAX;
+    uint64_t h1 = 0;
+    assert(slab_alloc(&bp, &h1) == 0);
+    assert((h1 & 0xFFFFFFFFULL) == 1ULL);
+    assert(bp.active_count <= 64U);
+    assert(slab_active_count(&bp) == bp.active_count);
+
+    assert(slab_init(&bp) == 0);
+    uint64_t hf = 0;
+    assert(slab_alloc(&bp, &hf) == 0);
+    bp.active_count = UINT32_MAX;
+    assert(slab_free(&bp, hf) == 0);
+    assert(bp.active_count == 63U);
+    assert(slab_active_count(&bp) == 63U);
+
+    bp.active_count = 100U;
+    assert(slab_active_count(&bp) == 64U);
+    bp.active_count = UINT32_MAX;
+    assert(slab_active_count(&bp) == 64U);
+
+    // Tampered zero generation rejected fail-closed and repaired on alloc.
+    assert(slab_init(&bp) == 0);
+    uint64_t hg = 0;
+    assert(slab_alloc(&bp, &hg) == 0);
+    assert((hg >> 32) == 1ULL);
+    bp.generations[0] = 0;
+    uint64_t forged_zero_gen = 0ULL;
+    assert(slab_is_valid(&bp, forged_zero_gen) == 0);
+    assert(slab_free(&bp, forged_zero_gen) == -4);
+    assert(slab_is_valid(&bp, hg) == 0);
+    assert(slab_free(&bp, hg) == -4);
+    assert(slab_active_count(&bp) == 1U);
+
+    assert(slab_init(&bp) == 0);
+    bp.generations[0] = 0;
+    uint64_t repaired = 0;
+    assert(slab_alloc(&bp, &repaired) == 0);
+    assert((repaired & 0xFFFFFFFFULL) == 0ULL);
+    assert((repaired >> 32) == 1ULL);
+    assert(bp.generations[0] == 1U);
+    assert(slab_is_valid(&bp, repaired) == 1);
+
+    // Out-of-range handle indices remain rejected for extreme bit patterns.
+    assert(slab_is_valid(&bp, UINT64_MAX) == 0);
+    assert(slab_free(&bp, UINT64_MAX) == -5);
+}
+
 int main(void) {
     test_bump_arena_basics_and_boundaries();
     test_bump_arena_stress();
     test_slab_pool_boundaries_and_stress();
+    test_corrupted_c_abi_structs();
     printf(
         "[fmx_arena_pool] PASS: bump arena overflow/marks/stress + "
         "64-slot slab gen-wrap/churn + freestanding c89/c99/c23"

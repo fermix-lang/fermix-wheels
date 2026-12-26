@@ -26,6 +26,12 @@ pub frozen struct BloomHashes {
 
 @flatten
 fn bloom_fnv1a64(item: [u8]) -> u64 {
+    // C-ABI boundary: clamp corrupted slice length instead of letting the
+    // signed loop bound wrap or reading an out-of-range item window.
+    let nbytes: u64 = item.len as u64;
+    if nbytes > MAX_BLOOM_BYTES {
+        return FNV_OFFSET;
+    }
     var h: u64 = FNV_OFFSET;
     for i in 0..item.len {
         h ^= item[i] as u64;
@@ -62,6 +68,12 @@ export "C" fn bloom_clear(inout bits: [u8]) -> i64 {
     if bits.len == 0 {
         return -1;
     }
+    // C-ABI boundary: reject tampered lengths that would wrap the signed
+    // slice-range bound in @fill_slice (FMX_TRAP_OOB) or overflow nbits.
+    let nbytes: u64 = bits.len as u64;
+    if nbytes > MAX_BLOOM_BYTES {
+        return -1;
+    }
     @fill_slice(inout bits, 0, bits.len, 0);
     return 0;
 }
@@ -76,6 +88,10 @@ export "C" fn bloom_insert(inout bits: [u8], item: [u8], k: u32) -> u32 ! BloomE
     }
     let nbytes: u64 = bits.len as u64;
     if nbytes > MAX_BLOOM_BYTES {
+        fail BloomErr.LengthOverflow;
+    }
+    let ilen: u64 = item.len as u64;
+    if ilen > MAX_BLOOM_BYTES {
         fail BloomErr.LengthOverflow;
     }
     let nbits: u64 = nbytes * 8;
@@ -113,6 +129,10 @@ export "C" fn bloom_query(bits: [u8], item: [u8], k: u32) -> u8 ! BloomErr {
     if nbytes > MAX_BLOOM_BYTES {
         fail BloomErr.LengthOverflow;
     }
+    let ilen: u64 = item.len as u64;
+    if ilen > MAX_BLOOM_BYTES {
+        fail BloomErr.LengthOverflow;
+    }
     let nbits: u64 = nbytes * 8;
     let h: BloomHashes = bloom_hash_pair(item);
     for i in 0..8 {
@@ -135,7 +155,13 @@ export "C" fn bloom_query(bits: [u8], item: [u8], k: u32) -> u8 ! BloomErr {
 
 @no_recursion
 export "C" fn bloom_popcount(bits: [u8]) -> u32 {
-    var total: u32 = 0;
+    // C-ABI boundary: reject tampered lengths (clamp to 0) and accumulate in
+    // u64 so the returned u32 count can never wrap around.
+    let nbytes: u64 = bits.len as u64;
+    if nbytes > MAX_BLOOM_BYTES {
+        return 0;
+    }
+    var total: u64 = 0;
     for i in 0..bits.len {
         var v: u8 = bits[i];
         for j in 0..8 {
@@ -145,7 +171,10 @@ export "C" fn bloom_popcount(bits: [u8]) -> u32 {
             v >>= 1;
         }
     }
-    return total;
+    if total > 4294967295 {
+        return 4294967295;
+    }
+    return total as u32;
 }
 
 @no_recursion
@@ -156,7 +185,13 @@ export "C" fn bloom_union_into(inout dst: [u8], src: [u8]) -> u32 ! BloomErr {
     if dst.len != src.len {
         fail BloomErr.SizeMismatch;
     }
-    var changed: u32 = 0;
+    // C-ABI boundary: reject tampered equal lengths instead of wrapping the
+    // signed loop bound or overflowing the u32 change counter.
+    let nbytes: u64 = dst.len as u64;
+    if nbytes > MAX_BLOOM_BYTES {
+        fail BloomErr.LengthOverflow;
+    }
+    var changed: u64 = 0;
     for i in 0..dst.len {
         let merged: u8 = dst[i] | src[i];
         if merged != dst[i] {
@@ -164,5 +199,8 @@ export "C" fn bloom_union_into(inout dst: [u8], src: [u8]) -> u32 ! BloomErr {
             changed += 1;
         }
     }
-    return changed;
+    if changed > 4294967295 {
+        return 4294967295;
+    }
+    return changed as u32;
 }
