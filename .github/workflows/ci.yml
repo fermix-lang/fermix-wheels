@@ -34,7 +34,7 @@ jobs:
 
       - name: Evaluate CI routes manifest
         id: ci-route
-        uses: fermix-lang/.github/.github/actions/ci-route@c0ec7639e92cba07470f49598dac70f73650a41d # main
+        uses: fermix-lang/.github/.github/actions/ci-route@83e1779942c519dfa2a5ea924cddc207e7f92d6d # main
         with:
           manifest: .github/ci-routes.json
 
