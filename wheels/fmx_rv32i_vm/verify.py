@@ -224,10 +224,10 @@ class Rv32Ref:
                 | (((insn >> 21) & 1023) << 1)
             )
             off = _sext(rawv, 21)
-            self.set_reg(rd, _u32(pc0 + 4))
             next_pc = _u32(pc0 + off)
             if next_pc & 3:
                 return self.trap_abort(RV_TRAP_IMEM)
+            self.set_reg(rd, _u32(pc0 + 4))
         elif opcode == 103:
             if funct3 != 0:
                 return self.trap_abort(RV_TRAP_ILLEGAL)
@@ -374,7 +374,7 @@ class Rv32Ref:
             if funct3 != 0:
                 return self.trap_abort(RV_TRAP_ILLEGAL)
         elif opcode == 115:
-            if funct3 != 0 or rd != 0:
+            if funct3 != 0 or rd != 0 or rs1 != 0:
                 return self.trap_abort(RV_TRAP_ILLEGAL)
             imm = insn >> 20
             if imm != 0 and imm != 1:
@@ -1331,6 +1331,12 @@ int main(void) {
     start(&vm, enc_j(8, 1, 0x6F));
     assert(rv32_step(&vm) == RV_STEP_OK);
     assert(rv32_get_reg(&vm, 1) == 4 && rv32_get_pc(&vm) == 8);
+    /* Misaligned JAL must trap without clobbering rd */
+    start(&vm, 0x002000EFu); /* jal x1, +2 */
+    rv32_set_reg(&vm, 1, 0xDEADBEEFu);
+    assert(rv32_step(&vm) == RV_TRAP_IMEM);
+    assert(rv32_is_halted(&vm) == 1 && rv32_trap_value(&vm) == RV_TRAP_IMEM);
+    assert(rv32_get_pc(&vm) == 0 && rv32_get_reg(&vm, 1) == 0xDEADBEEFu);
     start(&vm, enc_i(4, 2, 0, 1, 0x67));
     rv32_set_reg(&vm, 2, 16);
     assert(rv32_step(&vm) == RV_STEP_OK);
@@ -1490,6 +1496,12 @@ int main(void) {
     assert(rv32_step(&vm) == RV_TRAP_ILLEGAL);
     start(&vm, enc_i(0, 1, 1, 2, 0x67)); /* jalr with funct3=1 illegal */
     assert(rv32_step(&vm) == RV_TRAP_ILLEGAL);
+    start(&vm, 0x00008073u); /* SYSTEM rs1=1, imm=0 illegal */
+    assert(rv32_step(&vm) == RV_TRAP_ILLEGAL);
+    assert(rv32_is_halted(&vm) == 1 && rv32_trap_value(&vm) == RV_TRAP_ILLEGAL);
+    start(&vm, 0x00108073u); /* SYSTEM rs1=1, imm=1 illegal */
+    assert(rv32_step(&vm) == RV_TRAP_ILLEGAL);
+    assert(rv32_is_halted(&vm) == 1 && rv32_trap_value(&vm) == RV_TRAP_ILLEGAL);
 
     start(&vm, enc_i(0, 1, 2, 2, 0x03)); /* lw x2,0(x1) */
     rv32_set_reg(&vm, 1, 1022);
