@@ -28,6 +28,7 @@ All multi-byte integers are little-endian unsigned integers:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import struct
 import zlib
@@ -118,15 +119,37 @@ def compute_content_sha256(files: Sequence[tuple[str, bytes]]) -> str:
 
 def collect_package_files(pkg_dir: Path) -> list[tuple[str, bytes]]:
     """Collect package files in deterministic UTF-8 lexicographical order."""
+    root_resolved = pkg_dir.resolve()
     entries: list[tuple[str, bytes]] = []
-    for path in sorted(pkg_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(pkg_dir).parts
-        if any(part in EXCLUDED_PACK_NAMES or part.endswith(".pyc") for part in rel_parts):
-            continue
-        rel_posix = path.relative_to(pkg_dir).as_posix()
-        entries.append((rel_posix, path.read_bytes()))
+    for dirpath, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+        current_dir = Path(dirpath)
+        if current_dir != pkg_dir and (
+            current_dir.is_symlink() or not current_dir.resolve().is_relative_to(root_resolved)
+        ):
+            raise ValueError(
+                f"Package directory must not contain symlink or escaping directory: {current_dir}"
+            )
+        dirnames.sort()
+        filenames.sort()
+        for name in dirnames:
+            child_dir = current_dir / name
+            if child_dir.is_symlink() or not child_dir.resolve().is_relative_to(root_resolved):
+                raise ValueError(
+                    f"Package directory must not contain symlink or escaping directory: {child_dir}"
+                )
+        for name in filenames:
+            file_path = current_dir / name
+            if file_path.is_symlink() or not file_path.resolve().is_relative_to(root_resolved):
+                raise ValueError(
+                    f"Package directory must not contain symlink or escaping file: {file_path}"
+                )
+            rel_parts = file_path.relative_to(pkg_dir).parts
+            if any(part in EXCLUDED_PACK_NAMES or part.endswith(".pyc") for part in rel_parts):
+                continue
+            if not file_path.is_file():
+                continue
+            rel_posix = file_path.relative_to(pkg_dir).as_posix()
+            entries.append((rel_posix, file_path.read_bytes()))
     entries.sort(key=lambda item: item[0].encode("utf-8"))
     return entries
 

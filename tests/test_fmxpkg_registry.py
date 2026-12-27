@@ -367,5 +367,60 @@ class RepoRegistryIntegrationTests(unittest.TestCase):
             self.assertTrue(any("Rust/Cargo" in err for err in repo_errors))
 
 
+class CollectPackageFilesTests(unittest.TestCase):
+    def test_rejects_symlink_file_pointing_outside_package(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            secret = base / "outside_secret.txt"
+            secret.write_text("top-secret\n", encoding="utf-8")
+            pkg_dir = base / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "ok.txt").write_text("ok\n", encoding="utf-8")
+            (pkg_dir / "leak.txt").symlink_to(secret)
+            with self.assertRaises(ValueError):
+                pr.collect_package_files(pkg_dir)
+
+    def test_rejects_symlink_file_pointing_inside_package(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "pkg"
+            pkg_dir.mkdir()
+            target = pkg_dir / "real.txt"
+            target.write_text("real\n", encoding="utf-8")
+            (pkg_dir / "alias.txt").symlink_to(target)
+            with self.assertRaises(ValueError):
+                pr.collect_package_files(pkg_dir)
+
+    def test_rejects_symlink_directory_pointing_outside_package(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            outside_dir = base / "outside_dir"
+            outside_dir.mkdir()
+            (outside_dir / "nested.txt").write_text("secret\n", encoding="utf-8")
+            pkg_dir = base / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "ok.txt").write_text("ok\n", encoding="utf-8")
+            (pkg_dir / "sub").symlink_to(outside_dir)
+            with self.assertRaises(ValueError):
+                pr.collect_package_files(pkg_dir)
+
+    def test_collects_regular_nested_files_in_sorted_posix_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "pkg"
+            (pkg_dir / "b").mkdir(parents=True)
+            (pkg_dir / "a" / "nested").mkdir(parents=True)
+            (pkg_dir / "z.txt").write_bytes(b"z")
+            (pkg_dir / "b" / "item.txt").write_bytes(b"b")
+            (pkg_dir / "a" / "nested" / "file.txt").write_bytes(b"a")
+            entries = pr.collect_package_files(pkg_dir)
+            self.assertEqual(
+                entries,
+                [
+                    ("a/nested/file.txt", b"a"),
+                    ("b/item.txt", b"b"),
+                    ("z.txt", b"z"),
+                ],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
