@@ -381,6 +381,35 @@ int main(void) {
         assert(sync_ticket_lock_serving(lock) == (Ticket)m_next);
     }
 
+    /* 9. Contention spin cap boundary contract (cap - 1, cap, cap + 1) */
+    {
+        const uint64_t spin_cap = 1000000000ULL;
+        /* Below cap while free: acquires immediately without touching contention_spins */
+        sync_ticket_lock_init(lock);
+        lock->contention_spins = spin_cap - 1ULL;
+        assert(sync_ticket_lock_try_acquire(lock, 16) == 0);
+        assert(sync_ticket_lock_spins(lock) == spin_cap - 1ULL);
+        sync_ticket_lock_release(lock);
+
+        /* Below cap while held: increments to cap, next spin hits cap and returns ERR_BUSY */
+        sync_ticket_lock_init(lock);
+        lock->contention_spins = spin_cap - 1ULL;
+        (void)sync_ticket_lock_acquire(lock);
+        assert(sync_ticket_lock_try_acquire(lock, 16) == -1);
+        assert(sync_ticket_lock_spins(lock) == spin_cap + 1ULL);
+
+        /* At cap while held: returns ERR_BUSY immediately after 1 atomic increment */
+        lock->contention_spins = spin_cap;
+        assert(sync_ticket_lock_try_acquire(lock, 16) == -1);
+        assert(sync_ticket_lock_spins(lock) == spin_cap + 1ULL);
+
+        /* Above cap while held: MUST return ERR_BUSY immediately after 1 atomic increment */
+        lock->contention_spins = spin_cap + 1ULL;
+        assert(sync_ticket_lock_try_acquire(lock, 16) == -1);
+        assert(sync_ticket_lock_spins(lock) == spin_cap + 2ULL);
+        sync_ticket_lock_release(lock);
+    }
+
     free(lock);
     free(sc);
     printf(

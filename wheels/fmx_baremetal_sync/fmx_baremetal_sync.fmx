@@ -237,7 +237,7 @@ export "C" fn sync_ticket_lock_try_acquire(inout lock: TicketLock, max_spins: u6
         raw(Mem) {
             prev_spins = @atomic_fetch_add(@ptr_mut(lock.contention_spins), 1, Relaxed);
         }
-        if prev_spins == 1000000000 as u64 {
+        if prev_spins >= 1000000000 as u64 {
             return ERR_BUSY;
         }
         cpu_relax();
