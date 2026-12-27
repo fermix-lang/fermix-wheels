@@ -229,7 +229,7 @@ class TestCiRoutes(unittest.TestCase):
         refresh = ROOT / ".github" / "workflows" / "ci-refresh-open-prs.yml"
         text = refresh.read_text(encoding="utf-8")
         self.assertIn("types: [ready_for_review, unlabeled]", text)
-        self.assertIn("schedule:", text)
+        self.assertNotIn("schedule:", text)
         uses_match = re.search(
             r"uses:\s*fermix-lang/\.github/\.github/workflows/ci-refresh-open-prs\.yml@([0-9a-f]{40})\b",
             text,
