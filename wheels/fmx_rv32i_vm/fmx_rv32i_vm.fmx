@@ -205,11 +205,11 @@ export "C" fn rv32_step(inout vm: Rv32Vm) -> i64 {
             | (((insn >> 20) & 1) << 11)
             | (((insn >> 21) & 1023) << 1);
         let off: u32 = sext21(rawv);
-        set_x(inout vm, rd, @wrap_add.[u32](pc0, 4));
         next_pc = @wrap_add.[u32](pc0, off);
         if (next_pc & 3) != 0 {
             return trap_abort(inout vm, RV_TRAP_IMEM);
         }
+        set_x(inout vm, rd, @wrap_add.[u32](pc0, 4));
     } else if opcode == 103 {
         // JALR
         if funct3 != 0 {
@@ -418,7 +418,7 @@ export "C" fn rv32_step(inout vm: Rv32Vm) -> i64 {
         }
     } else if opcode == 115 {
         // SYSTEM: ECALL / EBREAK
-        if funct3 != 0 || rd != 0 {
+        if funct3 != 0 || rd != 0 || rs1 != 0 {
             return trap_abort(inout vm, RV_TRAP_ILLEGAL);
         }
         let imm: u32 = insn >> 20;
