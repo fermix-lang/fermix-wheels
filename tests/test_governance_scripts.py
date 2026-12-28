@@ -369,6 +369,56 @@ class TestVerifyGovernanceWheels(unittest.TestCase):
         unclosed_errs = gov.check_pr_metadata("docs: update", unclosed_details_body)
         self.assertTrue(any("<details>" in e for e in unclosed_errs))
 
+    def test_pr_metadata_fail_closed_on_empty_title_and_body(self) -> None:
+        valid_body = (
+            "<details><summary>简体中文</summary>\n\n测试说明。\n\n</details>\n\n"
+            "## Summary\n\nFail closed on empty metadata.\n\n"
+            "## Verification\n\n- [x] Ran unit tests\n"
+        )
+
+        # Missing metadata (env vars absent under --pr-only) must fail closed.
+        out = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["verify_governance.py", "--pr-only"]),
+            mock.patch.dict(os.environ, {"PR_AUTHOR": "contributor"}, clear=True),
+            contextlib.redirect_stderr(out),
+        ):
+            self.assertEqual(gov.main(), 1)
+        self.assertIn("PR title must not be empty.", out.getvalue())
+        self.assertIn("PR body must not be empty.", out.getvalue())
+
+        # Empty strings must fail closed for both title and body.
+        empty_errors = gov.check_pr_metadata("", "")
+        self.assertIn("PR title must not be empty.", empty_errors)
+        self.assertIn("PR body must not be empty.", empty_errors)
+
+        # Whitespace-only strings must fail closed as well.
+        whitespace_errors = gov.check_pr_metadata(" \t\n ", " \n\t ")
+        self.assertIn("PR title must not be empty.", whitespace_errors)
+        self.assertIn("PR body must not be empty.", whitespace_errors)
+        self.assertIn(
+            "PR body must not be empty.",
+            gov.check_pr_metadata("test(governance): add unit tests", " \t\n "),
+        )
+        self.assertIn(
+            "PR title must not be empty.",
+            gov.check_pr_metadata("  ", valid_body),
+        )
+
+        # Valid metadata still passes, and existing exemptions remain intact.
+        self.assertEqual(
+            gov.check_pr_metadata("test(governance): add unit tests", valid_body),
+            [],
+        )
+        self.assertEqual(
+            gov.check_pr_metadata(
+                "chore: fast track",
+                "",
+                pr_labels="human:fast-track",
+            ),
+            [],
+        )
+
     def test_main_pr_only_and_workspace_gates(self) -> None:
         out = io.StringIO()
         with (
