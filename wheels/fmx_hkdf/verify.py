@@ -131,11 +131,12 @@ int main(void) {
     uint8_t prk_len_buf[64];
     memset(prk_len_buf, 0, sizeof(prk_len_buf));
     static const size_t bad_prk_lens[] = { 0u, 31u, 33u, 64u };
+    uint8_t okm_bad_out[1] = {0};
     for (size_t bi = 0; bi < sizeof(bad_prk_lens) / sizeof(bad_prk_lens[0]); bi++) {
         assert(hkdf_extract(salt1, sizeof(salt1), ikm1, sizeof(ikm1),
             prk_len_buf, bad_prk_lens[bi]) == HkdfError_InvalidLength);
         assert(hkdf_expand(prk_len_buf, bad_prk_lens[bi], info1, sizeof(info1),
-            prk_len_buf, 1) == HkdfError_InvalidLength);
+            okm_bad_out, 1) == HkdfError_InvalidLength);
     }
     uint8_t prk[32];
     assert(hkdf_extract(salt1, sizeof(salt1), ikm1, sizeof(ikm1), prk, 32)
@@ -158,7 +159,8 @@ int main(void) {
         uint8_t alias_same[64];
         memset(alias_same, 0, sizeof(alias_same));
         memcpy(alias_same, prk, 32);
-        assert(hkdf_expand(alias_same, 32, info1, sizeof(info1), alias_same, 64)
+        const uint8_t * volatile prk_alias = alias_same;
+        assert(hkdf_expand(prk_alias, 32, info1, sizeof(info1), alias_same, 64)
             == HkdfError_Ok);
         assert(memcmp(alias_same, okm_ref, 64) == 0);
         uint8_t okm_part_ref[60];
