@@ -23,6 +23,30 @@ const ERR_INVALID_LIMITS: i64 = -2;
 const ERR_INVALID_MODE: i64 = -3;
 const ERR_LEN_MISMATCH: i64 = -4;
 const ERR_BATCH_TOO_LARGE: i64 = -5;
+const ERR_INVALID_PTR: i64 = -6;
+
+@no_recursion
+fn slice_addr_i32(xs: [i32]) -> usize using(Mem) {
+    let p: *i32 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
 
 pub frozen struct PidQ16State {
     kp: i32,
@@ -73,12 +97,15 @@ export "C" fn pid_q16_init(
     dt: i32,
     out_min: i32,
     out_max: i32,
-) -> i64 {
+) -> i64 using(Mem) {
     if dt <= 0 {
         return ERR_INVALID_DT;
     }
     if out_min > out_max {
         return ERR_INVALID_LIMITS;
+    }
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return ERR_INVALID_PTR;
     }
     st = PidQ16State.{
         kp: kp,
@@ -97,7 +124,13 @@ export "C" fn pid_q16_init(
 }
 
 @no_recursion
-export "C" fn pid_q16_reset(inout st: PidQ16State) {
+export "C" fn pid_q16_reset(inout st: PidQ16State) using(Mem) {
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return;
+    }
+    if st.out_min > st.out_max {
+        return;
+    }
     st.integrator = 0;
     st.prev_meas = 0;
     st.last_out = @sat_clamp.[i32](0, st.out_min, st.out_max);
@@ -111,9 +144,12 @@ export "C" fn pid_q16_set_tunings(
     ki: i32,
     kd: i32,
     dt: i32,
-) -> i64 {
+) -> i64 using(Mem) {
     if dt <= 0 {
         return ERR_INVALID_DT;
+    }
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return ERR_INVALID_PTR;
     }
     st.kp = kp;
     st.ki = ki;
@@ -123,9 +159,12 @@ export "C" fn pid_q16_set_tunings(
 }
 
 @no_recursion
-export "C" fn pid_q16_set_limits(inout st: PidQ16State, out_min: i32, out_max: i32) -> i64 {
+export "C" fn pid_q16_set_limits(inout st: PidQ16State, out_min: i32, out_max: i32) -> i64 using(Mem) {
     if out_min > out_max {
         return ERR_INVALID_LIMITS;
+    }
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return ERR_INVALID_PTR;
     }
     st.out_min = out_min;
     st.out_max = out_max;
@@ -143,8 +182,17 @@ export "C" fn pid_q16_set_mode(
     new_mode: u8,
     current_meas: i32,
     manual_out: i32,
-) -> i64 {
+) -> i64 using(Mem) {
     if new_mode != PID_MODE_MANUAL && new_mode != PID_MODE_AUTO {
+        return ERR_INVALID_MODE;
+    }
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if st.out_min > st.out_max {
+        return ERR_INVALID_LIMITS;
+    }
+    if st.mode != PID_MODE_MANUAL && st.mode != PID_MODE_AUTO {
         return ERR_INVALID_MODE;
     }
     let clamped_manual: i32 = @sat_clamp.[i32](manual_out, st.out_min, st.out_max);
@@ -166,7 +214,19 @@ export "C" fn pid_q16_step(
     setpoint: i32,
     meas: i32,
     manual_out: i32,
-) -> i32 {
+) -> i32 using(Mem) {
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return 0;
+    }
+    if st.dt <= 0 {
+        return 0;
+    }
+    if st.out_min > st.out_max {
+        return 0;
+    }
+    if st.mode != PID_MODE_MANUAL && st.mode != PID_MODE_AUTO {
+        return 0;
+    }
     if st.mode == PID_MODE_MANUAL {
         let clamped: i32 = @sat_clamp.[i32](manual_out, st.out_min, st.out_max);
         st.prev_meas = meas;
@@ -221,12 +281,33 @@ export "C" fn pid_q16_step_batch(
     setpoints: [i32],
     meas: [i32],
     inout outs: [i32],
-) -> i64 {
+) -> i64 using(Mem) {
     if setpoints.len != meas.len || setpoints.len != outs.len {
         return ERR_LEN_MISMATCH;
     }
     if setpoints.len > MAX_BATCH {
         return ERR_BATCH_TOO_LARGE;
+    }
+    if inout_addr.[PidQ16State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if setpoints.len > 0 && slice_addr_i32(setpoints) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if meas.len > 0 && slice_addr_i32(meas) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if outs.len > 0 && slice_addr_i32(outs) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if st.dt <= 0 {
+        return ERR_INVALID_DT;
+    }
+    if st.out_min > st.out_max {
+        return ERR_INVALID_LIMITS;
+    }
+    if st.mode != PID_MODE_MANUAL && st.mode != PID_MODE_AUTO {
+        return ERR_INVALID_MODE;
     }
     var i: usize = 0;
     loop(max = 1024) {

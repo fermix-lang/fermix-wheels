@@ -394,6 +394,73 @@ int main(void) {
         }
     }
 
+    // 13. Null pointers, zero caps and corrupted descriptors fail closed
+    {
+        AxisBeat64 nb = beats[0];
+        AxisFrameHeader nh = {0};
+        uint64_t nlen = 123;
+        uint8_t nbuf[32];
+        AxisFifo32 nf;
+        AxisSkidBuf ns;
+        AxisBeat64 popped;
+
+        assert(axis_beat_is_last(NULL) == 0);
+        assert(axis_beat_is_valid(NULL) == 0);
+        assert(axis_fifo_len(NULL) == 0);
+        assert(axis_fifo_free(NULL) == 0);
+        assert(axis_skid_in_ready(NULL) == 0);
+        assert(axis_skid_out_valid(NULL) == 0);
+
+        // pack: NULL payload with len>0, NULL beat buffer, NULL header
+        assert(axis_pack_frame(NULL, 8, 0, 0, 0, beats, 8, &nh) == -9);
+        assert(axis_pack_frame(payload, 19, 0, 0, 0, NULL, 8, &nh) == -9);
+        assert(axis_pack_frame(payload, 19, 0, 0, 0, beats, 8, NULL) == -9);
+        // empty payload with NULL pointer and zero length stays valid
+        AxisBeat64 one[1];
+        assert(axis_pack_frame(NULL, 0, 0, 0, 0, one, 1, &nh) == 1);
+        // undersized beat capacity keeps its dedicated error
+        assert(axis_pack_frame(payload, 19, 0, 0, 0, beats, 2, &nh) == -3);
+
+        // unpack: NULL beats, NULL output buffer, NULL out_len
+        assert(axis_unpack_frame(NULL, 3, nbuf, sizeof(nbuf), &nlen) == -9);
+        assert(axis_unpack_frame(beats, 3, NULL, sizeof(nbuf), &nlen) == -9);
+        assert(axis_unpack_frame(beats, 3, nbuf, sizeof(nbuf), NULL) == -9);
+        assert(axis_unpack_frame(beats, 3, NULL, 0, &nlen) == -3);
+        assert(axis_unpack_frame(beats, 0, NULL, 0, NULL) == -2);
+        assert(axis_unpack_frame(beats, 65, NULL, 0, NULL) == -8);
+
+        // FIFO init/push/pop/drain reject NULL state without mutating outputs
+        axis_fifo_init(NULL);
+        assert(axis_fifo_push(NULL, nb) == -9);
+        assert(axis_fifo_pop(NULL, &popped) == -9);
+        axis_fifo_init(&nf);
+        assert(axis_fifo_pop(&nf, NULL) == -2);
+        assert(axis_fifo_push(&nf, nb) == 0);
+        uint32_t keep_cnt = nf.count;
+        uint32_t keep_tail = nf.tail;
+        assert(axis_fifo_pop(&nf, NULL) == -9);
+        assert(nf.count == keep_cnt && nf.tail == keep_tail);
+        assert(axis_fifo_drain_frame(NULL, drained, 8) == -9);
+        assert(axis_fifo_drain_frame(&nf, NULL, 8) == -9);
+        assert(nf.count == keep_cnt && nf.tail == keep_tail);
+        axis_fifo_init(&nf);
+        assert(axis_fifo_drain_frame(&nf, drained, 0) == -2);
+        assert(axis_fifo_drain_frame(&nf, NULL, 0) == -2);
+
+        // Skid buffer rejects NULL state / output slot fail closed
+        axis_skid_init(NULL);
+        assert(axis_skid_step(NULL, 1, nb, 1, &popped) == -9);
+        axis_skid_init(&ns);
+        assert(axis_skid_step(&ns, 1, nb, 1, NULL) == -9);
+        assert(ns.out_valid == 0 && ns.skid_valid == 0);
+        // corrupted skid_valid treated as occupied (single-bit semantics, no OOB)
+        ns.skid_valid = 0xFF;
+        assert(axis_skid_in_ready(&ns) == 0);
+        ns.skid_valid = 0;
+        ns.out_valid = 0x7F;
+        assert(axis_skid_out_valid(&ns) == 1);
+    }
+
     printf(
         "[fmx_axi_stream] PASS: @packed 15B/11B structs, TKEEP/TLAST frame codec, "
         "AxisFifo32 & AxisSkidBuf backpressure gates"

@@ -14,6 +14,21 @@ pub enum CanError {
     MalformedHeader,
 }
 
+const CAN_ERR_INVALID: i64 = -5;
+
+@no_recursion
+fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
+    let p: *u8 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
 @bitfield(u32)
 pub frozen struct CanArbWord {
     @bits(0, 29) pub id: u32,
@@ -96,7 +111,10 @@ fn crc15_update(crc_in: u16, byte_val: u8) -> u16 {
 
 // ISO 11898-1 CAN 2.0 CRC-15 (polynomial x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1 = 0x4599).
 @no_recursion
-export "C" fn can_crc15(data: [u8]) -> u16 {
+export "C" fn can_crc15(data: [u8]) -> u16 using(Mem) {
+    if data.len > 0 && slice_addr_u8(data) == 0 {
+        return 0;
+    }
     var crc: u16 = 0;
     let n: usize = if data.len > 128 { 128 } else { data.len };
     for i in 0..n {
@@ -132,7 +150,7 @@ export "C" fn can_encode_frame(
     esi: u8,
     payload: [u8],
     inout out_buf: [u8],
-) -> i64 {
+) -> i64 using(Mem) {
     if eff == 0 && id > 0x7FF {
         return -1;
     }
@@ -150,6 +168,12 @@ export "C" fn can_encode_frame(
     let wire_len: usize = 8 + payload.len + 2;
     if out_buf.len < wire_len {
         return -4;
+    }
+    if payload.len > 0 && slice_addr_u8(payload) == 0 {
+        return CAN_ERR_INVALID;
+    }
+    if slice_addr_u8(out_buf) == 0 {
+        return CAN_ERR_INVALID;
     }
 
     let arb: u32 = can_pack_arb(id, eff, rtr, 0);
@@ -184,10 +208,14 @@ export "C" fn can_encode_frame(
 }
 
 @no_recursion
-export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader {
+export "C" fn can_decode_frame(wire: [u8]) -> CanFrameHeader using(Mem) {
     var hdr: CanFrameHeader = @zeroed();
     if wire.len < 10 {
         hdr.err = CanError.BufferTooSmall;
+        return hdr;
+    }
+    if slice_addr_u8(wire) == 0 {
+        hdr.err = CanError.MalformedHeader;
         return hdr;
     }
 

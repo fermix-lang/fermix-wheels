@@ -93,6 +93,20 @@ int main(void) {
     assert(path_dirname(bare, 0, &sp) == 0);
     assert(sp.start == 0 && sp.len == 0);
 
+    // 4. Null pointers and zero-capacity buffers fail closed
+    assert(path_has_traversal(NULL, 3) == 1);
+    assert(path_has_traversal(NULL, 0) == 0);
+    assert(path_normalize(NULL, 3, out, sizeof(out)) == -6);
+    assert(path_normalize((const uint8_t *)"a/b", 3, NULL, 0) == -4);
+    assert(path_normalize((const uint8_t *)"a/b", 3, NULL, 16) == -6);
+    assert(path_normalize((const uint8_t *)"a/b", 3, out, 0) == -4);
+    assert(path_dirname((const uint8_t *)"a/b", 3, NULL) == -6);
+    assert(path_basename((const uint8_t *)"a/b", 3, NULL) == -6);
+    assert(path_ext((const uint8_t *)"a/b.c", 5, NULL) == -6);
+    assert(path_dirname(NULL, 3, &sp) == -6);
+    assert(path_basename(NULL, 3, &sp) == -6);
+    assert(path_ext(NULL, 3, &sp) == -6);
+
     printf("[fmx_path] PASS: normalize + dirname/basename/ext + traversal/NUL/absolute");
     return 0;
 }
