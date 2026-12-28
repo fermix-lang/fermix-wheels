@@ -132,6 +132,24 @@ int main(void) {
         uint64_t raw_bad = ((uint64_t)536870912ULL << 3) | 0ULL;
         uint32_t bad_len = pb_varint_encode_u64(tag_bad, sizeof(tag_bad), raw_bad).u.ok;
         assert(pb_tag_decode(tag_bad, bad_len, 0).err == PbErr_InvalidFieldNumber);
+
+        // Reserved field numbers 19000..=19999 are rejected; adjacent stay valid
+        uint8_t tag_res[8];
+        uint64_t raw_lo_ok = ((uint64_t)18999ULL << 3) | 0ULL;
+        uint32_t lo_ok_len = pb_varint_encode_u64(tag_res, sizeof(tag_res), raw_lo_ok).u.ok;
+        PbTag tlo_ok = pb_tag_decode(tag_res, lo_ok_len, 0);
+        assert(tlo_ok.err == PbErr_Ok && tlo_ok.field_num == 18999u);
+        uint64_t raw_res_lo = ((uint64_t)19000ULL << 3) | 0ULL;
+        uint32_t res_lo_len = pb_varint_encode_u64(tag_res, sizeof(tag_res), raw_res_lo).u.ok;
+        assert(pb_tag_decode(tag_res, res_lo_len, 0).err == PbErr_InvalidFieldNumber);
+        uint64_t raw_res_hi = ((uint64_t)19999ULL << 3) | 0ULL;
+        uint32_t res_hi_len = pb_varint_encode_u64(tag_res, sizeof(tag_res), raw_res_hi).u.ok;
+        assert(pb_tag_decode(tag_res, res_hi_len, 0).err == PbErr_InvalidFieldNumber);
+        uint64_t raw_hi_ok = ((uint64_t)20000ULL << 3) | 0ULL;
+        uint32_t hi_ok_len = pb_varint_encode_u64(tag_res, sizeof(tag_res), raw_hi_ok).u.ok;
+        PbTag thi_ok = pb_tag_decode(tag_res, hi_ok_len, 0);
+        assert(thi_ok.err == PbErr_Ok && thi_ok.field_num == 20000u);
+
         const uint8_t tag_group_end[] = { 0x0C };
         assert(pb_tag_decode(tag_group_end, sizeof(tag_group_end), 0).err
             == PbErr_UnsupportedGroup);
@@ -157,6 +175,15 @@ int main(void) {
         assert(s256.err == PbErr_StepBudgetExceeded && s256.fields == 256);
         PbMessageSummary s255 = pb_validate_message(f256, 510);
         assert(s255.err == PbErr_Ok && s255.fields == 255 && s255.consumed == 510);
+        // 257 fields trips the cap at field 257 (256 fields consumed)
+        uint8_t f257[514];
+        for (int i = 0; i < 257; i++) {
+            f257[i * 2] = 0x08;
+            f257[i * 2 + 1] = 0x01;
+        }
+        PbMessageSummary s257 = pb_validate_message(f257, sizeof(f257));
+        assert(s257.err == PbErr_StepBudgetExceeded && s257.fields == 256
+            && s257.consumed == 512);
 
         // ZigZag round-trip on deterministic boundary values
         static const uint64_t zz_inputs[] = {
@@ -355,6 +382,8 @@ def _pb_tag_ref(buf: bytes, offset: int) -> tuple[int, int, int, int]:
     if wt not in (0, 1, 2, 5):
         return (P_INVALID_WIRE, 0, 0, 0)
     if field_num == 0 or field_num > 536870911:
+        return (P_INVALID_FIELD, 0, 0, 0)
+    if 19000 <= field_num <= 19999:
         return (P_INVALID_FIELD, 0, 0, 0)
     return (P_OK, field_num, wt, vlen)
 
