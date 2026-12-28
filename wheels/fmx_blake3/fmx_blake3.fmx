@@ -168,7 +168,15 @@ fn b3_parent_output(
 }
 
 @no_recursion
+fn b3_state_valid(inout st: Blake3State) -> bool =>
+    st.chunk_len <= 1024 && st.stack_len <= B3_MAX_DEPTH;
+
+@no_recursion
 fn b3_chunk_output(inout st: Blake3State, len: u32, counter: u64, inout out: B3Output) {
+    var clamped_len: u32 = len;
+    if clamped_len > 1024 {
+        clamped_len = 1024;
+    }
     var cv: [u32; 8] = @zeroed();
     var i: usize = 0;
     while i < 8 {
@@ -176,8 +184,8 @@ fn b3_chunk_output(inout st: Blake3State, len: u32, counter: u64, inout out: B3O
         i += 1;
     }
     var num_blocks: u32 = 1;
-    if len > 0 {
-        num_blocks = (len + 63) / 64;
+    if clamped_len > 0 {
+        num_blocks = (clamped_len + 63) / 64;
     }
     for bi in 0..num_blocks {
         var block_words: [u32; 16] = @zeroed();
@@ -187,7 +195,7 @@ fn b3_chunk_output(inout st: Blake3State, len: u32, counter: u64, inout out: B3O
             var w: u32 = 0;
             for k in 0..4 {
                 let pos: usize = base + j * 4 + k;
-                if pos < len as usize && pos < 1024 {
+                if pos < clamped_len as usize && pos < 1024 {
                     w = w | ((st.chunk_buf[pos] as u32) << ((k * 8) as u32));
                 }
             }
@@ -199,7 +207,7 @@ fn b3_chunk_output(inout st: Blake3State, len: u32, counter: u64, inout out: B3O
             f |= B3_CHUNK_START;
         }
         if bi == num_blocks - 1 {
-            let blen: u32 = len - bi * 64;
+            let blen: u32 = clamped_len - bi * 64;
             var out_f: u32 = f | B3_CHUNK_END;
             i = 0;
             while i < 8 {
@@ -231,6 +239,12 @@ fn b3_chunk_cv(inout st: Blake3State, len: u32, counter: u64, inout cv: [u32; 8]
 
 @no_recursion
 fn b3_push_chunk(inout st: Blake3State, cv: [u32; 8]) -> i64 {
+    if st.stack_len > B3_MAX_DEPTH {
+        return -1;
+    }
+    if st.chunk_counter == ((4294967295 as u64) | ((4294967295 as u64) << 32)) {
+        return -2;
+    }
     var new_cv: [u32; 8] = @zeroed();
     var i: usize = 0;
     while i < 8 {
@@ -281,6 +295,9 @@ fn b3_init_with_key(inout st: Blake3State, key: [u32; 8], flags: u32) {
 
 @no_recursion
 fn b3_update(inout st: Blake3State, data: [u8]) -> i64 {
+    if !b3_state_valid(inout st) {
+        return -1;
+    }
     var pos: usize = 0;
     while pos < data.len {
         let space: usize = 1024 - (st.chunk_len as usize);
@@ -295,6 +312,9 @@ fn b3_update(inout st: Blake3State, data: [u8]) -> i64 {
         st.chunk_len = st.chunk_len + (take as u32);
         pos += take;
         if st.chunk_len == 1024 && pos < data.len {
+            if st.chunk_counter == ((4294967295 as u64) | ((4294967295 as u64) << 32)) {
+                return -2;
+            }
             let ctr: u64 = st.chunk_counter;
             var cv: [u32; 8] = @zeroed();
             b3_chunk_cv(inout st, 1024, ctr, inout cv);
@@ -311,6 +331,9 @@ fn b3_update(inout st: Blake3State, data: [u8]) -> i64 {
 
 @no_recursion
 fn b3_finalize_root(inout st: Blake3State, inout out: B3Output) -> i64 {
+    if !b3_state_valid(inout st) {
+        return -1;
+    }
     var cur: B3Output = @zeroed();
     let ctr: u64 = st.chunk_counter;
     let clen: u32 = st.chunk_len;

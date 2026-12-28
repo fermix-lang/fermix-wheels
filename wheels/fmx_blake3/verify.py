@@ -325,9 +325,70 @@ int main(void) {
         free(bbuf);
     }
 
+    /* 8. C-ABI corrupted-state regression tests */
+    {
+        uint8_t byte_in[4] = { 0x42, 0x43, 0x44, 0x45 };
+        uint8_t sentinel_out[32];
+        uint8_t expected_sentinel[32];
+        memset(expected_sentinel, 0xA5, sizeof(expected_sentinel));
+
+        /* 8a. blake3_update with st.chunk_len = 1025 */
+        Blake3State cs;
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.chunk_len = 1025u;
+        assert(blake3_update(&cs, byte_in, 1) < 0);
+        assert(cs.chunk_len == 1025u);
+
+        /* 8b. blake3_update with st.stack_len = 55 */
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.stack_len = 55u;
+        assert(blake3_update(&cs, byte_in, 1) < 0);
+        assert(cs.stack_len == 55u);
+
+        /* 8c. blake3_finalize with st.stack_len = 55 */
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.stack_len = 55u;
+        memset(sentinel_out, 0xA5, sizeof(sentinel_out));
+        assert(blake3_finalize(&cs, sentinel_out, sizeof(sentinel_out)) < 0);
+        assert(memcmp(sentinel_out, expected_sentinel, sizeof(sentinel_out)) == 0);
+
+        /* 8d. blake3_finalize with st.stack_len = 0x80000000u (i32 underflow) */
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.stack_len = 0x80000000u;
+        memset(sentinel_out, 0xA5, sizeof(sentinel_out));
+        assert(blake3_finalize(&cs, sentinel_out, sizeof(sentinel_out)) < 0);
+        assert(memcmp(sentinel_out, expected_sentinel, sizeof(sentinel_out)) == 0);
+
+        /* 8e. blake3_finalize with st.chunk_len = 0xFFFFFFC1u (u32 wrap in (len + 63) / 64) */
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.chunk_len = 0xFFFFFFC1u;
+        memset(sentinel_out, 0xA5, sizeof(sentinel_out));
+        assert(blake3_finalize(&cs, sentinel_out, sizeof(sentinel_out)) < 0);
+        assert(memcmp(sentinel_out, expected_sentinel, sizeof(sentinel_out)) == 0);
+
+        /* 8f. blake3_update with chunk_counter = UINT64_MAX, chunk_len = 1024, stack_len = 2 */
+        memset(&cs, 0, sizeof(cs));
+        blake3_init_hash(&cs);
+        cs.chunk_counter = UINT64_MAX;
+        cs.chunk_len = 1024u;
+        cs.stack_len = 2u;
+        cs.cv_stack[0] = 0x11223344u;
+        cs.cv_stack[8] = 0x55667788u;
+        assert(blake3_update(&cs, byte_in, 1) < 0);
+        assert(cs.chunk_counter == UINT64_MAX);
+        assert(cs.stack_len == 2u);
+        assert(cs.cv_stack[0] == 0x11223344u);
+        assert(cs.cv_stack[8] == 0x55667788u);
+    }
+
     free(input);
     printf("[fmx_blake3] PASS: official BLAKE3 vectors "
-        "(hash/keyed/derive/XOF 131B) + 1-byte streaming + edge gates");
+        "(hash/keyed/derive/XOF 131B) + 1-byte streaming + edge + C-ABI state-guard gates");
     return 0;
 }
 """
