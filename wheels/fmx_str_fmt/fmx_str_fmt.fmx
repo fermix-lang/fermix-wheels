@@ -9,6 +9,7 @@ const STR_ERR_BUF_SMALL: i64 = -1;
 const STR_ERR_EMPTY: i64 = -2;
 const STR_ERR_SYNTAX: i64 = -3;
 const STR_ERR_OVERFLOW: i64 = -4;
+const STR_ERR_INVALID: i64 = -5;
 
 const I64_MAX_U64: u64 = 9223372036854775807;
 const U64_MAX_DIV_10: u64 = 1844674407370955161;
@@ -17,6 +18,29 @@ const U64_MAX_MOD_10: u64 = 5;
 pub frozen struct StrSpan {
     start: u64,
     len: u64,
+}
+
+@no_recursion
+fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
+    let p: *u8 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
 }
 
 @no_recursion
@@ -49,7 +73,10 @@ fn parse_hex_digit(b: u8) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_eq(a: [u8], b: [u8]) -> i64 {
+export "C" fn str_eq(a: [u8], b: [u8]) -> i64 using(Mem) {
+    if (a.len > 0 && slice_addr_u8(a) == 0) || (b.len > 0 && slice_addr_u8(b) == 0) {
+        return 0;
+    }
     if a.len != b.len {
         return 0;
     }
@@ -62,7 +89,11 @@ export "C" fn str_eq(a: [u8], b: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_starts_with(haystack: [u8], prefix: [u8]) -> i64 {
+export "C" fn str_starts_with(haystack: [u8], prefix: [u8]) -> i64 using(Mem) {
+    if (haystack.len > 0 && slice_addr_u8(haystack) == 0) ||
+        (prefix.len > 0 && slice_addr_u8(prefix) == 0) {
+        return 0;
+    }
     if prefix.len > haystack.len {
         return 0;
     }
@@ -75,7 +106,11 @@ export "C" fn str_starts_with(haystack: [u8], prefix: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_ends_with(haystack: [u8], suffix: [u8]) -> i64 {
+export "C" fn str_ends_with(haystack: [u8], suffix: [u8]) -> i64 using(Mem) {
+    if (haystack.len > 0 && slice_addr_u8(haystack) == 0) ||
+        (suffix.len > 0 && slice_addr_u8(suffix) == 0) {
+        return 0;
+    }
     if suffix.len > haystack.len {
         return 0;
     }
@@ -89,7 +124,10 @@ export "C" fn str_ends_with(haystack: [u8], suffix: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_find_byte(haystack: [u8], needle: u8) -> i64 {
+export "C" fn str_find_byte(haystack: [u8], needle: u8) -> i64 using(Mem) {
+    if haystack.len > 0 && slice_addr_u8(haystack) == 0 {
+        return -1;
+    }
     for i in 0..haystack.len {
         if haystack[i] == needle {
             return i as i64;
@@ -99,7 +137,11 @@ export "C" fn str_find_byte(haystack: [u8], needle: u8) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_find_sub(haystack: [u8], needle: [u8]) -> i64 {
+export "C" fn str_find_sub(haystack: [u8], needle: [u8]) -> i64 using(Mem) {
+    if (haystack.len > 0 && slice_addr_u8(haystack) == 0) ||
+        (needle.len > 0 && slice_addr_u8(needle) == 0) {
+        return -1;
+    }
     if needle.len == 0 {
         return 0;
     }
@@ -127,7 +169,13 @@ export "C" fn str_find_sub(haystack: [u8], needle: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn str_trim_ascii(src: [u8], inout out_span: StrSpan) -> i64 {
+export "C" fn str_trim_ascii(src: [u8], inout out_span: StrSpan) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr_u8(src) == 0 {
+        return STR_ERR_INVALID;
+    }
+    if inout_addr.[StrSpan](inout out_span) == 0 {
+        return STR_ERR_INVALID;
+    }
     var start: usize = 0;
     var end: usize = src.len;
     while start < end {
@@ -148,7 +196,10 @@ export "C" fn str_trim_ascii(src: [u8], inout out_span: StrSpan) -> i64 {
 }
 
 @no_recursion
-export "C" fn fmt_u64_dec(val: u64, inout dst: [u8]) -> i64 {
+export "C" fn fmt_u64_dec(val: u64, inout dst: [u8]) -> i64 using(Mem) {
+    if dst.len > 0 && slice_addr_u8(dst) == 0 {
+        return STR_ERR_INVALID;
+    }
     var tmp: [u8; 24] = [0; 24];
     var count: usize = 0;
     var n: u64 = val;
@@ -176,7 +227,10 @@ export "C" fn fmt_u64_dec(val: u64, inout dst: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn fmt_i64_dec(val: i64, inout dst: [u8]) -> i64 {
+export "C" fn fmt_i64_dec(val: i64, inout dst: [u8]) -> i64 using(Mem) {
+    if dst.len > 0 && slice_addr_u8(dst) == 0 {
+        return STR_ERR_INVALID;
+    }
     var tmp: [u8; 24] = [0; 24];
     var neg: bool = false;
     var mag: u64 = 0;
@@ -221,7 +275,10 @@ export "C" fn fmt_i64_dec(val: i64, inout dst: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8]) -> i64 {
+export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8]) -> i64 using(Mem) {
+    if dst.len > 0 && slice_addr_u8(dst) == 0 {
+        return STR_ERR_INVALID;
+    }
     var tmp: [u8; 16] = [0; 16];
     var count: usize = 0;
     var n: u64 = val;
@@ -258,7 +315,13 @@ export "C" fn fmt_u64_hex(val: u64, upper: u32, min_width: u32, inout dst: [u8])
 }
 
 @no_recursion
-export "C" fn parse_u64_dec(src: [u8], inout out_val: u64) -> i64 {
+export "C" fn parse_u64_dec(src: [u8], inout out_val: u64) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr_u8(src) == 0 {
+        return STR_ERR_INVALID;
+    }
+    if inout_addr.[u64](inout out_val) == 0 {
+        return STR_ERR_INVALID;
+    }
     if src.len == 0 {
         return STR_ERR_EMPTY;
     }
@@ -280,7 +343,13 @@ export "C" fn parse_u64_dec(src: [u8], inout out_val: u64) -> i64 {
 }
 
 @no_recursion
-export "C" fn parse_i64_dec(src: [u8], inout out_val: i64) -> i64 {
+export "C" fn parse_i64_dec(src: [u8], inout out_val: i64) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr_u8(src) == 0 {
+        return STR_ERR_INVALID;
+    }
+    if inout_addr.[i64](inout out_val) == 0 {
+        return STR_ERR_INVALID;
+    }
     if src.len == 0 {
         return STR_ERR_EMPTY;
     }
@@ -329,7 +398,13 @@ export "C" fn parse_i64_dec(src: [u8], inout out_val: i64) -> i64 {
 }
 
 @no_recursion
-export "C" fn parse_u64_hex(src: [u8], inout out_val: u64) -> i64 {
+export "C" fn parse_u64_hex(src: [u8], inout out_val: u64) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr_u8(src) == 0 {
+        return STR_ERR_INVALID;
+    }
+    if inout_addr.[u64](inout out_val) == 0 {
+        return STR_ERR_INVALID;
+    }
     if src.len == 0 {
         return STR_ERR_EMPTY;
     }

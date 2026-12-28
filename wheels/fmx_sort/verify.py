@@ -200,6 +200,20 @@ int main(void) {
     test_adversarial_sort_orders();
     test_seeded_bounds_differential();
 
+    // 5. NULL / corrupted slice fail-closed boundary tests
+    assert(is_sorted_i64(NULL, 4) == -2);
+    assert(sort_i64_heap(NULL, 4) == -2);
+    assert(sort_i64_insertion(NULL, 4) == -2);
+    assert(lower_bound_i64(NULL, 4, 7) == -2);
+    assert(upper_bound_i64(NULL, 4, 7) == -2);
+    assert(bsearch_i64(NULL, 4, 7) == -2);
+    assert(is_sorted_i64(NULL, 0) == 1);
+    assert(sort_i64_heap(NULL, 0) == 0);
+    assert(sort_i64_insertion(NULL, 0) == 0);
+    assert(lower_bound_i64(NULL, 0, 1) == 0);
+    assert(upper_bound_i64(NULL, 0, 1) == 0);
+    assert(bsearch_i64(NULL, 0, 1) == -1);
+
     printf("[fmx_sort] PASS: iterative heapsort, insertion sort, bsearch/bounds (256-item stress)");
     return 0;
 }

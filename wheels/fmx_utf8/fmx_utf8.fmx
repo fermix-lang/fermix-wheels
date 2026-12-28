@@ -17,6 +17,9 @@ const ERR_SURROGATE: i64 = -6;
 const ERR_OUT_OF_RANGE: i64 = -7;
 const ERR_TRUNCATED: i64 = -8;
 const ERR_BYTE_RANGE: i64 = -9;
+const ERR_INVALID: i64 = -10;
+
+const MAX_COUNTER: i64 = 4611686018427387904;
 
 pub resilient struct Utf8Decoder {
     expected_cont: i64,
@@ -29,11 +32,53 @@ pub resilient struct Utf8Decoder {
     err_pos: i64,
 }
 
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
+
+@no_recursion
+fn state_valid(dec: Utf8Decoder) -> bool {
+    if dec.err_code < -9 || dec.err_code > 0 {
+        return false;
+    }
+    if dec.expected_cont < 0 || dec.expected_cont > 3 {
+        return false;
+    }
+    if dec.codepoint < 0 || dec.codepoint > 1114111 {
+        return false;
+    }
+    if dec.min_cp != 0 && dec.min_cp != 128 && dec.min_cp != 2048 && dec.min_cp != 65536 {
+        return false;
+    }
+    if dec.last_cp < -1 || dec.last_cp > 1114111 {
+        return false;
+    }
+    if dec.cp_count < 0 || dec.cp_count > MAX_COUNTER {
+        return false;
+    }
+    if dec.bytes_seen < 0 || dec.bytes_seen > MAX_COUNTER {
+        return false;
+    }
+    if dec.err_pos < -1 || dec.err_pos > MAX_COUNTER {
+        return false;
+    }
+    return true;
+}
+
 export "C" fn utf8_state_size() -> u64 => sizeof(Utf8Decoder);
 
 export "C" fn utf8_state_align() -> u64 => 8;
 
-export "C" fn utf8_init(inout dec: Utf8Decoder) {
+export "C" fn utf8_init(inout dec: Utf8Decoder) using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return;
+    }
     dec = Utf8Decoder.{
         expected_cont: 0,
         codepoint: 0,
@@ -46,7 +91,10 @@ export "C" fn utf8_init(inout dec: Utf8Decoder) {
     };
 }
 
-export "C" fn utf8_reset(inout dec: Utf8Decoder) {
+export "C" fn utf8_reset(inout dec: Utf8Decoder) using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return;
+    }
     dec.expected_cont = 0;
     dec.codepoint = 0;
     dec.min_cp = 0;
@@ -64,7 +112,13 @@ fn record_error(inout dec: Utf8Decoder, code: i64) -> i64 {
     return code;
 }
 
-export "C" fn utf8_feed_byte(inout dec: Utf8Decoder, byte_val: i64) -> i64 {
+export "C" fn utf8_feed_byte(inout dec: Utf8Decoder, byte_val: i64) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
     if dec.err_code != 0 {
         return dec.err_code;
     }
@@ -174,7 +228,13 @@ export "C" fn utf8_feed_byte(inout dec: Utf8Decoder, byte_val: i64) -> i64 {
     return STATUS_CODEPOINT;
 }
 
-export "C" fn utf8_finish(inout dec: Utf8Decoder) -> i64 {
+export "C" fn utf8_finish(inout dec: Utf8Decoder) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
     if dec.err_code != 0 {
         return dec.err_code;
     }
@@ -184,10 +244,42 @@ export "C" fn utf8_finish(inout dec: Utf8Decoder) -> i64 {
     return 0;
 }
 
-export "C" fn utf8_last_codepoint(inout dec: Utf8Decoder) -> i64 => dec.last_cp;
+export "C" fn utf8_last_codepoint(inout dec: Utf8Decoder) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
+    return dec.last_cp;
+}
 
-export "C" fn utf8_codepoint_count(inout dec: Utf8Decoder) -> i64 => dec.cp_count;
+export "C" fn utf8_codepoint_count(inout dec: Utf8Decoder) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
+    return dec.cp_count;
+}
 
-export "C" fn utf8_bytes_processed(inout dec: Utf8Decoder) -> i64 => dec.bytes_seen;
+export "C" fn utf8_bytes_processed(inout dec: Utf8Decoder) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
+    return dec.bytes_seen;
+}
 
-export "C" fn utf8_error_pos(inout dec: Utf8Decoder) -> i64 => dec.err_pos;
+export "C" fn utf8_error_pos(inout dec: Utf8Decoder) -> i64 using(Mem) {
+    if inout_addr.[Utf8Decoder](inout dec) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(dec) {
+        return ERR_INVALID;
+    }
+    return dec.err_pos;
+}

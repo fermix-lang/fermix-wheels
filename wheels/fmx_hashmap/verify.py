@@ -245,6 +245,34 @@ int main(void) {
     assert(bad.tombstones == UINT32_MAX);
     assert(bad.count == 0);
 
+    // 5. NULL pointers and corrupted state bytes fail closed under ASan/UBSan
+    HashMap64 bad2;
+    hmap_init(&bad2);
+    assert(hmap_put(&bad2, 5, 50) == 0);
+    uint8_t saved_state = bad2.states[0];
+    bad2.states[0] = 7;
+    assert(hmap_put(&bad2, 6, 60) == -3);
+    assert(hmap_get(&bad2, 5, &out) == -3);
+    assert(hmap_remove(&bad2, 5) == -3);
+    assert(hmap_contains(&bad2, 5) == -3);
+    assert(hmap_len(&bad2) == 0);
+    bad2.states[0] = saved_state;
+    bad2.count = 65;
+    assert(hmap_put(&bad2, 6, 60) == -3);
+    assert(hmap_get(&bad2, 5, &out) == -3);
+    assert(hmap_len(&bad2) == 0);
+
+    assert(hmap_hash_bytes(NULL, 4) == 0);
+    assert(hmap_hash_bytes(NULL, 0) == 0xcbf29ce484222325ULL);
+    assert(hmap_put(NULL, 1, 2) == -3);
+    assert(hmap_get(NULL, 1, &out) == -3);
+    assert(hmap_get(&bad2, 5, NULL) == -3);
+    assert(hmap_remove(NULL, 1) == -3);
+    assert(hmap_contains(NULL, 1) == -3);
+    assert(hmap_len(NULL) == 0);
+    hmap_init(NULL);
+    hmap_clear(NULL);
+
     test_fnv1a_seeded_differential();
     test_seeded_churn_model();
 

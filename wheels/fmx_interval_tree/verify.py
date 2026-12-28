@@ -430,6 +430,36 @@ int main(void) {
     assert(bq.found == 1 && bq.start == 10 && bq.end == 20 && bq.count == 1);
     assert(it_height(&bad) == 1);
 
+    /* Mutating entry points reject corrupted state fail-closed */
+    bad = t;
+    bad.root = 128;
+    assert(it_add(&bad, 0, 5) == -3);
+    assert(it_remove(&bad, 0, 5) == -3);
+    bad = t;
+    bad.left[used_idx] = 128;
+    assert(it_add(&bad, 100, 105) == -3);
+    assert(it_remove(&bad, 10, 20) == -3);
+    bad = t;
+    bad.right[used_idx] = -2;
+    assert(it_add(&bad, 100, 105) == -3);
+    assert(it_remove(&bad, 10, 20) == -3);
+    bad = t;
+    bad.parent[used_idx] = 128;
+    assert(it_remove(&bad, 10, 20) == -3);
+    bad = t;
+    bad.count = 129;
+    assert(it_add(&bad, 100, 105) == -3);
+    assert(it_remove(&bad, 10, 20) == -3);
+
+    /* NULL pointers fail closed under ASan/UBSan */
+    assert(it_add(NULL, 0, 1) == -3);
+    assert(it_remove(NULL, 0, 1) == -3);
+    IntervalResult nr = it_query(NULL, 0, 1);
+    assert(nr.found == 0 && nr.count == 0);
+    assert(it_height(NULL) == 0);
+    assert(it_validate(NULL) != 0);
+    it_init(NULL);
+
     /* 5. Deterministic randomized model equivalence + per-step invariants */
     it_init(&t);
     Model m;

@@ -111,6 +111,38 @@ int main(void) {
     assert(parse_u64_hex(
         (const uint8_t *)"0x0000000000000000FFFFFFFFFFFFFFFFFF", 36, &uval) == -4);
 
+    // 5. NULL pointers and corrupted slices fail closed under ASan/UBSan
+    StrSpan nsp = {0};
+    uint8_t outbuf[8];
+    assert(str_eq(NULL, 4, s1, 4) == 0);
+    assert(str_eq(s1, 4, NULL, 4) == 0);
+    assert(str_starts_with(NULL, 4, p1, 1) == 0);
+    assert(str_starts_with(s1, 4, NULL, 1) == 0);
+    assert(str_ends_with(NULL, 4, e1, 1) == 0);
+    assert(str_ends_with(s1, 4, NULL, 1) == 0);
+    assert(str_find_byte(NULL, 4, '-') == -1);
+    assert(str_find_sub(NULL, 4, m1, 1) == -1);
+    assert(str_find_sub(s1, 4, NULL, 1) == -1);
+    assert(str_trim_ascii(NULL, 4, &nsp) == -5);
+    assert(str_trim_ascii(ws, 4, NULL) == -5);
+    assert(fmt_u64_dec(7ULL, NULL, 4) == -5);
+    assert(fmt_i64_dec(-7, NULL, 4) == -5);
+    assert(fmt_u64_hex(0xabULL, 0, 2, NULL, 4) == -5);
+    assert(parse_u64_dec(NULL, 4, &uval) == -5);
+    assert(parse_u64_dec(s1, 4, NULL) == -5);
+    assert(parse_i64_dec(NULL, 4, &ival) == -5);
+    assert(parse_i64_dec(s1, 4, NULL) == -5);
+    assert(parse_u64_hex(NULL, 4, &uval) == -5);
+    assert(parse_u64_hex(s1, 4, NULL) == -5);
+
+    // NULL+0 empty slices remain well-defined; cap=0 / out_cap<required fail closed.
+    assert(str_eq(NULL, 0, NULL, 0) == 1);
+    assert(str_find_byte(NULL, 0, 'x') == -1);
+    assert(str_find_sub(NULL, 0, NULL, 0) == 0);
+    assert(parse_u64_dec(NULL, 0, &uval) == -2);
+    assert(fmt_u64_dec(0ULL, outbuf, 0) == -1);
+    assert(fmt_u64_hex(0xabULL, 0, 8, outbuf, 4) == -1);
+
     printf("[fmx_str_fmt] PASS: search/trim + dec/hex fmt + INT64_MIN/UINT64_MAX overflow gates");
     return 0;
 }
