@@ -4,6 +4,10 @@ module fmx_dsp_filter;
 // Designed for FPGA/HLS synthesis and bare-metal DSP pipelines:
 // - Zero heap allocation, zero raw(FFI), freestanding C99/C23 compatible.
 // - Explicit saturating arithmetic via @sat_mul / @sat_add / @sat_clamp.
+// - Q31 FIR/biquad accumulate exact wide products (hi/lo split over 2^32),
+//   apply the post-shift and rounding once, then saturate to i32 at the final
+//   output only; opposite-sign terms cancel exactly instead of prematurely
+//   saturating an i64 running sum. Q15 kernels use i64 accumulators.
 // - Static loop trip-count bounds via `loop(max = N)` for HLS pipelining & WCET.
 
 const MAX_FIR_TAPS: usize = 64;
@@ -17,6 +21,9 @@ const Q15_HALF: i64 = 16384;
 const Q31_MIN: i64 = -2147483648;
 const Q31_MAX: i64 = 2147483647;
 const Q31_HALF: i64 = 1073741824;
+
+// Wide-accumulator radix: exact sums are tracked as hi * 2^32 + lo with lo in [0, 2^32).
+const WIDE_BASE: i64 = 4294967296;
 
 const OK: i64 = 0;
 const ERR_INVALID_TAPS: i64 = -1;
@@ -130,6 +137,26 @@ fn q15_round_shift(acc: i64) -> i16 {
 fn q31_round_shift(acc: i64) -> i32 {
     let rounded: i64 = @sat_add.[i64](acc, Q31_HALF);
     return q31_sat_from_i64(rounded >> 31);
+}
+
+// Finalize a wide Q31 accumulator S = hi * 2^32 + lo (lo in [0, 2^32)):
+//   y = sat_i32(((S * 2^shift) + 2^30) >> 31)
+// with shift clamped to MAX_POST_SHIFT. Each partial product is exact and only
+// the final scaled result is saturated to i32.
+@no_recursion
+fn q31_wide_round_shift(hi: i64, lo: i64, shift: u32) -> i32 {
+    var s: u32 = shift;
+    if s > MAX_POST_SHIFT {
+        s = MAX_POST_SHIFT;
+    }
+    let base_lo: i64 = (1 as i64) << (s as i64);
+    let lo_scaled: i64 = @sat_mul.[i64](lo, base_lo);
+    let lo_round: i64 = @sat_add.[i64](lo_scaled, Q31_HALF);
+    let q_lo: i64 = lo_round >> 31;
+    let base_hi: i64 = (1 as i64) << ((s + 1) as i64);
+    let q_hi: i64 = @sat_mul.[i64](hi, base_hi);
+    let q: i64 = @sat_add.[i64](q_hi, q_lo);
+    return q31_sat_from_i64(q);
 }
 
 @no_recursion
@@ -312,7 +339,8 @@ export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 using(Mem) 
     let wr: usize = (st.head as usize) & 63;
     st.delay[wr] = x;
 
-    var acc: i64 = 0;
+    var acc_hi: i64 = 0;
+    var acc_lo: i64 = 0;
     var k: u32 = 0;
     var idx: u32 = wr as u32;
     loop(max = 64) {
@@ -322,13 +350,18 @@ export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 using(Mem) 
         let s: i64 = st.delay[(idx as usize) & 63] as i64;
         let c: i64 = st.coeffs[(k as usize) & 63] as i64;
         let prod: i64 = @sat_mul.[i64](s, c);
-        acc = @sat_add.[i64](acc, prod);
+        let p_hi: i64 = prod >> 32;
+        acc_hi = @sat_add.[i64](acc_hi, p_hi);
+        acc_lo = @sat_add.[i64](acc_lo, prod - @sat_mul.[i64](p_hi, WIDE_BASE));
         idx = (idx + 63) & 63;
         k += 1;
     }
 
     st.head = ((wr as u32) + 1) & 63;
-    return q31_round_shift(acc);
+    let carry: i64 = acc_lo >> 32;
+    let hi_total: i64 = @sat_add.[i64](acc_hi, carry);
+    let lo_total: i64 = acc_lo - @sat_mul.[i64](carry, WIDE_BASE);
+    return q31_wide_round_shift(hi_total, lo_total, 0);
 }
 
 @no_recursion
@@ -478,14 +511,33 @@ export "C" fn dsp_biquad_q31_step(inout st: BiquadQ31State, x: i32) -> i32 using
     if inout_addr.[BiquadQ31State](inout st) == 0 {
         return 0;
     }
-    var acc: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
-    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b1 as i64, st.x1 as i64));
-    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b2 as i64, st.x2 as i64));
-    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a1 as i64, st.y1 as i64));
-    acc = @sat_add.[i64](acc, @sat_mul.[i64](st.a2 as i64, st.y2 as i64));
+    var acc_hi: i64 = 0;
+    var acc_lo: i64 = 0;
+    let p0: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
+    let p0_hi: i64 = p0 >> 32;
+    acc_hi = p0_hi;
+    acc_lo = p0 - @sat_mul.[i64](p0_hi, WIDE_BASE);
+    let p1: i64 = @sat_mul.[i64](st.b1 as i64, st.x1 as i64);
+    let p1_hi: i64 = p1 >> 32;
+    acc_hi = @sat_add.[i64](acc_hi, p1_hi);
+    acc_lo = @sat_add.[i64](acc_lo, p1 - @sat_mul.[i64](p1_hi, WIDE_BASE));
+    let p2: i64 = @sat_mul.[i64](st.b2 as i64, st.x2 as i64);
+    let p2_hi: i64 = p2 >> 32;
+    acc_hi = @sat_add.[i64](acc_hi, p2_hi);
+    acc_lo = @sat_add.[i64](acc_lo, p2 - @sat_mul.[i64](p2_hi, WIDE_BASE));
+    let p3: i64 = @sat_mul.[i64](st.a1 as i64, st.y1 as i64);
+    let p3_hi: i64 = p3 >> 32;
+    acc_hi = @sat_add.[i64](acc_hi, p3_hi);
+    acc_lo = @sat_add.[i64](acc_lo, p3 - @sat_mul.[i64](p3_hi, WIDE_BASE));
+    let p4: i64 = @sat_mul.[i64](st.a2 as i64, st.y2 as i64);
+    let p4_hi: i64 = p4 >> 32;
+    acc_hi = @sat_add.[i64](acc_hi, p4_hi);
+    acc_lo = @sat_add.[i64](acc_lo, p4 - @sat_mul.[i64](p4_hi, WIDE_BASE));
 
-    let scaled: i64 = @sat_mul.[i64](acc, pow2_scale(st.post_shift));
-    let y: i32 = q31_round_shift(scaled);
+    let carry: i64 = acc_lo >> 32;
+    let hi_total: i64 = @sat_add.[i64](acc_hi, carry);
+    let lo_total: i64 = acc_lo - @sat_mul.[i64](carry, WIDE_BASE);
+    let y: i32 = q31_wide_round_shift(hi_total, lo_total, st.post_shift);
 
     st.x2 = st.x1;
     st.x1 = x;

@@ -125,12 +125,14 @@ int main(void) {
     fix_crc(wire, 16);
     assert(can_decode_frame(wire, (size_t)cn).err == CanError_MalformedHeader);
 
-    /* CAN-FD frame sets RTR (RRS must be dominant) */
+    /* CAN-FD frame sets RTR (RRS must be dominant): encoder rejects it, and a
+       hand-patched wire frame must be rejected by the decoder. */
     uint8_t fwire[80];
     int64_t fn = can_encode_frame(
-        0x123U, 0, 1, 1, 0, 0, p8, sizeof(p8), fwire, sizeof(fwire)
+        0x123U, 0, 0, 1, 0, 0, p8, sizeof(p8), fwire, sizeof(fwire)
     );
     assert(fn == 18);
+    fwire[0] |= 0x40U; /* arb word RTR bit */
     fix_crc(fwire, 16);
     assert(can_decode_frame(fwire, (size_t)fn).err == CanError_MalformedHeader);
 
@@ -206,6 +208,27 @@ int main(void) {
     );
     assert(can_encode_frame(0x7FFU, 0, 0, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == 18);
 
+    /* Flag gates: illegal ISO 11898-1 combinations and non-boolean flag values
+       are rejected with CAN_ERR_INVALID_FLAGS (-6) instead of being masked. */
+    assert(can_encode_frame(0x123U, 0, 0, 0, 1, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 0, 0, 0, 1, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 1, 1, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 1, 1, 1, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 2, 0, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 2, 0, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 0, 2, 0, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 0, 1, 0xFF, 0, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 0, 1, 0, 2, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    /* Flags gate runs before id/payload gates; valid flag combinations still encode. */
+    assert(can_encode_frame(0x800U, 0, 0, 0, 0, 2, p8, sizeof(p8), wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 0, 0, 1, 0, NULL, 12, wire, sizeof(wire)) == -6);
+    assert(can_encode_frame(0x123U, 0, 1, 0, 0, 0, p8, 0, wire, sizeof(wire)) == 10);
+    assert(can_decode_frame(wire, 10).err == CanError_Ok);
+    assert(
+        can_encode_frame(0x18DAF110U, 1, 0, 1, 1, 1, p64, sizeof(p64), wire, sizeof(wire)) == 74
+    );
+    assert(can_decode_frame(wire, 74).err == CanError_Ok);
+
     /* Seeded malformed-frame fuzz corpus: decode must always terminate safely,
        and every successful encode must round-trip through decode. */
     uint32_t rng = 0xC0FFEE01U;
@@ -244,15 +267,18 @@ int main(void) {
         int64_t enc = can_encode_frame(
             fid, feff, frtr, ffdf, fbrs, fesi, fzbuf, plen, wire, sizeof(wire)
         );
-        if (enc > 0) {
+        if ((ffdf == 0 && (fbrs != 0 || fesi != 0)) || (ffdf != 0 && frtr != 0)) {
+            assert(enc == -6);
+        } else if (enc > 0) {
             CanFrameHeader rh = can_decode_frame(wire, (size_t)enc);
-            if ((ffdf == 0 && (fbrs != 0 || fesi != 0)) || (ffdf != 0 && frtr != 0)) {
-                assert(rh.err == CanError_MalformedHeader);
-            } else {
-                assert(rh.err == CanError_Ok);
-                assert(rh.id == fid);
-                assert(rh.payload_len == plen);
-            }
+            assert(rh.err == CanError_Ok);
+            assert(rh.id == fid);
+            assert(rh.payload_len == plen);
+            assert(rh.eff == feff && rh.rtr == frtr && rh.fdf == ffdf);
+            assert(rh.brs == fbrs && rh.esi == fesi);
+        } else {
+            /* With valid flags only the id-range or payload-length gates reject. */
+            assert(enc == -1 || enc == -2);
         }
     }
 
@@ -267,6 +293,7 @@ int main(void) {
         assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, 8, NULL, 0) == -4);
         assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, 8, wire, 0) == -4);
         assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, NULL, 8, NULL, 0) == -4);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 1, 0, NULL, 8, NULL, 0) == -6);
         assert(can_decode_frame(NULL, 0).err == CanError_BufferTooSmall);
         assert(can_decode_frame(NULL, 10).err == CanError_MalformedHeader);
         assert(can_decode_frame(NULL, 80).err == CanError_MalformedHeader);

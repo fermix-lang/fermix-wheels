@@ -3,12 +3,27 @@ module fmx_cli_args;
 // Pure-Fermix zero-alloc freestanding command-line byte-stream tokenizer.
 // Supports --key=value, --flag, -k, -- terminator, and single/double-quoted tokens.
 // Zero raw(FFI), zero extern "C", zero heap allocation.
+//
+// Option contract and error codes (i64):
+//   --                     -> CLI_TOK_TERMINATOR; every later token (including
+//                             "---" and "--foo") is parsed as POSITIONAL.
+//   --key / --key=value    -> CLI_TOK_LONG_FLAG / CLI_TOK_LONG_OPT.
+//   --- / ---*             -> rejected with CLI_ERR_INVALID_OPTION (-4) before
+//                             the "--" terminator (never masked into a "--" option
+//                             keyed "-").
+//   -1 CLI_ERR_UNCLOSED_QUOTE : unterminated single/double-quoted token.
+//   -2 CLI_ERR_EMPTY_KEY      : "--" followed immediately by '=' (empty key).
+//   -3 CLI_ERR_TRAILING_JUNK  : non-whitespace byte after a closing quote.
+//   -4 CLI_ERR_INVALID_OPTION : "---" / "---*" invalid long-option prefix.
+//   On any negative return, p.pos / p.after_terminator and out_tok are left
+//   unchanged by that call (out_tok is zeroed at entry).
 
 const CLI_EOF: i64 = 0;
 const CLI_OK: i64 = 1;
 const CLI_ERR_UNCLOSED_QUOTE: i64 = -1;
 const CLI_ERR_EMPTY_KEY: i64 = -2;
 const CLI_ERR_TRAILING_JUNK: i64 = -3;
+const CLI_ERR_INVALID_OPTION: i64 = -4;
 
 const CLI_TOK_EOF: u32 = 0;
 const CLI_TOK_LONG_FLAG: u32 = 1;
@@ -138,6 +153,10 @@ export "C" fn cli_next_token(src: [u8], inout p: CliParser, inout out_tok: CliTo
             p.after_terminator = 1;
             p.pos = (start + 2) as u64;
             return CLI_OK;
+        }
+        // Reject "---" / "---*" as an invalid long-option prefix.
+        if src[start + 2] == 45 {
+            return CLI_ERR_INVALID_OPTION;
         }
         // Scan key until '=' or whitespace
         let key_s: usize = start + 2;

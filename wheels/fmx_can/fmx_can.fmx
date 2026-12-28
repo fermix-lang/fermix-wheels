@@ -3,6 +3,22 @@ module fmx_can;
 // Pure-Fermix zero-alloc freestanding C89/C99/C23 ISO 11898-1 CAN 2.0A/B & CAN-FD
 // frame codec, DLC length mapper, bitfield arbitration header pack/unpack, and CRC-15.
 // Zero raw(FFI), zero extern "C", zero heap allocation, @no_recursion static stack budget.
+//
+// Error-code contract:
+//   can_encode_frame returns the wire length (> 0) on success, or:
+//     -1 CAN_ERR_INVALID_ID         : id out of range for eff (0: 11-bit, 1: 29-bit)
+//     -2 CAN_ERR_PAYLOAD_TOO_LONG   : payload.len exceeds classic (8) / FD (64) limit
+//     -3 CAN_ERR_INVALID_DLC        : payload.len has no valid DLC encoding
+//     -4 CAN_ERR_BUFFER_TOO_SMALL   : out_buf.len < 10 + payload.len
+//     -5 CAN_ERR_INVALID            : NULL payload/out_buf pointer
+//     -6 CAN_ERR_INVALID_FLAGS      : eff/rtr/fdf/brs/esi not in {0,1}, or an
+//                                     illegal ISO 11898-1 combination (BRS/ESI
+//                                     require FDF=1; RTR is illegal when FDF=1)
+//   Validation order is flags -> id -> payload length -> DLC -> out_buf capacity
+//   -> pointers, so the first failing gate determines the reported code.
+//   can_decode_frame reports the CanError enum:
+//     Ok, InvalidId, InvalidDlc, BufferTooSmall, PayloadTooLong, CrcMismatch,
+//     MalformedHeader (reserved bytes/bits and illegal ISO flag combinations).
 
 pub enum CanError {
     Ok,
@@ -14,7 +30,30 @@ pub enum CanError {
     MalformedHeader,
 }
 
+const CAN_ERR_INVALID_ID: i64 = -1;
+const CAN_ERR_PAYLOAD_TOO_LONG: i64 = -2;
+const CAN_ERR_INVALID_DLC: i64 = -3;
+const CAN_ERR_BUFFER_TOO_SMALL: i64 = -4;
 const CAN_ERR_INVALID: i64 = -5;
+const CAN_ERR_INVALID_FLAGS: i64 = -6;
+
+@no_recursion
+fn is_bool_flag(v: u8) -> bool => v == 0 || v == 1;
+
+@no_recursion
+fn flags_iso_valid(eff: u8, rtr: u8, fdf: u8, brs: u8, esi: u8) -> bool {
+    if !is_bool_flag(eff) || !is_bool_flag(rtr) || !is_bool_flag(fdf)
+        || !is_bool_flag(brs) || !is_bool_flag(esi) {
+        return false;
+    }
+    if fdf == 0 && (brs != 0 || esi != 0) {
+        return false;
+    }
+    if fdf != 0 && rtr != 0 {
+        return false;
+    }
+    return true;
+}
 
 @no_recursion
 fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
@@ -151,23 +190,26 @@ export "C" fn can_encode_frame(
     payload: [u8],
     inout out_buf: [u8],
 ) -> i64 using(Mem) {
+    if !flags_iso_valid(eff, rtr, fdf, brs, esi) {
+        return CAN_ERR_INVALID_FLAGS;
+    }
     if eff == 0 && id > 0x7FF {
-        return -1;
+        return CAN_ERR_INVALID_ID;
     }
     if eff != 0 && id > 0x1FFFFFFF {
-        return -1;
+        return CAN_ERR_INVALID_ID;
     }
     let max_len: usize = if fdf != 0 { 64 } else { 8 };
     if payload.len > max_len {
-        return -2;
+        return CAN_ERR_PAYLOAD_TOO_LONG;
     }
     let dlc: u8 = can_len_to_dlc(payload.len as u8, fdf);
     if dlc == 0xFF {
-        return -3;
+        return CAN_ERR_INVALID_DLC;
     }
     let wire_len: usize = 8 + payload.len + 2;
     if out_buf.len < wire_len {
-        return -4;
+        return CAN_ERR_BUFFER_TOO_SMALL;
     }
     if payload.len > 0 && slice_addr_u8(payload) == 0 {
         return CAN_ERR_INVALID;
