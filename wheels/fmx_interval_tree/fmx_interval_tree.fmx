@@ -628,6 +628,9 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
     if qs >= qe {
         return res;
     }
+    if it_validate(inout t) != 0 {
+        return res;
+    }
     if t.root < 0 || t.root >= (IT_CAP as i32) {
         return res;
     }
@@ -667,6 +670,9 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
 @no_recursion
 export "C" fn it_height(inout t: IntervalTree) -> u32 using(Mem) {
     if inout_addr.[IntervalTree](inout t) == 0 {
+        return 0;
+    }
+    if it_validate(inout t) != 0 {
         return 0;
     }
     if t.root < 0 || t.root >= (IT_CAP as i32) {
