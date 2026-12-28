@@ -10,6 +10,12 @@ const MAX_LIMBS: i64 = 128;
 const MAX_BITS: u64 = 8192;
 const DEC_CAP: usize = 2500;
 const MASK32: u64 = 4294967295;
+// Unified C-ABI error sentinel for i64-returning comparison/boolean/bit-length
+// exports (big_cmp, big_beq, big_ble, big_is_zero, big_bit_len) when either
+// BigUint input has a corrupt len (`len < 0 || len > MAX_LIMBS`). It never
+// collides with a valid result (cmp in {-1, 0, 1}, predicates in {0, 1},
+// bit_len >= 0). Error-returning exports return BigUintErr.CapacityExceeded.
+const ABI_INVALID_ARG: i64 = -2;
 
 pub enum BigUintErr {
     Ok,
@@ -388,8 +394,9 @@ export "C" fn big_cmp(a: BigUint, b: BigUint) -> i64 {
     let av: BigUint = load_big(a, inout oka);
     var okb: bool = false;
     let bv: BigUint = load_big(b, inout okb);
+    // Corrupt input len returns ABI_INVALID_ARG (-2), distinct from -1/0/1.
     if !oka || !okb {
-        return 0;
+        return ABI_INVALID_ARG;
     }
     return cmp_values(av, bv);
 }
@@ -400,8 +407,9 @@ export "C" fn big_beq(a: BigUint, b: BigUint) -> i64 {
     let av: BigUint = load_big(a, inout oka);
     var okb: bool = false;
     let bv: BigUint = load_big(b, inout okb);
+    // Corrupt input len returns ABI_INVALID_ARG (-2), distinct from 0/1.
     if !oka || !okb {
-        return 0;
+        return ABI_INVALID_ARG;
     }
     if cmp_values(av, bv) == 0 {
         return 1;
@@ -415,8 +423,9 @@ export "C" fn big_ble(a: BigUint, b: BigUint) -> i64 {
     let av: BigUint = load_big(a, inout oka);
     var okb: bool = false;
     let bv: BigUint = load_big(b, inout okb);
+    // Corrupt input len returns ABI_INVALID_ARG (-2), distinct from 0/1.
     if !oka || !okb {
-        return 0;
+        return ABI_INVALID_ARG;
     }
     if cmp_values(av, bv) <= 0 {
         return 1;
@@ -428,8 +437,9 @@ export "C" fn big_ble(a: BigUint, b: BigUint) -> i64 {
 export "C" fn big_is_zero(a: BigUint) -> i64 {
     var ok: bool = false;
     let av: BigUint = load_big(a, inout ok);
+    // Corrupt input len returns ABI_INVALID_ARG (-2), distinct from 0/1.
     if !ok {
-        return 0;
+        return ABI_INVALID_ARG;
     }
     if av.len == 0 {
         return 1;
@@ -441,8 +451,9 @@ export "C" fn big_is_zero(a: BigUint) -> i64 {
 export "C" fn big_bit_len(a: BigUint) -> i64 {
     var ok: bool = false;
     let av: BigUint = load_big(a, inout ok);
+    // Corrupt input len returns ABI_INVALID_ARG (-2), distinct from >= 0.
     if !ok {
-        return 0;
+        return ABI_INVALID_ARG;
     }
     return bit_len_value(av);
 }
