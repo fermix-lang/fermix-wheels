@@ -7,6 +7,34 @@ module fmx_pid_fixed;
 // - Derivative-on-measurement (immune to derivative kick on setpoint steps).
 // - Bump-less MANUAL <-> AUTO mode switching.
 // - Bounded batch control loop via `loop(max = 1024)`.
+//
+// Validation contract (fail-closed, state untouched on rejection):
+//   pid_q16_step returns 0 and leaves every state field unchanged when:
+//     * st is NULL
+//     * st.dt <= 0
+//     * st.out_min > st.out_max
+//     * st.mode is not PID_MODE_MANUAL (0) or PID_MODE_AUTO (1)
+//   pid_q16_step_batch rejects before touching state with:
+//     ERR_INVALID_DT (-1), ERR_INVALID_LIMITS (-2), ERR_INVALID_MODE (-3),
+//     ERR_LEN_MISMATCH (-4), ERR_BATCH_TOO_LARGE (-5), ERR_INVALID_PTR (-6).
+//
+// AUTO-mode intermediate saturation contract (every operation saturates to i32
+// immediately; saturation is per-operation, never deferred):
+//   pid_q16_mul_sat(a, b) = clamp32((sat_mul64(a, b) + 32768) >> 16)
+//   q16_div_sat(n, d)     = clamp32(sat_mul64(n, 65536) / d)  (d > 0 in step)
+//   1. err     = sat_sub(setpoint, meas)
+//   2. p_term  = pid_q16_mul_sat(kp, err)
+//   3. d_term  = 0 when initialized == 0, else
+//                sat_sub(0, pid_q16_mul_sat(kd, q16_div_sat(sat_sub(meas, prev_meas), dt)))
+//   4. ki_err  = pid_q16_mul_sat(ki, err)
+//   5. i_delta = pid_q16_mul_sat(ki_err, dt)
+//   6. pd      = sat_add(p_term, d_term)
+//   7. pre_u   = sat_add(pd, integrator)
+//   8. anti-windup: freeze integration when (pre_u >= out_max && i_delta > 0)
+//                or (pre_u <= out_min && i_delta < 0); otherwise
+//                integrator = clamp(sat_add(integrator, i_delta), out_min, out_max)
+//   9. u       = clamp(sat_add(pd, integrator), out_min, out_max)
+//  10. commit prev_meas = meas, last_out = u, initialized = 1; return u.
 
 const Q16_ONE: i64 = 65536;
 const Q16_HALF: i64 = 32768;
@@ -208,6 +236,9 @@ export "C" fn pid_q16_set_mode(
     return OK;
 }
 
+// Fail-closed step: returns 0 and leaves st untouched if st is NULL, dt <= 0,
+// out_min > out_max or mode is invalid. AUTO-mode output follows the explicit
+// per-operation saturating order documented at the top of this module.
 @no_recursion
 export "C" fn pid_q16_step(
     inout st: PidQ16State,

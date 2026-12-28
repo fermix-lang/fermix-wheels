@@ -493,6 +493,77 @@ int main(void) {
         assert(co[0] > 0 && co[1] > co[0]);
     }
 
+    // 13. Explicit step contracts: invalid dt/limits fail closed, and AUTO-mode
+    //     saturation/anti-windup boundaries are deterministic and locked.
+    {
+        // Negative dt fails closed on both step (0) and batch (-1) without mutation
+        PidQ16State neg_dt;
+        assert(pid_q16_init(&neg_dt, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(&neg_dt, Q16(2.0), 0, 0) != 0);
+        neg_dt.dt = -1;
+        PidQ16State neg_before = neg_dt;
+        assert(pid_q16_step(&neg_dt, Q16(2.0), 0, 0) == 0);
+        int32_t ns[2] = {Q16(1.0), Q16(1.0)};
+        int32_t nm[2] = {0, 0};
+        int32_t no[2] = {0, 0};
+        assert(pid_q16_step_batch(&neg_dt, ns, 2, nm, 2, no, 2) == -1);
+        assert_pid_equal(&neg_dt, &neg_before);
+
+        // err/p_term saturate to i32 per-operation, then clamp to out_max
+        PidQ16State satp;
+        assert(pid_q16_init(&satp, Q16(1.0), 0, 0, Q16(1.0),
+                            INT32_MIN, INT32_MAX) == 0);
+        assert(pid_q16_step(&satp, INT32_MAX, INT32_MIN, 0) == INT32_MAX);
+        assert(satp.last_out == INT32_MAX && satp.integrator == 0);
+        assert(satp.prev_meas == INT32_MIN && satp.initialized == 1);
+
+        // derivative rate/kd_rate saturate to INT32_MIN, negated to INT32_MAX
+        PidQ16State satd;
+        assert(pid_q16_init(&satd, 0, 0, INT32_MAX, 1,
+                            INT32_MIN, INT32_MAX) == 0);
+        satd.prev_meas = INT32_MIN;
+        satd.initialized = 1;
+        assert(pid_q16_step(&satd, 0, INT32_MAX, 0) == -INT32_MAX);
+        assert(satd.prev_meas == INT32_MAX && satd.last_out == -INT32_MAX);
+        assert(satd.initialized == 1 && satd.integrator == 0);
+
+        // Exact anti-windup boundary: pre_u == out_max with i_delta > 0 freezes I
+        PidQ16State aw_hi;
+        assert(pid_q16_init(&aw_hi, Q16(1.0), Q16(1.0), 0, Q16(1.0),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(&aw_hi, Q16(10.0), 0, 0) == Q16(10.0));
+        assert(aw_hi.integrator == 0 && aw_hi.last_out == Q16(10.0));
+        // pre_u == out_min with i_delta < 0 freezes I symmetrically
+        PidQ16State aw_lo;
+        assert(pid_q16_init(&aw_lo, Q16(1.0), Q16(1.0), 0, Q16(1.0),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(&aw_lo, Q16(-10.0), 0, 0) == Q16(-10.0));
+        assert(aw_lo.integrator == 0 && aw_lo.last_out == Q16(-10.0));
+        // Boundary with opposite-sign i_delta still integrates (unwinds windup)
+        PidQ16State aw_unwind;
+        assert(pid_q16_init(&aw_unwind, 0, Q16(1.0), 0, Q16(1.0),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        aw_unwind.integrator = Q16(10.0);
+        aw_unwind.prev_meas = 0;
+        aw_unwind.initialized = 1;
+        assert(pid_q16_step(&aw_unwind, 0, Q16(1.0), 0) == Q16(9.0));
+        assert(aw_unwind.integrator == Q16(9.0) && aw_unwind.last_out == Q16(9.0));
+
+        // Saturation is per-operation: pd = sat_add(p_term, d_term) saturates
+        // before pre_u = sat_add(pd, integrator), so INT32_MAX + INT32_MAX then
+        // + (-INT32_MAX) yields 0 rather than INT32_MAX.
+        PidQ16State perop;
+        assert(pid_q16_init(&perop, INT32_MAX, 0, INT32_MAX, Q16(1.0),
+                            INT32_MIN, INT32_MAX) == 0);
+        perop.integrator = -INT32_MAX;
+        perop.prev_meas = INT32_MAX;
+        perop.initialized = 1;
+        assert(pid_q16_step(&perop, Q16(2.0), -1, 0) == 0);
+        assert(perop.last_out == 0 && perop.integrator == -INT32_MAX);
+        assert(perop.prev_meas == -1);
+    }
+
     printf(
         "[fmx_pid_fixed] PASS: Q16.16 saturating PID (anti-windup, derivative-on-measurement, "
         "bumpless switch & closed-loop convergence)"

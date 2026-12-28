@@ -69,6 +69,23 @@ static int32_t ref_q31_round_shift(int64_t acc) {
     return ref_clamp32(ref_sat_add64(acc, 1073741824) >> 31);
 }
 
+/* Exact wide Q31 step: single rounding and single final saturation. */
+static int32_t ref_wide_q31_round_shift(__int128 acc, uint32_t shift) {
+    if (shift > 8) {
+        shift = 8;
+    }
+    __int128 scaled = acc * (((__int128)1) << shift);
+    __int128 rounded = scaled + (__int128)1073741824;
+    __int128 q = rounded >> 31;
+    if (q > (__int128)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (q < (__int128)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)q;
+}
+
 static int16_t ref_q15_add(int16_t a, int16_t b) {
     return ref_clamp16((int64_t)a + (int64_t)b);
 }
@@ -341,16 +358,14 @@ int main(void) {
             for (int i = 0; i < 32; ++i) {
                 size_t wr = head & 63U;
                 delay[wr] = in[i];
-                int64_t acc = 0;
+                __int128 acc = 0;
                 size_t idx = wr;
                 for (size_t k = 0; k < taps; ++k) {
-                    acc = ref_sat_add64(
-                        acc,
-                        ref_sat_mul64((int64_t)delay[idx & 63U], (int64_t)coeffs[k]));
+                    acc += (__int128)delay[idx & 63U] * (__int128)coeffs[k];
                     idx = (idx + 63U) & 63U;
                 }
                 head = (wr + 1U) & 63U;
-                int32_t want = ref_q31_round_shift(acc);
+                int32_t want = ref_wide_q31_round_shift(acc, 0);
                 assert(out[i] == want);
                 assert(dsp_fir_q31_step(&st_step, in[i]) == want);
             }
@@ -413,13 +428,12 @@ int main(void) {
             }
             assert(dsp_biquad_q31_block(&st, in, 32, out, 32) == 32);
             for (int i = 0; i < 32; ++i) {
-                int64_t acc = ref_sat_mul64((int64_t)b0, (int64_t)in[i]);
-                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b1, (int64_t)x1));
-                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)b2, (int64_t)x2));
-                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a1, (int64_t)y1));
-                acc = ref_sat_add64(acc, ref_sat_mul64((int64_t)a2, (int64_t)y2));
-                int64_t scaled = ref_sat_mul64(acc, ref_pow2_scale(shift));
-                int32_t y = ref_q31_round_shift(scaled);
+                __int128 acc = (__int128)b0 * (__int128)in[i];
+                acc += (__int128)b1 * (__int128)x1;
+                acc += (__int128)b2 * (__int128)x2;
+                acc += (__int128)a1 * (__int128)y1;
+                acc += (__int128)a2 * (__int128)y2;
+                int32_t y = ref_wide_q31_round_shift(acc, shift);
                 x2 = x1;
                 x1 = in[i];
                 y2 = y1;
@@ -486,6 +500,47 @@ int main(void) {
         assert(dsp_biquad_q31_block(&b31, NULL, 2, y31, 2) == -5);
         assert(dsp_biquad_q31_block(&b31, x31, 2, NULL, 2) == -5);
         assert(dsp_biquad_q31_block(&b31, NULL, 0, NULL, 0) == 0);
+    }
+
+    // 13. Q31 wide accumulation: opposite-sign terms cancel exactly and only the
+    //     final scaled result saturates to i32.
+    {
+        // Biquad: 3 * (+2^62) + 2 * -(2^62 - 2^31) = 2^62 + 2^32 -> saturates to INT32_MAX.
+        BiquadQ31State bq = {0};
+        assert(dsp_biquad_q31_init(&bq, INT32_MIN, INT32_MIN, INT32_MIN,
+                                   INT32_MIN, INT32_MIN, 0) == 0);
+        bq.x1 = INT32_MIN;
+        bq.x2 = INT32_MIN;
+        bq.y1 = INT32_MAX;
+        bq.y2 = INT32_MAX;
+        assert(dsp_biquad_q31_step(&bq, INT32_MIN) == INT32_MAX);
+        assert(bq.y1 == INT32_MAX && bq.x1 == INT32_MIN && bq.x2 == INT32_MIN);
+
+        // Same cancellation with post_shift=8 saturates once at the end.
+        BiquadQ31State bqs = {0};
+        assert(dsp_biquad_q31_init(&bqs, INT32_MIN, INT32_MIN, INT32_MIN,
+                                   INT32_MIN, INT32_MIN, 8) == 0);
+        bqs.x1 = INT32_MIN;
+        bqs.x2 = INT32_MIN;
+        bqs.y1 = INT32_MAX;
+        bqs.y2 = INT32_MAX;
+        assert(dsp_biquad_q31_step(&bqs, INT32_MIN) == INT32_MAX);
+
+        // FIR: 4 * (+2^62) + 4 * -(2^62 - 2^31) = 2^33 -> y = 4 (no mid-sum saturation).
+        int32_t coeffs8[8] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN,
+                              INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
+        FirQ31State fir = {0};
+        assert(dsp_fir_q31_init(&fir, coeffs8, 8) == 0);
+        fir.head = 0;
+        fir.delay[63] = INT32_MIN;
+        fir.delay[62] = INT32_MIN;
+        fir.delay[61] = INT32_MIN;
+        fir.delay[60] = INT32_MAX;
+        fir.delay[59] = INT32_MAX;
+        fir.delay[58] = INT32_MAX;
+        fir.delay[57] = INT32_MAX;
+        assert(dsp_fir_q31_step(&fir, INT32_MIN) == 4);
+        assert(fir.head == 1);
     }
 
     printf(

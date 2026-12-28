@@ -88,8 +88,8 @@ int main(void) {
     assert(cli_count_tokens((const uint8_t *)"'a'b", 4, &bad_cnt) == -3);
     assert(cli_count_tokens((const uint8_t *)"--=", 3, &bad_cnt) == -2);
     uint32_t dash_cnt = 0;
-    assert(cli_count_tokens((const uint8_t *)"---", 3, &dash_cnt) == 0);
-    assert(dash_cnt == 1);
+    assert(cli_count_tokens((const uint8_t *)"---", 3, &dash_cnt) == -4);
+    assert(dash_cnt == 0);
 
     // 3. Empty input and whitespace-only input
     uint32_t empty_cnt = 99;
@@ -156,11 +156,11 @@ int main(void) {
     assert(memcmp(esrc + t.key_start, "quoted after term", 17) == 0);
     assert(cli_next_token(esrc, elen, &p, &t) == 0);
 
-    const char *bundled = "-abc -x - ---";
+    const char *bundled = "-abc -x -";
     const uint8_t *bsrc = (const uint8_t *)bundled;
     size_t blen = strlen(bundled);
     assert(cli_count_tokens(bsrc, blen, &empty_cnt) == 0);
-    assert(empty_cnt == 4);
+    assert(empty_cnt == 3);
     assert(cli_parser_init(&p) == 0);
     assert(cli_next_token(bsrc, blen, &p, &t) == 1);
     assert(t.kind == 3 && t.key_len == 3 && memcmp(bsrc + t.key_start, "abc", 3) == 0);
@@ -168,9 +168,54 @@ int main(void) {
     assert(t.kind == 3 && t.key_len == 1 && bsrc[t.key_start] == 'x');
     assert(cli_next_token(bsrc, blen, &p, &t) == 1);
     assert(t.kind == 4 && t.key_len == 1 && bsrc[t.key_start] == '-');
-    assert(cli_next_token(bsrc, blen, &p, &t) == 1);
-    assert(t.kind == 1 && t.key_len == 1 && bsrc[t.key_start] == '-');
     assert(cli_next_token(bsrc, blen, &p, &t) == 0);
+
+    // 6. "---" / "---*" contract: rejected with -4 before "--", positional after it
+    {
+        const char *tri = "---";
+        const char *tri_foo = "---foo";
+        const char *tri_eq = "---=val";
+        const char *tri_mid = "--ok --- --z";
+        uint32_t scnt = 77;
+        assert(cli_count_tokens((const uint8_t *)tri, strlen(tri), &scnt) == -4);
+        assert(scnt == 77);
+        assert(cli_count_tokens((const uint8_t *)tri_foo, strlen(tri_foo), &scnt) == -4);
+        assert(scnt == 77);
+        assert(cli_count_tokens((const uint8_t *)tri_eq, strlen(tri_eq), &scnt) == -4);
+        assert(scnt == 77);
+        assert(cli_count_tokens((const uint8_t *)tri_mid, strlen(tri_mid), &scnt) == -4);
+        assert(scnt == 77);
+
+        // Rejection does not advance parser state or populate out_tok
+        const char *bad = "--- --ok";
+        const uint8_t *bads = (const uint8_t *)bad;
+        size_t badn = strlen(bad);
+        assert(cli_parser_init(&p) == 0);
+        assert(cli_next_token(bads, badn, &p, &t) == -4);
+        assert(p.pos == 0 && p.after_terminator == 0);
+        assert(t.kind == 0 && t.quoted == 0 && t.key_len == 0 && t.val_len == 0);
+        assert(cli_next_token(bads, badn, &p, &t) == -4);
+        assert(p.pos == 0);
+
+        // After "--", "---" and "---x" are ordinary positional arguments
+        const char *post3 = "-- --- ---x";
+        const uint8_t *p3s = (const uint8_t *)post3;
+        size_t p3n = strlen(post3);
+        assert(cli_count_tokens(p3s, p3n, &scnt) == 0);
+        assert(scnt == 3);
+        assert(cli_parser_init(&p) == 0);
+        assert(cli_next_token(p3s, p3n, &p, &t) == 1);
+        assert(t.kind == 5 && t.key_len == 2);
+        assert(cli_next_token(p3s, p3n, &p, &t) == 1);
+        assert(t.kind == 4 && t.key_len == 3 && memcmp(p3s + t.key_start, "---", 3) == 0);
+        assert(cli_next_token(p3s, p3n, &p, &t) == 1);
+        assert(t.kind == 4 && t.key_len == 4 && memcmp(p3s + t.key_start, "---x", 4) == 0);
+        assert(cli_next_token(p3s, p3n, &p, &t) == 0);
+
+        // Terminator and regular long options remain unaffected
+        assert(cli_count_tokens((const uint8_t *)"-- --", 5, &scnt) == 0 && scnt == 2);
+        assert(cli_count_tokens((const uint8_t *)"--a=1", 5, &scnt) == 0 && scnt == 1);
+    }
 
     printf("[fmx_cli_args] PASS: flags/options/quoted/-- terminator + adversarial rejections");
     return 0;
