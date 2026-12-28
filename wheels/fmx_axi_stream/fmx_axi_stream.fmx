@@ -62,8 +62,21 @@ pub frozen struct AxisSkidBuf {
 const BEAT_FLAGS_OFF: usize = @offset_of(AxisBeat64, flags);
 
 @no_recursion
-fn slice_addr[T](xs: [T]) -> usize using(Mem) {
-    let p: *T = xs;
+fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
+    let p: *u8 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn slice_addr_beat(xs: [AxisBeat64]) -> usize using(Mem) {
+    let p: *AxisBeat64 = xs;
     var addr: usize = 0;
     raw(Mem) {
         addr = @ptr_to_int(p);
@@ -194,10 +207,10 @@ export "C" fn axis_pack_frame(
     if beats.len < needed_beats {
         return ERR_BUF_TOO_SMALL;
     }
-    if payload.len > 0 && slice_addr.[u8](payload) == 0 {
+    if payload.len > 0 && slice_addr_u8(payload) == 0 {
         return ERR_INVALID_PTR;
     }
-    if beats.len > 0 && slice_addr.[AxisBeat64](beats) == 0 {
+    if beats.len > 0 && slice_addr_beat(beats) == 0 {
         return ERR_INVALID_PTR;
     }
     if inout_addr.[AxisFrameHeader](inout hdr) == 0 {
@@ -264,10 +277,10 @@ export "C" fn axis_unpack_frame(
     if beats.len > AXIS_MAX_BEATS {
         return ERR_FRAME_TOO_LARGE;
     }
-    if slice_addr.[AxisBeat64](beats) == 0 {
+    if slice_addr_beat(beats) == 0 {
         return ERR_INVALID_PTR;
     }
-    if out_buf.len > 0 && slice_addr.[u8](out_buf) == 0 {
+    if out_buf.len > 0 && slice_addr_u8(out_buf) == 0 {
         return ERR_INVALID_PTR;
     }
     if inout_addr.[u64](inout out_len) == 0 {
@@ -417,7 +430,7 @@ export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisB
     if q.count > AXIS_FIFO_CAP {
         return ERR_FRAME_TOO_LARGE;
     }
-    if out_beats.len > 0 && slice_addr.[AxisBeat64](out_beats) == 0 {
+    if out_beats.len > 0 && slice_addr_beat(out_beats) == 0 {
         return ERR_INVALID_PTR;
     }
 

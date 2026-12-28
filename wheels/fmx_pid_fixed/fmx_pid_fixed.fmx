@@ -26,8 +26,8 @@ const ERR_BATCH_TOO_LARGE: i64 = -5;
 const ERR_INVALID_PTR: i64 = -6;
 
 @no_recursion
-fn slice_addr[T](xs: [T]) -> usize using(Mem) {
-    let p: *T = xs;
+fn slice_addr_i32(xs: [i32]) -> usize using(Mem) {
+    let p: *i32 = xs;
     var addr: usize = 0;
     raw(Mem) {
         addr = @ptr_to_int(p);
@@ -291,13 +291,13 @@ export "C" fn pid_q16_step_batch(
     if inout_addr.[PidQ16State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if setpoints.len > 0 && slice_addr.[i32](setpoints) == 0 {
+    if setpoints.len > 0 && slice_addr_i32(setpoints) == 0 {
         return ERR_INVALID_PTR;
     }
-    if meas.len > 0 && slice_addr.[i32](meas) == 0 {
+    if meas.len > 0 && slice_addr_i32(meas) == 0 {
         return ERR_INVALID_PTR;
     }
-    if outs.len > 0 && slice_addr.[i32](outs) == 0 {
+    if outs.len > 0 && slice_addr_i32(outs) == 0 {
         return ERR_INVALID_PTR;
     }
     if st.dt <= 0 {

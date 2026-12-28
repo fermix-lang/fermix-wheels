@@ -26,8 +26,21 @@ const ERR_BLOCK_TOO_LARGE: i64 = -4;
 const ERR_INVALID_PTR: i64 = -5;
 
 @no_recursion
-fn slice_addr[T](xs: [T]) -> usize using(Mem) {
-    let p: *T = xs;
+fn slice_addr_i16(xs: [i16]) -> usize using(Mem) {
+    let p: *i16 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn slice_addr_i32(xs: [i32]) -> usize using(Mem) {
+    let p: *i32 = xs;
     var addr: usize = 0;
     raw(Mem) {
         addr = @ptr_to_int(p);
@@ -145,7 +158,7 @@ export "C" fn dsp_fir_q15_init(inout st: FirQ15State, coeffs: [i16]) -> i64 usin
     if inout_addr.[FirQ15State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if slice_addr.[i16](coeffs) == 0 {
+    if slice_addr_i16(coeffs) == 0 {
         return ERR_INVALID_PTR;
     }
     st = FirQ15State.{
@@ -223,10 +236,10 @@ export "C" fn dsp_fir_q15_block(inout st: FirQ15State, input: [i16], inout outpu
     if inout_addr.[FirQ15State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if input.len > 0 && slice_addr.[i16](input) == 0 {
+    if input.len > 0 && slice_addr_i16(input) == 0 {
         return ERR_INVALID_PTR;
     }
-    if output.len > 0 && slice_addr.[i16](output) == 0 {
+    if output.len > 0 && slice_addr_i16(output) == 0 {
         return ERR_INVALID_PTR;
     }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
@@ -251,7 +264,7 @@ export "C" fn dsp_fir_q31_init(inout st: FirQ31State, coeffs: [i32]) -> i64 usin
     if inout_addr.[FirQ31State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if slice_addr.[i32](coeffs) == 0 {
+    if slice_addr_i32(coeffs) == 0 {
         return ERR_INVALID_PTR;
     }
     st = FirQ31State.{
@@ -329,10 +342,10 @@ export "C" fn dsp_fir_q31_block(inout st: FirQ31State, input: [i32], inout outpu
     if inout_addr.[FirQ31State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if input.len > 0 && slice_addr.[i32](input) == 0 {
+    if input.len > 0 && slice_addr_i32(input) == 0 {
         return ERR_INVALID_PTR;
     }
-    if output.len > 0 && slice_addr.[i32](output) == 0 {
+    if output.len > 0 && slice_addr_i32(output) == 0 {
         return ERR_INVALID_PTR;
     }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
@@ -412,10 +425,10 @@ export "C" fn dsp_biquad_q15_block(inout st: BiquadQ15State, input: [i16], inout
     if inout_addr.[BiquadQ15State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if input.len > 0 && slice_addr.[i16](input) == 0 {
+    if input.len > 0 && slice_addr_i16(input) == 0 {
         return ERR_INVALID_PTR;
     }
-    if output.len > 0 && slice_addr.[i16](output) == 0 {
+    if output.len > 0 && slice_addr_i16(output) == 0 {
         return ERR_INVALID_PTR;
     }
     var n: usize = 0;
@@ -492,10 +505,10 @@ export "C" fn dsp_biquad_q31_block(inout st: BiquadQ31State, input: [i32], inout
     if inout_addr.[BiquadQ31State](inout st) == 0 {
         return ERR_INVALID_PTR;
     }
-    if input.len > 0 && slice_addr.[i32](input) == 0 {
+    if input.len > 0 && slice_addr_i32(input) == 0 {
         return ERR_INVALID_PTR;
     }
-    if output.len > 0 && slice_addr.[i32](output) == 0 {
+    if output.len > 0 && slice_addr_i32(output) == 0 {
         return ERR_INVALID_PTR;
     }
     var n: usize = 0;

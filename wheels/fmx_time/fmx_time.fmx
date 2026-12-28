@@ -12,8 +12,8 @@ const TIME_ERR_SYNTAX: i64 = -3;
 const TIME_ERR_INVALID: i64 = -4;
 
 @no_recursion
-fn slice_addr[T](xs: [T]) -> usize using(Mem) {
-    let p: *T = xs;
+fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
+    let p: *u8 = xs;
     var addr: usize = 0;
     raw(Mem) {
         addr = @ptr_to_int(p);
@@ -182,7 +182,7 @@ export "C" fn time_format_rfc3339(epoch_secs: i64, inout dst: [u8]) -> i64 using
     if dst.len < 20 {
         return TIME_ERR_BUF_SMALL;
     }
-    if slice_addr.[u8](dst) == 0 {
+    if slice_addr_u8(dst) == 0 {
         return TIME_ERR_INVALID;
     }
     var dt: DateTimeUtc = DateTimeUtc.{
@@ -232,7 +232,7 @@ export "C" fn time_parse_rfc3339(src: [u8], inout out_epoch: i64) -> i64 using(M
     if src.len != 20 {
         return TIME_ERR_SYNTAX;
     }
-    if slice_addr.[u8](src) == 0 || inout_addr.[i64](inout out_epoch) == 0 {
+    if slice_addr_u8(src) == 0 || inout_addr.[i64](inout out_epoch) == 0 {
         return TIME_ERR_INVALID;
     }
     if src[4] != 45 || src[7] != 45 || src[13] != 58 || src[16] != 58 {
