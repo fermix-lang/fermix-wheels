@@ -21,6 +21,7 @@ const ERR_MISSING_TLAST: i64 = -5;
 const ERR_INVALID_BEAT: i64 = -6;
 const ERR_TRAILING_BEAT: i64 = -7;
 const ERR_FRAME_TOO_LARGE: i64 = -8;
+const ERR_INVALID_PTR: i64 = -9;
 
 @packed
 pub frozen struct AxisBeat64 {
@@ -59,6 +60,29 @@ pub frozen struct AxisSkidBuf {
 }
 
 const BEAT_FLAGS_OFF: usize = @offset_of(AxisBeat64, flags);
+
+@no_recursion
+fn slice_addr[T](xs: [T]) -> usize using(Mem) {
+    let p: *T = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
 
 @no_recursion
 fn zero_beat() -> AxisBeat64 {
@@ -119,7 +143,14 @@ export "C" fn axis_tkeep_is_contiguous(tkeep: u8) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_beat_is_last(in b: AxisBeat64) -> i64 {
+export "C" fn axis_beat_is_last(@byref b: AxisBeat64) -> i64 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(b));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if (b.flags & AXIS_FLAG_TLAST) != 0 {
         return 1;
     }
@@ -127,7 +158,14 @@ export "C" fn axis_beat_is_last(in b: AxisBeat64) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_beat_is_valid(in b: AxisBeat64) -> i64 {
+export "C" fn axis_beat_is_valid(@byref b: AxisBeat64) -> i64 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(b));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if (b.flags & AXIS_FLAG_TVALID) != 0 {
         return 1;
     }
@@ -142,7 +180,7 @@ export "C" fn axis_pack_frame(
     tuser: u16,
     inout beats: [AxisBeat64],
     inout hdr: AxisFrameHeader,
-) -> i64 {
+) -> i64 using(Mem) {
     if payload.len > AXIS_MAX_BYTES {
         return ERR_FRAME_TOO_LARGE;
     }
@@ -155,6 +193,15 @@ export "C" fn axis_pack_frame(
     }
     if beats.len < needed_beats {
         return ERR_BUF_TOO_SMALL;
+    }
+    if payload.len > 0 && slice_addr.[u8](payload) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if beats.len > 0 && slice_addr.[AxisBeat64](beats) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if inout_addr.[AxisFrameHeader](inout hdr) == 0 {
+        return ERR_INVALID_PTR;
     }
 
     var bi: usize = 0;
@@ -210,12 +257,21 @@ export "C" fn axis_unpack_frame(
     beats: [AxisBeat64],
     inout out_buf: [u8],
     inout out_len: u64,
-) -> i64 {
+) -> i64 using(Mem) {
     if beats.len == 0 {
         return ERR_EMPTY;
     }
     if beats.len > AXIS_MAX_BEATS {
         return ERR_FRAME_TOO_LARGE;
+    }
+    if slice_addr.[AxisBeat64](beats) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if out_buf.len > 0 && slice_addr.[u8](out_buf) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if inout_addr.[u64](inout out_len) == 0 {
+        return ERR_INVALID_PTR;
     }
 
     var written: usize = 0;
@@ -267,7 +323,10 @@ export "C" fn axis_unpack_frame(
 }
 
 @no_recursion
-export "C" fn axis_fifo_init(inout q: AxisFifo32) {
+export "C" fn axis_fifo_init(inout q: AxisFifo32) using(Mem) {
+    if inout_addr.[AxisFifo32](inout q) == 0 {
+        return;
+    }
     let zb: AxisBeat64 = zero_beat();
     var i: usize = 0;
     loop(max = 32) {
@@ -284,7 +343,14 @@ export "C" fn axis_fifo_init(inout q: AxisFifo32) {
 }
 
 @no_recursion
-export "C" fn axis_fifo_len(in q: AxisFifo32) -> u32 {
+export "C" fn axis_fifo_len(@byref q: AxisFifo32) -> u32 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(q));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if q.count > AXIS_FIFO_CAP {
         return AXIS_FIFO_CAP;
     }
@@ -292,7 +358,14 @@ export "C" fn axis_fifo_len(in q: AxisFifo32) -> u32 {
 }
 
 @no_recursion
-export "C" fn axis_fifo_free(in q: AxisFifo32) -> u32 {
+export "C" fn axis_fifo_free(@byref q: AxisFifo32) -> u32 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(q));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if q.count >= AXIS_FIFO_CAP {
         return 0;
     }
@@ -300,7 +373,10 @@ export "C" fn axis_fifo_free(in q: AxisFifo32) -> u32 {
 }
 
 @no_recursion
-export "C" fn axis_fifo_push(inout q: AxisFifo32, beat: AxisBeat64) -> i64 {
+export "C" fn axis_fifo_push(inout q: AxisFifo32, beat: AxisBeat64) -> i64 using(Mem) {
+    if inout_addr.[AxisFifo32](inout q) == 0 {
+        return ERR_INVALID_PTR;
+    }
     if q.count >= AXIS_FIFO_CAP {
         q.dropped += 1;
         return ERR_FULL;
@@ -313,9 +389,15 @@ export "C" fn axis_fifo_push(inout q: AxisFifo32, beat: AxisBeat64) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_fifo_pop(inout q: AxisFifo32, inout out_beat: AxisBeat64) -> i64 {
+export "C" fn axis_fifo_pop(inout q: AxisFifo32, inout out_beat: AxisBeat64) -> i64 using(Mem) {
+    if inout_addr.[AxisFifo32](inout q) == 0 {
+        return ERR_INVALID_PTR;
+    }
     if q.count == 0 {
         return ERR_EMPTY;
+    }
+    if inout_addr.[AxisBeat64](inout out_beat) == 0 {
+        return ERR_INVALID_PTR;
     }
     let idx: usize = (q.head as usize) & 31;
     out_beat = q.slots[idx];
@@ -325,12 +407,18 @@ export "C" fn axis_fifo_pop(inout q: AxisFifo32, inout out_beat: AxisBeat64) -> 
 }
 
 @no_recursion
-export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisBeat64]) -> i64 {
+export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisBeat64]) -> i64 using(Mem) {
+    if inout_addr.[AxisFifo32](inout q) == 0 {
+        return ERR_INVALID_PTR;
+    }
     if q.count == 0 {
         return ERR_EMPTY;
     }
     if q.count > AXIS_FIFO_CAP {
         return ERR_FRAME_TOO_LARGE;
+    }
+    if out_beats.len > 0 && slice_addr.[AxisBeat64](out_beats) == 0 {
+        return ERR_INVALID_PTR;
     }
 
     // Phase 1: non-destructive peek to locate TLAST and frame length.
@@ -375,7 +463,10 @@ export "C" fn axis_fifo_drain_frame(inout q: AxisFifo32, inout out_beats: [AxisB
 }
 
 @no_recursion
-export "C" fn axis_skid_init(inout sb: AxisSkidBuf) {
+export "C" fn axis_skid_init(inout sb: AxisSkidBuf) using(Mem) {
+    if inout_addr.[AxisSkidBuf](inout sb) == 0 {
+        return;
+    }
     let zb: AxisBeat64 = zero_beat();
     sb = AxisSkidBuf.{
         out_reg: zb,
@@ -386,7 +477,14 @@ export "C" fn axis_skid_init(inout sb: AxisSkidBuf) {
 }
 
 @no_recursion
-export "C" fn axis_skid_in_ready(in sb: AxisSkidBuf) -> i64 {
+export "C" fn axis_skid_in_ready(@byref sb: AxisSkidBuf) -> i64 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(sb));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if sb.skid_valid == 0 {
         return 1;
     }
@@ -394,7 +492,14 @@ export "C" fn axis_skid_in_ready(in sb: AxisSkidBuf) -> i64 {
 }
 
 @no_recursion
-export "C" fn axis_skid_out_valid(in sb: AxisSkidBuf) -> i64 {
+export "C" fn axis_skid_out_valid(@byref sb: AxisSkidBuf) -> i64 using(Mem) {
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(@ptr_of(sb));
+    }
+    if addr == 0 {
+        return 0;
+    }
     if sb.out_valid != 0 {
         return 1;
     }
@@ -410,7 +515,13 @@ export "C" fn axis_skid_step(
     in_beat: AxisBeat64,
     out_ready: u8,
     inout out_beat: AxisBeat64,
-) -> i64 {
+) -> i64 using(Mem) {
+    if inout_addr.[AxisSkidBuf](inout sb) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if inout_addr.[AxisBeat64](inout out_beat) == 0 {
+        return ERR_INVALID_PTR;
+    }
     var res: i64 = 0;
     var accept_in: u8 = 0;
     if in_valid != 0 && sb.skid_valid == 0 {

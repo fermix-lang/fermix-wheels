@@ -23,6 +23,30 @@ const ERR_INVALID_TAPS: i64 = -1;
 const ERR_LEN_MISMATCH: i64 = -2;
 const ERR_INVALID_SHIFT: i64 = -3;
 const ERR_BLOCK_TOO_LARGE: i64 = -4;
+const ERR_INVALID_PTR: i64 = -5;
+
+@no_recursion
+fn slice_addr[T](xs: [T]) -> usize using(Mem) {
+    let p: *T = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
 
 pub frozen struct FirQ15State {
     delay: [i16; 64],
@@ -114,9 +138,15 @@ export "C" fn dsp_q31_mul_sat(a: i32, b: i32) -> i32 {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q15_init(inout st: FirQ15State, coeffs: [i16]) -> i64 {
+export "C" fn dsp_fir_q15_init(inout st: FirQ15State, coeffs: [i16]) -> i64 using(Mem) {
     if coeffs.len == 0 || coeffs.len > MAX_FIR_TAPS {
         return ERR_INVALID_TAPS;
+    }
+    if inout_addr.[FirQ15State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if slice_addr.[i16](coeffs) == 0 {
+        return ERR_INVALID_PTR;
     }
     st = FirQ15State.{
         delay: @zeroed(),
@@ -136,7 +166,10 @@ export "C" fn dsp_fir_q15_init(inout st: FirQ15State, coeffs: [i16]) -> i64 {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q15_reset(inout st: FirQ15State) {
+export "C" fn dsp_fir_q15_reset(inout st: FirQ15State) using(Mem) {
+    if inout_addr.[FirQ15State](inout st) == 0 {
+        return;
+    }
     var i: usize = 0;
     loop(max = 64) {
         if i >= MAX_FIR_TAPS {
@@ -149,7 +182,10 @@ export "C" fn dsp_fir_q15_reset(inout st: FirQ15State) {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q15_step(inout st: FirQ15State, x: i16) -> i16 {
+export "C" fn dsp_fir_q15_step(inout st: FirQ15State, x: i16) -> i16 using(Mem) {
+    if inout_addr.[FirQ15State](inout st) == 0 {
+        return 0;
+    }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
         return 0;
     }
@@ -177,12 +213,21 @@ export "C" fn dsp_fir_q15_step(inout st: FirQ15State, x: i16) -> i16 {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q15_block(inout st: FirQ15State, input: [i16], inout output: [i16]) -> i64 {
+export "C" fn dsp_fir_q15_block(inout st: FirQ15State, input: [i16], inout output: [i16]) -> i64 using(Mem) {
     if input.len != output.len {
         return ERR_LEN_MISMATCH;
     }
     if input.len > MAX_BLOCK_SAMPLES {
         return ERR_BLOCK_TOO_LARGE;
+    }
+    if inout_addr.[FirQ15State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if input.len > 0 && slice_addr.[i16](input) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if output.len > 0 && slice_addr.[i16](output) == 0 {
+        return ERR_INVALID_PTR;
     }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
         return ERR_INVALID_TAPS;
@@ -199,9 +244,15 @@ export "C" fn dsp_fir_q15_block(inout st: FirQ15State, input: [i16], inout outpu
 }
 
 @no_recursion
-export "C" fn dsp_fir_q31_init(inout st: FirQ31State, coeffs: [i32]) -> i64 {
+export "C" fn dsp_fir_q31_init(inout st: FirQ31State, coeffs: [i32]) -> i64 using(Mem) {
     if coeffs.len == 0 || coeffs.len > MAX_FIR_TAPS {
         return ERR_INVALID_TAPS;
+    }
+    if inout_addr.[FirQ31State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if slice_addr.[i32](coeffs) == 0 {
+        return ERR_INVALID_PTR;
     }
     st = FirQ31State.{
         delay: @zeroed(),
@@ -221,7 +272,10 @@ export "C" fn dsp_fir_q31_init(inout st: FirQ31State, coeffs: [i32]) -> i64 {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q31_reset(inout st: FirQ31State) {
+export "C" fn dsp_fir_q31_reset(inout st: FirQ31State) using(Mem) {
+    if inout_addr.[FirQ31State](inout st) == 0 {
+        return;
+    }
     var i: usize = 0;
     loop(max = 64) {
         if i >= MAX_FIR_TAPS {
@@ -234,7 +288,10 @@ export "C" fn dsp_fir_q31_reset(inout st: FirQ31State) {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 {
+export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 using(Mem) {
+    if inout_addr.[FirQ31State](inout st) == 0 {
+        return 0;
+    }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
         return 0;
     }
@@ -262,12 +319,21 @@ export "C" fn dsp_fir_q31_step(inout st: FirQ31State, x: i32) -> i32 {
 }
 
 @no_recursion
-export "C" fn dsp_fir_q31_block(inout st: FirQ31State, input: [i32], inout output: [i32]) -> i64 {
+export "C" fn dsp_fir_q31_block(inout st: FirQ31State, input: [i32], inout output: [i32]) -> i64 using(Mem) {
     if input.len != output.len {
         return ERR_LEN_MISMATCH;
     }
     if input.len > MAX_BLOCK_SAMPLES {
         return ERR_BLOCK_TOO_LARGE;
+    }
+    if inout_addr.[FirQ31State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if input.len > 0 && slice_addr.[i32](input) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if output.len > 0 && slice_addr.[i32](output) == 0 {
+        return ERR_INVALID_PTR;
     }
     if st.taps == 0 || st.taps > (MAX_FIR_TAPS as u32) {
         return ERR_INVALID_TAPS;
@@ -292,9 +358,12 @@ export "C" fn dsp_biquad_q15_init(
     a1: i16,
     a2: i16,
     post_shift: u16,
-) -> i64 {
+) -> i64 using(Mem) {
     if (post_shift as u32) > MAX_POST_SHIFT {
         return ERR_INVALID_SHIFT;
+    }
+    if inout_addr.[BiquadQ15State](inout st) == 0 {
+        return ERR_INVALID_PTR;
     }
     st = BiquadQ15State.{
         b0: b0,
@@ -312,7 +381,10 @@ export "C" fn dsp_biquad_q15_init(
 }
 
 @no_recursion
-export "C" fn dsp_biquad_q15_step(inout st: BiquadQ15State, x: i16) -> i16 {
+export "C" fn dsp_biquad_q15_step(inout st: BiquadQ15State, x: i16) -> i16 using(Mem) {
+    if inout_addr.[BiquadQ15State](inout st) == 0 {
+        return 0;
+    }
     var acc: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
     acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b1 as i64, st.x1 as i64));
     acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b2 as i64, st.x2 as i64));
@@ -330,12 +402,21 @@ export "C" fn dsp_biquad_q15_step(inout st: BiquadQ15State, x: i16) -> i16 {
 }
 
 @no_recursion
-export "C" fn dsp_biquad_q15_block(inout st: BiquadQ15State, input: [i16], inout output: [i16]) -> i64 {
+export "C" fn dsp_biquad_q15_block(inout st: BiquadQ15State, input: [i16], inout output: [i16]) -> i64 using(Mem) {
     if input.len != output.len {
         return ERR_LEN_MISMATCH;
     }
     if input.len > MAX_BLOCK_SAMPLES {
         return ERR_BLOCK_TOO_LARGE;
+    }
+    if inout_addr.[BiquadQ15State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if input.len > 0 && slice_addr.[i16](input) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if output.len > 0 && slice_addr.[i16](output) == 0 {
+        return ERR_INVALID_PTR;
     }
     var n: usize = 0;
     loop(max = 1024) {
@@ -357,9 +438,12 @@ export "C" fn dsp_biquad_q31_init(
     a1: i32,
     a2: i32,
     post_shift: u32,
-) -> i64 {
+) -> i64 using(Mem) {
     if post_shift > MAX_POST_SHIFT {
         return ERR_INVALID_SHIFT;
+    }
+    if inout_addr.[BiquadQ31State](inout st) == 0 {
+        return ERR_INVALID_PTR;
     }
     st = BiquadQ31State.{
         b0: b0,
@@ -377,7 +461,10 @@ export "C" fn dsp_biquad_q31_init(
 }
 
 @no_recursion
-export "C" fn dsp_biquad_q31_step(inout st: BiquadQ31State, x: i32) -> i32 {
+export "C" fn dsp_biquad_q31_step(inout st: BiquadQ31State, x: i32) -> i32 using(Mem) {
+    if inout_addr.[BiquadQ31State](inout st) == 0 {
+        return 0;
+    }
     var acc: i64 = @sat_mul.[i64](st.b0 as i64, x as i64);
     acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b1 as i64, st.x1 as i64));
     acc = @sat_add.[i64](acc, @sat_mul.[i64](st.b2 as i64, st.x2 as i64));
@@ -395,12 +482,21 @@ export "C" fn dsp_biquad_q31_step(inout st: BiquadQ31State, x: i32) -> i32 {
 }
 
 @no_recursion
-export "C" fn dsp_biquad_q31_block(inout st: BiquadQ31State, input: [i32], inout output: [i32]) -> i64 {
+export "C" fn dsp_biquad_q31_block(inout st: BiquadQ31State, input: [i32], inout output: [i32]) -> i64 using(Mem) {
     if input.len != output.len {
         return ERR_LEN_MISMATCH;
     }
     if input.len > MAX_BLOCK_SAMPLES {
         return ERR_BLOCK_TOO_LARGE;
+    }
+    if inout_addr.[BiquadQ31State](inout st) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if input.len > 0 && slice_addr.[i32](input) == 0 {
+        return ERR_INVALID_PTR;
+    }
+    if output.len > 0 && slice_addr.[i32](output) == 0 {
+        return ERR_INVALID_PTR;
     }
     var n: usize = 0;
     loop(max = 1024) {

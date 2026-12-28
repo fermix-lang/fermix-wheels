@@ -11,8 +11,32 @@ const PATH_ERR_ABSOLUTE: i64 = -2;
 const PATH_ERR_TRAVERSAL: i64 = -3;
 const PATH_ERR_BUF_SMALL: i64 = -4;
 const PATH_ERR_TOO_DEEP: i64 = -5;
+const PATH_ERR_INVALID: i64 = -6;
 
 const MAX_SEGMENTS: usize = 64;
+
+@no_recursion
+fn slice_addr[T](xs: [T]) -> usize using(Mem) {
+    let p: *T = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
 
 pub frozen struct PathSpan {
     start: u64,
@@ -30,7 +54,10 @@ fn has_nul(src: [u8]) -> bool {
 }
 
 @no_recursion
-export "C" fn path_has_traversal(src: [u8]) -> i64 {
+export "C" fn path_has_traversal(src: [u8]) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr.[u8](src) == 0 {
+        return 1;
+    }
     if has_nul(src) {
         return 1;
     }
@@ -66,7 +93,10 @@ export "C" fn path_has_traversal(src: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
+export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr.[u8](src) == 0 {
+        return PATH_ERR_INVALID;
+    }
     if has_nul(src) {
         return PATH_ERR_NUL;
     }
@@ -108,6 +138,9 @@ export "C" fn path_normalize(src: [u8], inout dst: [u8]) -> i64 {
         depth += 1;
     }
 
+    if dst.len > 0 && slice_addr.[u8](dst) == 0 {
+        return PATH_ERR_INVALID;
+    }
     if depth == 0 {
         if dst.len < 1 {
             return PATH_ERR_BUF_SMALL;
@@ -157,9 +190,15 @@ fn trim_trailing_slashes(src: [u8]) -> usize {
 }
 
 @no_recursion
-export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
+export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr.[u8](src) == 0 {
+        return PATH_ERR_INVALID;
+    }
     if has_nul(src) {
         return PATH_ERR_NUL;
+    }
+    if inout_addr.[PathSpan](inout out_span) == 0 {
+        return PATH_ERR_INVALID;
     }
     if src.len > 0 && src[0] == 47 {
         out_span.start = 0;
@@ -198,9 +237,15 @@ export "C" fn path_dirname(src: [u8], inout out_span: PathSpan) -> i64 {
 }
 
 @no_recursion
-export "C" fn path_basename(src: [u8], inout out_span: PathSpan) -> i64 {
+export "C" fn path_basename(src: [u8], inout out_span: PathSpan) -> i64 using(Mem) {
+    if src.len > 0 && slice_addr.[u8](src) == 0 {
+        return PATH_ERR_INVALID;
+    }
     if has_nul(src) {
         return PATH_ERR_NUL;
+    }
+    if inout_addr.[PathSpan](inout out_span) == 0 {
+        return PATH_ERR_INVALID;
     }
     let end: usize = trim_trailing_slashes(src);
     if end == 0 {
@@ -223,11 +268,14 @@ export "C" fn path_basename(src: [u8], inout out_span: PathSpan) -> i64 {
 }
 
 @no_recursion
-export "C" fn path_ext(src: [u8], inout out_span: PathSpan) -> i64 {
+export "C" fn path_ext(src: [u8], inout out_span: PathSpan) -> i64 using(Mem) {
     var base: PathSpan = PathSpan.{ start: 0, len: 0 };
     let rc: i64 = path_basename(src, inout base);
     if rc != PATH_OK {
         return rc;
+    }
+    if inout_addr.[PathSpan](inout out_span) == 0 {
+        return PATH_ERR_INVALID;
     }
     let b_start: usize = base.start as usize;
     let b_len: usize = base.len as usize;

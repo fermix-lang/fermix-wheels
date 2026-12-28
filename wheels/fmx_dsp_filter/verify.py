@@ -429,6 +429,65 @@ int main(void) {
         }
     }
 
+    // 12. Null pointers, zero caps and corrupted filter state fail closed
+    {
+        int16_t t15[4] = {8192, 8192, 8192, 8192};
+        int32_t t31[4] = {536870912, 536870912, 536870912, 536870912};
+        int16_t x15[2] = {100, 200};
+        int16_t y15[2] = {0, 0};
+        int32_t x31[2] = {100, 200};
+        int32_t y31[2] = {0, 0};
+        FirQ15State f15 = {0};
+        FirQ31State f31 = {0};
+        BiquadQ15State b15 = {0};
+        BiquadQ31State b31 = {0};
+
+        assert(dsp_fir_q15_init(NULL, t15, 4) == -5);
+        assert(dsp_fir_q15_init(NULL, t15, 0) == -1);
+        assert(dsp_fir_q15_init(&f15, NULL, 4) == -5);
+        assert(dsp_fir_q15_init(&f15, NULL, 0) == -1);
+        dsp_fir_q15_reset(NULL);
+        assert(dsp_fir_q15_step(NULL, 1) == 0);
+        assert(dsp_fir_q15_block(NULL, x15, 2, y15, 2) == -5);
+        assert(dsp_fir_q15_block(&f15, NULL, 2, y15, 2) == -5);
+        assert(dsp_fir_q15_block(&f15, x15, 2, NULL, 2) == -5);
+        assert(dsp_fir_q15_block(&f15, NULL, 0, NULL, 0) == -1);
+        assert(dsp_fir_q15_init(&f15, t15, 4) == 0);
+        assert(dsp_fir_q15_block(&f15, NULL, 0, NULL, 0) == 0);
+
+        assert(dsp_fir_q31_init(NULL, t31, 4) == -5);
+        assert(dsp_fir_q31_init(NULL, t31, 0) == -1);
+        assert(dsp_fir_q31_init(&f31, NULL, 4) == -5);
+        assert(dsp_fir_q31_init(&f31, NULL, 0) == -1);
+        dsp_fir_q31_reset(NULL);
+        assert(dsp_fir_q31_step(NULL, 1) == 0);
+        assert(dsp_fir_q31_block(NULL, x31, 2, y31, 2) == -5);
+        assert(dsp_fir_q31_block(&f31, NULL, 2, y31, 2) == -5);
+        assert(dsp_fir_q31_block(&f31, x31, 2, NULL, 2) == -5);
+        assert(dsp_fir_q31_init(&f31, t31, 4) == 0);
+        assert(dsp_fir_q31_block(&f31, NULL, 0, NULL, 0) == 0);
+
+        assert(dsp_biquad_q15_init(NULL, 16384, 0, 0, 0, 0, 0) == -5);
+        assert(dsp_biquad_q15_init(NULL, 16384, 0, 0, 0, 0, 9) == -3);
+        assert(dsp_biquad_q15_init(&b15, 16384, 0, 0, 0, 0, 0) == 0);
+        assert(dsp_biquad_q15_step(NULL, 1) == 0);
+        assert(dsp_biquad_q15_block(NULL, x15, 2, y15, 2) == -5);
+        assert(dsp_biquad_q15_block(&b15, NULL, 2, y15, 2) == -5);
+        assert(dsp_biquad_q15_block(&b15, x15, 2, NULL, 2) == -5);
+        assert(dsp_biquad_q15_block(&b15, NULL, 0, NULL, 0) == 0);
+        b15.post_shift = 0xFFFFu;
+        assert(dsp_biquad_q15_step(&b15, 0) == 0);
+
+        assert(dsp_biquad_q31_init(NULL, 1073741824, 0, 0, 0, 0, 0) == -5);
+        assert(dsp_biquad_q31_init(NULL, 1073741824, 0, 0, 0, 0, 9) == -3);
+        assert(dsp_biquad_q31_init(&b31, 1073741824, 0, 0, 0, 0, 0) == 0);
+        assert(dsp_biquad_q31_step(NULL, 1) == 0);
+        assert(dsp_biquad_q31_block(NULL, x31, 2, y31, 2) == -5);
+        assert(dsp_biquad_q31_block(&b31, NULL, 2, y31, 2) == -5);
+        assert(dsp_biquad_q31_block(&b31, x31, 2, NULL, 2) == -5);
+        assert(dsp_biquad_q31_block(&b31, NULL, 0, NULL, 0) == 0);
+    }
+
     printf(
         "[fmx_dsp_filter] PASS: Q15/Q31 @sat_mul/@sat_add FIR & IIR biquad "
         "(impulse, step, saturation & post_shift gates)"

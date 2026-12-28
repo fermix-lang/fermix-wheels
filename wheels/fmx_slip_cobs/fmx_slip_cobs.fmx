@@ -18,8 +18,29 @@ const SLIP_ESC: u8 = 0xDB;
 const SLIP_ESC_END: u8 = 0xDC;
 const SLIP_ESC_ESC: u8 = 0xDD;
 
+const SLIP_ERR_INVALID: i64 = -6;
+
 @no_recursion
-export "C" fn slip_encode(inout out: [u8], input: [u8]) -> i64 {
+fn slice_addr[T](xs: [T]) -> usize using(Mem) {
+    let p: *T = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+export "C" fn slip_encode(inout out: [u8], input: [u8]) -> i64 using(Mem) {
+    if input.len > 0 && slice_addr.[u8](input) == 0 {
+        return SLIP_ERR_INVALID;
+    }
+    if out.len > 0 && slice_addr.[u8](out) == 0 {
+        return SLIP_ERR_INVALID;
+    }
     var op: usize = 0;
     for i in 0..input.len {
         let b: u8 = input[i];
@@ -54,9 +75,15 @@ export "C" fn slip_encode(inout out: [u8], input: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn slip_decode(inout out: [u8], input: [u8]) -> i64 {
+export "C" fn slip_decode(inout out: [u8], input: [u8]) -> i64 using(Mem) {
     if input.len == 0 {
         return -4;
+    }
+    if slice_addr.[u8](input) == 0 {
+        return SLIP_ERR_INVALID;
+    }
+    if out.len > 0 && slice_addr.[u8](out) == 0 {
+        return SLIP_ERR_INVALID;
     }
     var i: usize = 0;
     // Allow one optional leading END delimiter for back-to-back framing.
@@ -103,9 +130,15 @@ export "C" fn slip_decode(inout out: [u8], input: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn cobs_encode(inout out: [u8], input: [u8]) -> i64 {
+export "C" fn cobs_encode(inout out: [u8], input: [u8]) -> i64 using(Mem) {
     if out.len == 0 {
         return -1;
+    }
+    if slice_addr.[u8](out) == 0 {
+        return SLIP_ERR_INVALID;
+    }
+    if input.len > 0 && slice_addr.[u8](input) == 0 {
+        return SLIP_ERR_INVALID;
     }
     var code_idx: usize = 0;
     var code: u32 = 1;
@@ -156,9 +189,15 @@ export "C" fn cobs_encode(inout out: [u8], input: [u8]) -> i64 {
 }
 
 @no_recursion
-export "C" fn cobs_decode(inout out: [u8], input: [u8]) -> i64 {
+export "C" fn cobs_decode(inout out: [u8], input: [u8]) -> i64 using(Mem) {
     if input.len == 0 {
         return -3;
+    }
+    if slice_addr.[u8](input) == 0 {
+        return SLIP_ERR_INVALID;
+    }
+    if out.len > 0 && slice_addr.[u8](out) == 0 {
+        return SLIP_ERR_INVALID;
     }
     var ip: usize = 0;
     var op: usize = 0;

@@ -256,6 +256,22 @@ int main(void) {
         }
     }
 
+    /* 7. Null pointers and zero-capacity buffers fail closed */
+    {
+        assert(can_crc15(NULL, 0) == 0);
+        assert(can_crc15(NULL, 8) == 0);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, NULL, 8, wire, sizeof(wire)) == -5);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, NULL, 12, wire, sizeof(wire)) == -2);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, NULL, 0, wire, sizeof(wire)) == 10);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, 8, NULL, sizeof(wire)) == -5);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, 8, NULL, 0) == -4);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, p8, 8, wire, 0) == -4);
+        assert(can_encode_frame(0x123U, 0, 0, 0, 0, 0, NULL, 8, NULL, 0) == -4);
+        assert(can_decode_frame(NULL, 0).err == CanError_BufferTooSmall);
+        assert(can_decode_frame(NULL, 10).err == CanError_MalformedHeader);
+        assert(can_decode_frame(NULL, 80).err == CanError_MalformedHeader);
+    }
+
     printf("[fmx_can] PASS: CAN 2.0A/B + CAN-FD 64B + CRC-15 + reserved/flags rejection\n");
     return 0;
 }

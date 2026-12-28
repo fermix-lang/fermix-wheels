@@ -408,6 +408,91 @@ int main(void) {
         assert_pid_equal(&a_batch, &a_step);
     }
 
+    // 12. C-ABI hardening: NULL out-pointers and corrupted struct state fail closed
+    {
+        assert(pid_q16_init(NULL, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == -6);
+        assert(pid_q16_init(NULL, Q16(1.0), Q16(0.5), Q16(0.1), 0,
+                            Q16(-10.0), Q16(10.0)) == -1);
+        assert(pid_q16_init(NULL, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(10.0), Q16(-10.0)) == -2);
+
+        pid_q16_reset(NULL);
+
+        PidQ16State bad;
+        assert(pid_q16_init(&bad, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(&bad, Q16(2.0), Q16(1.0), 0) != 0);
+        bad.out_min = Q16(10.0);
+        bad.out_max = Q16(-10.0);
+        PidQ16State bad_before = bad;
+        pid_q16_reset(&bad);
+        assert_pid_equal(&bad, &bad_before);
+
+        assert(pid_q16_set_tunings(NULL, Q16(2.0), Q16(1.0), Q16(0.5), Q16(0.25)) == -6);
+        assert(pid_q16_set_tunings(NULL, Q16(2.0), Q16(1.0), Q16(0.5), 0) == -1);
+        assert(pid_q16_set_limits(NULL, Q16(5.0), Q16(1.0)) == -2);
+        assert(pid_q16_set_limits(NULL, Q16(-5.0), Q16(5.0)) == -6);
+
+        assert(pid_q16_set_mode(NULL, 1, 0, 0) == -6);
+        assert(pid_q16_set_mode(NULL, 7, 0, 0) == -3);
+
+        PidQ16State corrupt;
+        assert(pid_q16_init(&corrupt, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        corrupt.out_min = Q16(10.0);
+        corrupt.out_max = Q16(-10.0);
+        PidQ16State corrupt_before = corrupt;
+        assert(pid_q16_set_mode(&corrupt, 1, 0, 0) == -2);
+        assert(pid_q16_step(&corrupt, Q16(1.0), 0, 0) == 0);
+        int32_t cs[2] = {Q16(1.0), Q16(1.0)};
+        int32_t cm[2] = {0, 0};
+        int32_t co[2] = {0, 0};
+        assert(pid_q16_step_batch(&corrupt, cs, 2, cm, 2, co, 2) == -2);
+        assert_pid_equal(&corrupt, &corrupt_before);
+
+        assert(pid_q16_init(&corrupt, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        corrupt.mode = 7;
+        corrupt_before = corrupt;
+        assert(pid_q16_set_mode(&corrupt, 1, 0, 0) == -3);
+        assert(pid_q16_step(&corrupt, Q16(1.0), 0, 0) == 0);
+        assert(pid_q16_step_batch(&corrupt, cs, 2, cm, 2, co, 2) == -3);
+        assert_pid_equal(&corrupt, &corrupt_before);
+
+        assert(pid_q16_init(&corrupt, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        corrupt.dt = 0;
+        corrupt_before = corrupt;
+        assert(pid_q16_step(&corrupt, Q16(1.0), 0, 0) == 0);
+        assert(pid_q16_step_batch(&corrupt, cs, 2, cm, 2, co, 2) == -1);
+        assert_pid_equal(&corrupt, &corrupt_before);
+
+        PidQ16State good;
+        assert(pid_q16_init(&good, Q16(1.0), Q16(0.5), Q16(0.1), Q16(0.5),
+                            Q16(-10.0), Q16(10.0)) == 0);
+        assert(pid_q16_step(NULL, Q16(2.0), 0, 0) == 0);
+        assert(pid_q16_step_batch(NULL, cs, 2, cm, 2, co, 2) == -6);
+        assert(pid_q16_step_batch(NULL, cs, 2, cm, 1, co, 2) == -4);
+        int32_t bigs[1025];
+        int32_t bigm[1025];
+        int32_t bigo[1025];
+        for (int i = 0; i < 1025; ++i) {
+            bigs[i] = 0;
+            bigm[i] = 0;
+            bigo[i] = 0;
+        }
+        assert(pid_q16_step_batch(NULL, bigs, 1025, bigm, 1025, bigo, 1025) == -5);
+        assert(pid_q16_step_batch(&good, NULL, 2, cm, 2, co, 2) == -6);
+        assert(pid_q16_step_batch(&good, cs, 2, NULL, 2, co, 2) == -6);
+        assert(pid_q16_step_batch(&good, cs, 2, cm, 2, NULL, 2) == -6);
+        PidQ16State good_before = good;
+        assert(pid_q16_step_batch(&good, NULL, 0, NULL, 0, NULL, 0) == 0);
+        assert_pid_equal(&good, &good_before);
+        assert(pid_q16_step_batch(&good, cs, 2, cm, 2, co, 2) == 2);
+        assert(co[0] > 0 && co[1] > co[0]);
+    }
+
     printf(
         "[fmx_pid_fixed] PASS: Q16.16 saturating PID (anti-windup, derivative-on-measurement, "
         "bumpless switch & closed-loop convergence)"

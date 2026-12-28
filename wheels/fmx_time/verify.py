@@ -76,6 +76,26 @@ int main(void) {
     uint8_t small[19];
     assert(time_format_rfc3339(0LL, small, sizeof(small)) == -1);
 
+    // 5. Null pointers and corrupted struct fields fail closed
+    DateTimeUtc valid_dt = {0};
+    assert(time_from_unix(0LL, &valid_dt) == 0);
+    assert(time_from_unix(0LL, NULL) == -4);
+    assert(time_to_unix(valid_dt, NULL) == -4);
+    DateTimeUtc bad_wday = valid_dt;
+    bad_wday.weekday = 7;
+    int64_t sink = 0;
+    assert(time_to_unix(bad_wday, &sink) == -2);
+    DateTimeUtc bad_month = valid_dt;
+    bad_month.month = 0;
+    assert(time_to_unix(bad_month, &sink) == -2);
+    assert(time_format_rfc3339(0LL, NULL, 20) == -4);
+    assert(time_format_rfc3339(0LL, NULL, 0) == -1);
+    uint8_t ok_buf[20];
+    assert(time_format_rfc3339(0LL, ok_buf, 19) == -1);
+    assert(time_parse_rfc3339(NULL, 20, &parsed) == -4);
+    assert(time_parse_rfc3339(NULL, 0, &parsed) == -3);
+    assert(time_parse_rfc3339((const uint8_t *)"2024-02-29T12:34:56Z", 20, NULL) == -4);
+
     printf("[fmx_time] PASS: Howard Hinnant 1970-9999 Y2038-safe UTC + RFC 3339 gates");
     return 0;
 }

@@ -291,6 +291,32 @@ int main(void) {
         }
     }
 
+    /* 11. Null pointers and zero-capacity buffers fail closed */
+    {
+        const uint8_t valid_frame[] = { 'a', 0xC0 };
+        const uint8_t valid_cobs[] = { 0x02, 0x41 };
+
+        assert(slip_encode(NULL, 0, NULL, 0) == -1);
+        assert(slip_encode(enc, sizeof(enc), NULL, 0) == 1 && enc[0] == 0xC0);
+        assert(slip_encode(enc, sizeof(enc), NULL, 4) == -6);
+        assert(slip_encode(NULL, sizeof(enc), raw1, sizeof(raw1)) == -6);
+        assert(slip_encode(NULL, 0, raw1, sizeof(raw1)) == -1);
+        assert(slip_encode(enc, 0, raw1, sizeof(raw1)) == -1);
+        assert(slip_decode(NULL, 0, NULL, 0) == -4);
+        assert(slip_decode(dec, sizeof(dec), NULL, 4) == -6);
+        assert(slip_decode(NULL, sizeof(dec), valid_frame, sizeof(valid_frame)) == -6);
+        assert(slip_decode(dec, 0, valid_frame, sizeof(valid_frame)) == -1);
+        assert(slip_decode(NULL, 0, valid_frame, sizeof(valid_frame)) == -1);
+        assert(cobs_encode(NULL, 0, NULL, 0) == -1);
+        assert(cobs_encode(NULL, sizeof(enc), c2_in, sizeof(c2_in)) == -6);
+        assert(cobs_encode(enc, sizeof(enc), NULL, 4) == -6);
+        assert(cobs_encode(enc, sizeof(enc), NULL, 0) == 1 && enc[0] == 0x01);
+        assert(cobs_decode(NULL, 0, NULL, 0) == -3);
+        assert(cobs_decode(dec, sizeof(dec), NULL, 4) == -6);
+        assert(cobs_decode(NULL, sizeof(dec), valid_cobs, sizeof(valid_cobs)) == -6);
+        assert(cobs_decode(dec, 0, valid_cobs, sizeof(valid_cobs)) == -1);
+    }
+
     printf("[fmx_slip_cobs] PASS: RFC 1055 SLIP + COBS vectors/roundtrip + adversarial gates");
     return 0;
 }
