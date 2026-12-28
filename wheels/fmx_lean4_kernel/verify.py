@@ -18,6 +18,7 @@ FMX_SRC = WHEEL_DIR / "fmx_lean4_kernel.fmx"
 HOST_C_SOURCE = r"""
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,29 @@ static KernelReport check_str(const char *s) {
 
 static KernelReport check_str_strict(const char *s) {
     return l4k_check_export_strict(&kernel, (const uint8_t *)s, strlen(s));
+}
+
+static void out_appendf(char *buf, size_t cap, size_t *off, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *off, cap - *off, fmt, ap);
+    va_end(ap);
+    assert(n > 0 && (size_t)n < cap - *off);
+    *off += (size_t)n;
+}
+
+static char *build_pi_chain(unsigned depth, size_t *out_len) {
+    size_t cap = 256u + ((size_t)depth * 48u);
+    char *buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    size_t off = 0u;
+    out_appendf(buf, cap, &off, "1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n");
+    for (unsigned i = 0u; i < depth; i++) {
+        out_appendf(buf, cap, &off, "%u #EP #BD 1 0 %u\n", i + 1u, i);
+    }
+    out_appendf(buf, cap, &off, "#AX 2 %u\n", depth);
+    *out_len = off;
+    return buf;
 }
 
 static char *read_fixture(const char *dir, const char *name, size_t *out_len) {
@@ -671,6 +695,401 @@ int main(int argc, char **argv) {
     /* 3af. Bad num_params exceeding ind_ty arity */
     rep = check_str("1 #NS 0 Bad\n1 #US 0\n1 #ES 1\n#IND 2 1 1 0\n");
     assert(rep.code == E_SORT); neg_count++;
+
+    /* 3ag. Adversarial ill-typed term corpus (fail-closed, zero false accepts) */
+    {
+        const uint32_t E_ARENA_S = l4k_err_arena_full();
+        assert(E_ARENA_S == 2u);
+        KernelReport r;
+
+        /* 3ag.1 Out-of-bounds de Bruijn indices in lam/pi/let terms */
+        r = check_str("1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 2\n2 #EL #BD 1 0 1\n#AX 2 2\n");
+        assert(r.code == E_BVAR && r.error_line == 6u); neg_count++;
+        r = check_str(
+            "1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 0\n2 #EV 1\n3 #EL #BD 1 2 1\n#AX 2 3\n"
+        );
+        assert(r.code == E_BVAR && r.error_line == 7u); neg_count++;
+        r = check_str("1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 1\n2 #EP #BD 1 0 1\n#AX 2 2\n");
+        assert(r.code == E_BVAR && r.error_line == 6u); neg_count++;
+        r = check_str("1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 0\n2 #EP #BD 1 1 0\n#AX 2 2\n");
+        assert(r.code == E_BVAR && r.error_line == 6u); neg_count++;
+        r = check_str("1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 0\n2 #EZ 1 0 1 0\n#AX 2 2\n");
+        assert(r.code == E_BVAR && r.error_line == 6u); neg_count++;
+        r = check_str(
+            "1 #NS 0 x\n2 #NS 0 bad\n3 #NS 0 p\n0 #ES 0\n1 #EC 3\n2 #EV 1\n"
+            "3 #EZ 1 0 1 2\n#AX 3 0\n#AX 2 3\n"
+        );
+        assert(r.code == E_BVAR && r.error_line == 9u); neg_count++;
+        r = check_str(
+            "1 #NS 0 x\n2 #NS 0 bad\n0 #ES 0\n1 #EV 2\n2 #EL #BD 1 0 1\n"
+            "3 #EL #BD 1 0 2\n#AX 2 3\n"
+        );
+        assert(r.code == E_BVAR && r.error_line == 7u); neg_count++;
+
+        /* 3ag.2 Universe mismatch / proof-in-Type rejection */
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 thm\n1 #US 0\n0 #ES 1\n1 #EC 1\n"
+            "#AX 1 0\n#THM 2 0 1\n"
+        );
+        assert(r.code == E_LVL && r.error_line == 7u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 bad\n1 #US 0\n0 #ES 0\n1 #EC 1 1\n"
+            "#AX 1 0\n#AX 2 1\n"
+        );
+        assert(r.code == E_LVL && r.error_line == 7u); neg_count++;
+        r = check_str(
+            "1 #NS 0 bad\n1 #US 0\n2 #US 1\n0 #ES 1\n1 #ES 2\n#DEF 1 0 1\n"
+        );
+        assert(r.code == E_TY && r.error_line == 6u); neg_count++;
+        r = check_str("1 #NS 0 bad\n1 #US 0\n0 #ES 0\n1 #ES 1\n#DEF 1 0 1\n");
+        assert(r.code == E_TY && r.error_line == 5u); neg_count++;
+
+        /* 3ag.3 Application of non-function / domain mismatch + beta redex positive */
+        r = check_str("1 #NS 0 bad\n0 #ES 0\n1 #EA 0 0\n#AX 1 1\n");
+        assert(r.code == E_FN && r.error_line == 4u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n0 #ES 0\n1 #EC 1\n2 #EC 2\n"
+            "3 #EA 2 1\n#AX 1 0\n#AX 2 1\n#AX 3 3\n"
+        );
+        assert(r.code == E_FN && r.error_line == 10u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 Q\n3 #NS 0 f\n4 #NS 0 q\n5 #NS 0 bad\n6 #NS 0 x\n"
+            "0 #ES 0\n1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EP #BD 6 1 1\n5 #EC 3\n"
+            "6 #EC 4\n7 #EA 5 6\n#AX 1 0\n#AX 2 0\n#AX 3 4\n#AX 4 2\n#AX 5 7\n"
+        );
+        assert(r.code == E_TY && r.error_line == 19u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 bad\n3 #NS 0 x\n0 #ES 0\n1 #EC 1\n2 #EV 0\n"
+            "3 #EL #BD 3 1 2\n4 #EA 3 0\n#AX 1 0\n#AX 2 4\n"
+        );
+        assert(r.code == E_TY && r.error_line == 10u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 redex\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EL #BD 4 1 3\n5 #EA 4 2\n"
+            "#AX 1 0\n#AX 2 1\n#DEF 3 1 5\n"
+        );
+        assert(r.code == E_OK && r.decls_checked == 3u);
+        assert(r.axiom_count == 2u && r.error_line == 0u);
+
+        /* 3ag.4 Bad lambda/Pi domains, ill-typed bodies, malformed binder tokens */
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EL #BD 4 2 3\n"
+            "#AX 1 0\n#AX 2 1\n#AX 3 4\n"
+        );
+        assert(r.code == E_SORT && r.error_line == 12u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 Q\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EL #BD 4 1 3\n5 #EP #BD 4 1 2\n"
+            "#AX 1 0\n#AX 2 0\n#DEF 3 5 4\n"
+        );
+        assert(r.code == E_TY && r.error_line == 13u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EP #BD 4 2 0\n"
+            "#AX 1 0\n#AX 2 1\n#AX 3 3\n"
+        );
+        assert(r.code == E_SORT && r.error_line == 11u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 p\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EP #BD 4 0 2\n"
+            "#AX 1 0\n#AX 2 1\n#AX 3 3\n"
+        );
+        assert(r.code == E_SORT && r.error_line == 11u); neg_count++;
+        r = check_str("1 #NS 0 x\n0 #ES 0\n1 #EV 0\n2 #EL #BOGUS 1 0 1\n");
+        assert(r.code == E_PARSE && r.error_line == 4u); neg_count++;
+        r = check_str("1 #NS 0 x\n0 #ES 0\n1 #EP #ZZ 1 0 0\n");
+        assert(r.code == E_PARSE && r.error_line == 3u); neg_count++;
+        r = check_str("1 #NS 0 x\n0 #ES 0\n1 #EV 0\n2 #EL #BD 1 0 1 9\n");
+        assert(r.code == E_PARSE && r.error_line == 4u); neg_count++;
+        r = check_str("0 #ES 0\n1 #EZ 1 0 0\n");
+        assert(r.code == E_PARSE && r.error_line == 2u); neg_count++;
+
+        /* 3ag.5 Non-defeq conversion and delta/beta conversion positives */
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 Q\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EL #BD 4 2 3\n5 #EP #BD 4 1 1\n"
+            "#AX 1 0\n#AX 2 0\n#DEF 3 5 4\n"
+        );
+        assert(r.code == E_TY && r.error_line == 13u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 Q\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EC 2\n3 #EV 0\n4 #EL #BD 4 1 3\n5 #EP #BD 4 2 1\n"
+            "#AX 1 0\n#AX 2 0\n#DEF 3 5 4\n"
+        );
+        assert(r.code == E_TY && r.error_line == 13u); neg_count++;
+        r = check_str(
+            "1 #NS 0 A\n2 #NS 0 B\n3 #NS 0 bad\n1 #US 0\n2 #US 1\n0 #ES 2\n"
+            "1 #EC 1\n2 #EC 2\n#AX 1 0\n#AX 2 0\n#DEF 3 1 2\n"
+        );
+        assert(r.code == E_TY && r.error_line == 11u); neg_count++;
+        r = check_str(
+            "1 #NS 0 IdProp\n2 #NS 0 Q\n3 #NS 0 bad\n1 #US 0\n0 #ES 0\n"
+            "1 #ES 1\n2 #EC 2\n3 #EC 1\n#AX 2 0\n#DEF 1 1 0\n#DEF 3 3 2\n"
+        );
+        assert(r.code == E_OK && r.decls_checked == 3u);
+        assert(r.axiom_count == 1u && r.error_line == 0u);
+        r = check_str(
+            "1 #NS 0 IdProp\n2 #NS 0 Q\n3 #NS 0 bad\n1 #US 0\n0 #ES 0\n"
+            "1 #ES 1\n2 #EC 2\n3 #EC 1\n#AX 2 0\n#DEF 1 1 0\n#DEF 3 3 0\n"
+        );
+        assert(r.code == E_TY && r.error_line == 11u); neg_count++;
+        r = check_str(
+            "1 #NS 0 P\n2 #NS 0 id\n3 #NS 0 bad\n4 #NS 0 x\n0 #ES 0\n"
+            "1 #EC 1\n2 #EV 0\n3 #EL #BD 4 1 2\n4 #EP #BD 4 1 1\n5 #EC 2\n"
+            "6 #EA 5 2\n7 #EL #BD 4 1 6\n#AX 1 0\n#DEF 2 4 3\n#DEF 3 4 7\n"
+        );
+        assert(r.code == E_OK && r.decls_checked == 3u);
+        assert(r.axiom_count == 1u && r.error_line == 0u);
+    }
+
+    /* 3ah. Structural stress & capacity limits (deterministic fail-closed) */
+    {
+        const uint32_t E_ARENA_S = l4k_err_arena_full();
+        KernelReport r;
+        size_t len = 0u;
+        size_t off = 0u;
+        size_t cap = 0u;
+        char *b = NULL;
+
+        /* Depth: Pi chains inside MAX_CHECK_DEPTH check, past it fail closed */
+        b = build_pi_chain(40u, &len);
+        r = l4k_check_export(&kernel, (const uint8_t *)b, len);
+        free(b);
+        assert(r.code == E_OK && r.decls_checked == 1u);
+        assert(r.axiom_count == 1u && r.error_line == 0u);
+
+        b = build_pi_chain(80u, &len);
+        r = l4k_check_export(&kernel, (const uint8_t *)b, len);
+        free(b);
+        assert(r.code == E_UNDECL_UP && r.error_line == 84u);
+        assert(r.decls_checked == 0u && r.axiom_count == 0u);
+
+        /* PARAM_LIST_CAP: 1024 params exact succeeds, 1025th fails closed */
+        cap = 16384u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        off = 0u;
+        for (unsigned i = 1u; i <= 70u; i++) {
+            out_appendf(b, cap, &off, "%u #NS 0 p%u\n", i, i);
+        }
+        out_appendf(b, cap, &off, "0 #ES 0\n");
+        for (unsigned n = 1u; n <= 35u; n++) {
+            out_appendf(b, cap, &off, "#AX %u 0", n);
+            for (unsigned p = 2u; p <= 30u; p++) {
+                out_appendf(b, cap, &off, " %u", p);
+            }
+            out_appendf(b, cap, &off, "\n");
+        }
+        out_appendf(b, cap, &off, "#AX 36 0");
+        for (unsigned p = 2u; p <= 10u; p++) {
+            out_appendf(b, cap, &off, " %u", p);
+        }
+        out_appendf(b, cap, &off, "\n");
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        assert(r.code == E_OK && r.decls_checked == 36u);
+        assert(r.axiom_count == 36u && r.error_line == 0u);
+        out_appendf(b, cap, &off, "#AX 67 0 2\n");
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        free(b);
+        assert(r.code == E_ARENA_S && r.error_line == 108u);
+        assert(r.decls_checked == 36u && r.axiom_count == 36u);
+
+        /* DECL_CAP: 512 declarations exact; 513th fails closed */
+        for (unsigned n = 512u; n <= 513u; n++) {
+            cap = 32768u;
+            b = (char *)malloc(cap);
+            assert(b != NULL);
+            off = 0u;
+            for (unsigned i = 1u; i <= n; i++) {
+                out_appendf(b, cap, &off, "%u #NS 0 q%u\n", i, i);
+            }
+            out_appendf(b, cap, &off, "0 #ES 0\n");
+            for (unsigned i = 1u; i <= n; i++) {
+                out_appendf(b, cap, &off, "#AX %u 0\n", i);
+            }
+            r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+            free(b);
+            if (n == 512u) {
+                assert(r.code == E_OK && r.decls_checked == 512u);
+                assert(r.axiom_count == 512u && r.error_line == 0u);
+            } else {
+                assert(r.code == E_ARENA_S && r.error_line == 1027u);
+                assert(r.decls_checked == 512u && r.axiom_count == 512u);
+            }
+        }
+
+        /* STR_BUF_CAP: 32768-byte literal exact; overflow fails closed */
+        cap = 40960u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        memcpy(b, "0 #ELS ", 7u);
+        off = 7u;
+        memset(b + off, 'a', 32768u);
+        off += 32768u;
+        b[off++] = '\n';
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        assert(r.code == E_OK && r.str_bytes_used == 32768u);
+        assert(r.exprs_used == 1u && r.error_line == 0u);
+        out_appendf(b, cap, &off, "0 #ELS b\n");
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        assert(r.code == E_ARENA_S && r.str_bytes_used == 32768u);
+        assert(r.exprs_used == 1u && r.error_line == 2u);
+        free(b);
+
+        cap = 40960u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        memcpy(b, "0 #ELS ", 7u);
+        memset(b + 7u, 'a', 32769u);
+        off = 7u + 32769u;
+        b[off++] = '\n';
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        free(b);
+        assert(r.code == E_ARENA_S && r.str_bytes_used == 0u);
+        assert(r.exprs_used == 0u && r.error_line == 1u);
+
+        /* EXPR_CAP: 8192 literals succeed; 8193rd fails closed */
+        cap = 163840u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        off = 0u;
+        for (unsigned n = 0u; n < 8193u; n++) {
+            out_appendf(b, cap, &off, "0 #ELN %u\n", n);
+        }
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        free(b);
+        assert(r.code == E_ARENA_S && r.error_line == 8193u && r.exprs_used == 8192u);
+
+        /* LEVEL_LIST_CAP: 2048 level args exact; 2049th fails closed */
+        cap = 32768u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        off = 0u;
+        out_appendf(b, cap, &off, "1 #NS 0 C\n1 #UP 1\n");
+        for (unsigned i = 1u; i <= 70u; i++) {
+            out_appendf(b, cap, &off, "%u #EC 1", i);
+            for (unsigned j = 0u; j < 29u; j++) {
+                out_appendf(b, cap, &off, " 1");
+            }
+            out_appendf(b, cap, &off, "\n");
+        }
+        out_appendf(b, cap, &off, "71 #EC 1");
+        for (unsigned j = 0u; j < 18u; j++) {
+            out_appendf(b, cap, &off, " 1");
+        }
+        out_appendf(b, cap, &off, "\n");
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        assert(r.code == E_OK && r.exprs_used == 71u && r.error_line == 0u);
+        out_appendf(b, cap, &off, "72 #EC 1 1\n");
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        free(b);
+        assert(r.code == E_ARENA_S && r.error_line == 74u && r.exprs_used == 71u);
+
+        /* IND_CAP: 32 inductives (2 decls each) succeed; 33rd fails closed */
+        cap = 16384u;
+        b = (char *)malloc(cap);
+        assert(b != NULL);
+        off = 0u;
+        for (unsigned i = 1u; i <= 33u; i++) {
+            out_appendf(b, cap, &off, "%u #NS 0 T%u\n", i, i);
+        }
+        out_appendf(b, cap, &off, "0 #ES 0\n");
+        for (unsigned i = 1u; i <= 33u; i++) {
+            out_appendf(b, cap, &off, "#IND 0 %u 0 0\n", i);
+        }
+        r = l4k_check_export(&kernel, (const uint8_t *)b, off);
+        free(b);
+        assert(r.code == E_ARENA_S && r.error_line == 67u);
+        assert(r.decls_checked == 32u && r.axiom_count == 0u);
+        assert(kernel.ind_count == 32u && kernel.decl_count == 64u);
+    }
+
+    /* 3ai. Malformed/duplicate environment declarations and zero-cap re-init */
+    {
+        const uint32_t E_ARENA_S = l4k_err_arena_full();
+        KernelReport r;
+
+        r = check_str("#AX 1\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("#THM 1 0\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("#DEF 1 0\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("#IND 0 1 0 1 2\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("#IND 0 1 0 17\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("1 #NS 0 T\n0 #ES 0\n#IND 17 1 0 0\n");
+        assert(r.code == E_ARENA_S && r.error_line == 3u); neg_count++;
+        r = check_str("1 #ZZ 0\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+
+        /* 33-token indexed line exceeds MAX_EXP_TOKENS */
+        {
+            char linebuf[128];
+            size_t lo = 0u;
+            out_appendf(linebuf, sizeof(linebuf), &lo, "0 #ES");
+            for (unsigned j = 0u; j < 31u; j++) {
+                out_appendf(linebuf, sizeof(linebuf), &lo, " 0");
+            }
+            out_appendf(linebuf, sizeof(linebuf), &lo, "\n");
+            r = check_str(linebuf);
+            assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        }
+
+        r = check_str("0 #ELS\n");
+        assert(r.code == E_PARSE && r.error_line == 1u); neg_count++;
+        r = check_str("1 #NS 0 C\n1 #UP 1\n0 #EC 1 9\n");
+        assert(r.code == E_PARSE && r.error_line == 3u); neg_count++;
+
+        /* Duplicate declarations across kinds, inductives and constructors */
+        r = check_str("1 #NS 0 P\n0 #ES 0\n#AX 1 0\n#DEF 1 0 0\n");
+        assert(r.code == E_DUP && r.error_line == 4u); neg_count++;
+        r = check_str("1 #NS 0 P\n0 #ES 0\n#AX 1 0\n#THM 1 0 0\n");
+        assert(r.code == E_DUP && r.error_line == 4u); neg_count++;
+        r = check_str("1 #NS 0 P\n0 #ES 0\n#AX 1 0\n#IND 0 1 0 0\n");
+        assert(r.code == E_DUP && r.error_line == 4u); neg_count++;
+        r = check_str("1 #NS 0 T\n0 #ES 0\n#IND 0 1 0 0\n#AX 1 0\n");
+        assert(r.code == E_DUP && r.error_line == 4u); neg_count++;
+        r = check_str("1 #NS 0 T\n2 #NS 0 mk\n0 #ES 0\n#AX 2 0\n#IND 0 1 0 1 2 0\n");
+        assert(r.code == E_DUP && r.error_line == 5u); neg_count++;
+        r = check_str("1 #NS 0 T\n0 #ES 0\n#IND 0 1 0 1 1 0\n");
+        assert(r.code == E_DUP && r.error_line == 3u); neg_count++;
+
+        /* Zero-cap/non-NUL progress: zero-length inputs never dereference buf */
+        r = l4k_check_export(&kernel, NULL, 0u);
+        assert(r.code == E_OK && r.decls_checked == 0u && r.axiom_count == 0u);
+        assert(r.names_used == 1u && r.levels_used == 1u && r.exprs_used == 0u);
+        assert(r.str_bytes_used == 0u && r.error_line == 0u);
+        r = l4k_check_export(&kernel, (const uint8_t *)"", 0u);
+        assert(r.code == E_OK && r.decls_checked == 0u && r.error_line == 0u);
+        r = l4k_check_export_strict(&kernel, NULL, 0u);
+        assert(r.code == E_OK && r.decls_checked == 0u && r.axiom_count == 0u);
+        assert(r.error_line == 0u);
+
+        r = check_str("\n\n   \n\t\n");
+        assert(r.code == E_OK && r.decls_checked == 0u && r.error_line == 0u);
+        assert(r.names_used == 1u && r.levels_used == 1u);
+        assert(r.exprs_used == 0u && r.str_bytes_used == 0u);
+
+        /* Prior state must be fully reset by a zero-cap call */
+        r = check_str("1 #NS 0 P\n0 #ES 0\n#AX 1 0\n");
+        assert(r.code == E_OK && r.decls_checked == 1u && r.axiom_count == 1u);
+        r = l4k_check_export(&kernel, NULL, 0u);
+        assert(r.code == E_OK && r.decls_checked == 0u && r.axiom_count == 0u);
+        assert(r.names_used == 1u && r.levels_used == 1u);
+        assert(r.exprs_used == 0u && r.error_line == 0u);
+
+        r = check_str("1 #BOGUS 0 0\n");
+        assert(r.code == E_PARSE && r.error_line == 1u);
+        r = l4k_check_export(&kernel, NULL, 0u);
+        assert(r.code == E_OK && r.error_line == 0u && r.names_used == 1u);
+
+        r = check_str_strict("");
+        assert(r.code == E_OK && r.decls_checked == 0u && r.axiom_count == 0u);
+        assert(r.error_line == 0u);
+    }
 
     /* 4. Real Lean 4.37.0 C++-kernel-verified corpora via l4k_check_export_strict */
     const char *corp_names[3] = {
