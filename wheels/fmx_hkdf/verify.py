@@ -128,6 +128,15 @@ int main(void) {
     uint8_t prk_bad[31];
     assert(hkdf_extract(salt1, sizeof(salt1), ikm1, sizeof(ikm1), prk_bad, 31)
         == HkdfError_InvalidLength);
+    uint8_t prk_len_buf[64];
+    memset(prk_len_buf, 0, sizeof(prk_len_buf));
+    static const size_t bad_prk_lens[] = { 0u, 31u, 33u, 64u };
+    for (size_t bi = 0; bi < sizeof(bad_prk_lens) / sizeof(bad_prk_lens[0]); bi++) {
+        assert(hkdf_extract(salt1, sizeof(salt1), ikm1, sizeof(ikm1),
+            prk_len_buf, bad_prk_lens[bi]) == HkdfError_InvalidLength);
+        assert(hkdf_expand(prk_len_buf, bad_prk_lens[bi], info1, sizeof(info1),
+            prk_len_buf, 1) == HkdfError_InvalidLength);
+    }
     uint8_t prk[32];
     assert(hkdf_extract(salt1, sizeof(salt1), ikm1, sizeof(ikm1), prk, 32)
         == HkdfError_Ok);
@@ -141,6 +150,27 @@ int main(void) {
         == HkdfError_Ok);
     assert(hkdf_expand(prk, 32, info1, sizeof(info1), huge, 0)
         == HkdfError_Ok);
+
+    /* Aliasing contract: multi-block output overlapped with prk is not polluted */
+    {
+        uint8_t okm_ref[64];
+        assert(hkdf_expand(prk, 32, info1, sizeof(info1), okm_ref, 64) == HkdfError_Ok);
+        uint8_t alias_same[64];
+        memset(alias_same, 0, sizeof(alias_same));
+        memcpy(alias_same, prk, 32);
+        assert(hkdf_expand(alias_same, 32, info1, sizeof(info1), alias_same, 64)
+            == HkdfError_Ok);
+        assert(memcmp(alias_same, okm_ref, 64) == 0);
+        uint8_t okm_part_ref[60];
+        assert(hkdf_expand(prk, 32, info1, sizeof(info1), okm_part_ref, 60)
+            == HkdfError_Ok);
+        uint8_t overlap[64];
+        memset(overlap, 0, sizeof(overlap));
+        memcpy(overlap, prk, 32);
+        assert(hkdf_expand(overlap, 32, info1, sizeof(info1), overlap + 4, 60)
+            == HkdfError_Ok);
+        assert(memcmp(overlap + 4, okm_part_ref, 60) == 0);
+    }
 
     /* Tamper sensitivity: one flipped PRK bit changes full OKM */
     uint8_t prk_t[32];
