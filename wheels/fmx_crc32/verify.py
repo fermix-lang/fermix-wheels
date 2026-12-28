@@ -4,13 +4,54 @@
 from __future__ import annotations
 
 import argparse
+import random
 import shlex
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_crc32.fmx"
+
+
+def _c_u8_array(name: str, data: bytes) -> str:
+    body = ", ".join(f"0x{b:02X}" for b in data) if data else "0"
+    return f"static const uint8_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u32_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint32_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _crc32c_reference(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if (crc & 1) else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def _crc_diff_header() -> str:
+    assert zlib.crc32(b"123456789") & 0xFFFFFFFF == 0xCBF43926
+    assert _crc32c_reference(b"123456789") == 0xE3069283
+    pool = bytes(random.Random(0x183).randrange(256) for _ in range(257))
+    ieee: list[int] = []
+    castagnoli: list[int] = []
+    for n in range(258):
+        data = bytes(pool[(j + n) % 257] for j in range(n))
+        ieee.append(zlib.crc32(data) & 0xFFFFFFFF)
+        castagnoli.append(_crc32c_reference(data))
+    lines = [
+        "#pragma once\n",
+        "#define CRC_DIFF_CASE_COUNT 258\n",
+        _c_u8_array("crc_diff_pool", pool),
+        _c_u32_array("crc_diff_ieee", ieee),
+        _c_u32_array("crc_diff_castagnoli", castagnoli),
+    ]
+    return "".join(lines)
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
@@ -19,6 +60,8 @@ HOST_C_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "crc_diff_vectors.h"
 
 typedef uint64_t (*fn_u64_t)(void);
 typedef void (*fn_state_t)(void *);
@@ -155,6 +198,39 @@ int main(int argc, char **argv) {
     fn_reset(st);
     assert(fn_bytes(st) == 0);
     assert((uint32_t)fn_finalize(st) == 0x00000000U);
+
+    // 4. Seeded 0..257B differential vs Python zlib.crc32 + reference CRC-32C
+    uint8_t buf[257];
+    for (int n = 0; n <= 257; n++) {
+        for (int j = 0; j < n; j++) {
+            buf[j] = crc_diff_pool[(j + n) % 257];
+        }
+        fn_init_ieee(st);
+        for (int j = 0; j < n; j++) {
+            fn_update(st, (int64_t)buf[j]);
+        }
+        assert(fn_bytes(st) == (int64_t)n);
+        assert((uint32_t)fn_finalize(st) == crc_diff_ieee[n]);
+
+        fn_init_c(st);
+        for (int j = 0; j < n; j++) {
+            fn_update(st, (int64_t)buf[j]);
+        }
+        assert(fn_bytes(st) == (int64_t)n);
+        assert((uint32_t)fn_finalize(st) == crc_diff_castagnoli[n]);
+    }
+
+    // Chunked streaming must match one-shot at every split point
+    for (int split = 0; split <= 257; split += 17) {
+        fn_init_ieee(st);
+        for (int j = 0; j < split; j++) {
+            fn_update(st, (int64_t)buf[j]);
+        }
+        for (int j = split; j < 257; j++) {
+            fn_update(st, (int64_t)buf[j]);
+        }
+        assert((uint32_t)fn_finalize(st) == crc_diff_ieee[257]);
+    }
     free(st);
 
     dlclose(handle);
@@ -212,6 +288,8 @@ def main() -> int:
             cwd=work,
         )
 
+        (work / "crc_diff_vectors.h").write_text(_crc_diff_header(), encoding="utf-8")
+
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
         host_bin = work / "host_c"
@@ -225,6 +303,7 @@ def main() -> int:
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
+                f"-I{work}",
                 str(host_c),
                 "-ldl",
                 "-o",

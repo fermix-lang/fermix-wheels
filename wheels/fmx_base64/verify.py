@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import random
 import shlex
 import subprocess
 import tempfile
@@ -12,6 +14,44 @@ from pathlib import Path
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_base64.fmx"
 
+
+def _c_u8_array(name: str, data: list[int] | bytes) -> str:
+    body = ", ".join(f"0x{b:02X}" for b in data) if data else "0"
+    return f"static const uint8_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u32_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint32_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u16_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint16_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _base64_diff_header() -> str:
+    pool = bytes(random.Random(0x182).randrange(256) for _ in range(257))
+    expected_pool: list[str] = []
+    offs: list[int] = []
+    lens: list[int] = []
+    for n in range(258):
+        data = bytes(pool[(j + n) % 257] for j in range(n))
+        enc = base64.b64encode(data).decode("ascii")
+        offs.append(len(expected_pool))
+        lens.append(len(enc))
+        expected_pool.extend(enc)
+    escaped = "".join(ch if ch not in ('"', "\\") else "\\" + ch for ch in expected_pool)
+    lines = [
+        "#pragma once\n",
+        "#define B64_DIFF_CASE_COUNT 258\n",
+        _c_u8_array("b64_diff_pool", pool),
+        f'static const char b64_diff_expected[{len(expected_pool) + 1}] = "{escaped}";\n',
+        _c_u32_array("b64_diff_off", offs),
+        _c_u16_array("b64_diff_len", lens),
+    ]
+    return "".join(lines)
+
 HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <dlfcn.h>
@@ -19,6 +59,8 @@ HOST_C_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "b64_diff_vectors.h"
 
 typedef uint64_t (*fn_u64_t)(void);
 typedef void (*fn_init_t)(void *, int64_t, int64_t);
@@ -331,6 +373,82 @@ int main(int argc, char **argv) {
     assert(raw->out_buf[1023] == '8');
     cases++;
 
+    // 8b. Seeded 0..257B differential vs Python base64 (Standard + URL-safe)
+    uint8_t diff_in[257];
+    char exp_buf[512];
+    char url_buf[512];
+    for (int n = 0; n <= 257; n++) {
+        for (int j = 0; j < n; j++) {
+            diff_in[j] = b64_diff_pool[(j + n) % 257];
+        }
+        uint32_t off = b64_diff_off[n];
+        uint32_t elen = b64_diff_len[n];
+        char *exp = exp_buf;
+        for (uint32_t k = 0; k < elen; k++) {
+            exp[k] = b64_diff_expected[off + k];
+        }
+        exp[elen] = '\0';
+        assert(run_encode(st, fn_init_enc, fn_enc_byte, fn_enc_fin, fn_out_len, fn_out_byte,
+                          0, 1, diff_in, (size_t)n, enc, sizeof(enc)) == 0);
+        assert(strlen(enc) == elen && memcmp(enc, exp, elen) == 0);
+        assert(run_decode(st, fn_init_dec, fn_dec_byte, fn_dec_fin, fn_out_len, fn_out_byte,
+                          0, 1, exp, dec, sizeof(dec), &dec_n) == 0);
+        assert(dec_n == (size_t)n && memcmp(dec, diff_in, dec_n) == 0);
+
+        char *url = url_buf;
+        size_t ulen = 0;
+        for (uint32_t k = 0; k < elen; k++) {
+            char ch = exp[k];
+            if (ch == '=') {
+                continue;
+            }
+            if (ch == '+') {
+                ch = '-';
+            } else if (ch == '/') {
+                ch = '_';
+            }
+            url[ulen++] = ch;
+        }
+        url[ulen] = '\0';
+        assert(run_encode(st, fn_init_enc, fn_enc_byte, fn_enc_fin, fn_out_len, fn_out_byte,
+                          1, 0, diff_in, (size_t)n, enc, sizeof(enc)) == 0);
+        assert(strlen(enc) == ulen && memcmp(enc, url, ulen) == 0);
+        assert(run_decode(st, fn_init_dec, fn_dec_byte, fn_dec_fin, fn_out_len, fn_out_byte,
+                          1, 0, url, dec, sizeof(dec), &dec_n) == 0);
+        assert(dec_n == (size_t)n && memcmp(dec, diff_in, dec_n) == 0);
+        cases++;
+    }
+
+    // 8c. Deterministic bad-padding rejection matrix
+    typedef struct {
+        const char *in;
+        int64_t url_safe;
+        int64_t req_pad;
+        int64_t expect;
+    } BadPadCase;
+    const BadPadCase bad_pad[] = {
+        {"Zg", 0, 1, -7},
+        {"Zg=", 0, 1, -6},
+        {"Zg===", 0, 1, -4},
+        {"Zg====", 0, 1, -4},
+        {"Zm9v=", 0, 1, -3},
+        {"Zm9v==", 0, 1, -3},
+        {"Zg==Zg==", 0, 1, -4},
+        {"=AAA", 0, 1, -3},
+        {"AA=A", 0, 1, -4},
+        {"AA=", 0, 1, -6},
+        {"Zg=", 1, 0, -6},
+        {"Zg==-", 1, 0, -4},
+    };
+    for (size_t i = 0; i < sizeof(bad_pad) / sizeof(bad_pad[0]); i++) {
+        int64_t rc = run_decode(st, fn_init_dec, fn_dec_byte, fn_dec_fin,
+                                fn_out_len, fn_out_byte, bad_pad[i].url_safe,
+                                bad_pad[i].req_pad, bad_pad[i].in,
+                                dec, sizeof(dec), &dec_n);
+        assert(rc == bad_pad[i].expect);
+        cases++;
+    }
+
     // 9. NULL pointers and corrupted struct state fail closed under ASan/UBSan
     assert(fn_out_len(NULL) == -10);
     assert(fn_enc_byte(NULL, 65) == -10);
@@ -440,6 +558,8 @@ def main() -> int:
             cwd=work,
         )
 
+        (work / "b64_diff_vectors.h").write_text(_base64_diff_header(), encoding="utf-8")
+
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
         host_bin = work / "host_c"
@@ -453,6 +573,7 @@ def main() -> int:
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
+                f"-I{work}",
                 str(host_c),
                 "-ldl",
                 "-o",
