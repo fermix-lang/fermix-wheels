@@ -84,6 +84,93 @@ int main(void) {
     assert(cli_count_tokens((const uint8_t *)"--=val", 6, &bad_cnt) == -2);
     assert(cli_count_tokens((const uint8_t *)"\"abc\"def", 8, &bad_cnt) == -3);
     assert(cli_count_tokens((const uint8_t *)"--k=\"a\"b", 8, &bad_cnt) == -3);
+    assert(cli_count_tokens((const uint8_t *)"'unclosed", 9, &bad_cnt) == -1);
+    assert(cli_count_tokens((const uint8_t *)"'a'b", 4, &bad_cnt) == -3);
+    assert(cli_count_tokens((const uint8_t *)"--=", 3, &bad_cnt) == -2);
+    uint32_t dash_cnt = 0;
+    assert(cli_count_tokens((const uint8_t *)"---", 3, &dash_cnt) == 0);
+    assert(dash_cnt == 1);
+
+    // 3. Empty input and whitespace-only input
+    uint32_t empty_cnt = 99;
+    assert(cli_count_tokens((const uint8_t *)"", 0, &empty_cnt) == 0);
+    assert(empty_cnt == 0);
+    assert(cli_count_tokens((const uint8_t *)" \t\r\n ", 5, &empty_cnt) == 0);
+    assert(empty_cnt == 0);
+
+    assert(cli_parser_init(&p) == 0);
+    assert(cli_next_token((const uint8_t *)"", 0, &p, &t) == 0);
+    assert(t.kind == 0 && t.quoted == 0 && t.key_len == 0 && t.val_len == 0);
+    assert(cli_next_token((const uint8_t *)" \t\r\n ", 5, &p, &t) == 0);
+    assert(t.kind == 0 && t.quoted == 0 && t.key_len == 0 && t.val_len == 0);
+
+    // 4. Bare/repeated -- terminator and post-terminator quoted positional
+    assert(cli_count_tokens((const uint8_t *)"--", 2, &empty_cnt) == 0);
+    assert(empty_cnt == 1);
+    assert(cli_count_tokens((const uint8_t *)"-- ", 3, &empty_cnt) == 0);
+    assert(empty_cnt == 1);
+    assert(cli_count_tokens((const uint8_t *)"-- --", 5, &empty_cnt) == 0);
+    assert(empty_cnt == 2);
+    assert(cli_count_tokens((const uint8_t *)"-- -x --flag=1", 14, &empty_cnt) == 0);
+    assert(empty_cnt == 3);
+
+    assert(cli_parser_init(&p) == 0);
+    const char *post = "-- -x \"a b\"";
+    const uint8_t *psrc = (const uint8_t *)post;
+    size_t plen = strlen(post);
+    assert(cli_count_tokens(psrc, plen, &empty_cnt) == 0);
+    assert(empty_cnt == 3);
+    assert(cli_next_token(psrc, plen, &p, &t) == 1);
+    assert(t.kind == 5 && t.key_len == 2);
+    assert(cli_next_token(psrc, plen, &p, &t) == 1);
+    assert(t.kind == 4 && t.key_len == 2 && memcmp(psrc + t.key_start, "-x", 2) == 0);
+    assert(cli_next_token(psrc, plen, &p, &t) == 1);
+    assert(t.kind == 4 && t.quoted == 1 && t.key_len == 3);
+    assert(memcmp(psrc + t.key_start, "a b", 3) == 0);
+    assert(cli_next_token(psrc, plen, &p, &t) == 0);
+
+    // 5. Unknown flags, missing/empty option values, bundled short flags, lone '-'
+    const char *edge = "--unknown --empty= --mode - -- -x \"quoted after term\"";
+    const uint8_t *esrc = (const uint8_t *)edge;
+    size_t elen = strlen(edge);
+    assert(cli_count_tokens(esrc, elen, &empty_cnt) == 0);
+    assert(empty_cnt == 7);
+
+    assert(cli_parser_init(&p) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 1 && t.quoted == 0 && t.key_len == 7 && t.val_len == 0);
+    assert(memcmp(esrc + t.key_start, "unknown", 7) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 2 && t.quoted == 0 && t.key_len == 5 && t.val_len == 0);
+    assert(memcmp(esrc + t.key_start, "empty", 5) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 1 && t.key_len == 4 && memcmp(esrc + t.key_start, "mode", 4) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 4 && t.key_len == 1 && esrc[t.key_start] == '-');
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 5 && t.key_len == 2);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 4 && t.key_len == 2 && memcmp(esrc + t.key_start, "-x", 2) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 1);
+    assert(t.kind == 4 && t.quoted == 1 && t.key_len == 17);
+    assert(memcmp(esrc + t.key_start, "quoted after term", 17) == 0);
+    assert(cli_next_token(esrc, elen, &p, &t) == 0);
+
+    const char *bundled = "-abc -x - ---";
+    const uint8_t *bsrc = (const uint8_t *)bundled;
+    size_t blen = strlen(bundled);
+    assert(cli_count_tokens(bsrc, blen, &empty_cnt) == 0);
+    assert(empty_cnt == 4);
+    assert(cli_parser_init(&p) == 0);
+    assert(cli_next_token(bsrc, blen, &p, &t) == 1);
+    assert(t.kind == 3 && t.key_len == 3 && memcmp(bsrc + t.key_start, "abc", 3) == 0);
+    assert(cli_next_token(bsrc, blen, &p, &t) == 1);
+    assert(t.kind == 3 && t.key_len == 1 && bsrc[t.key_start] == 'x');
+    assert(cli_next_token(bsrc, blen, &p, &t) == 1);
+    assert(t.kind == 4 && t.key_len == 1 && bsrc[t.key_start] == '-');
+    assert(cli_next_token(bsrc, blen, &p, &t) == 1);
+    assert(t.kind == 1 && t.key_len == 1 && bsrc[t.key_start] == '-');
+    assert(cli_next_token(bsrc, blen, &p, &t) == 0);
 
     printf("[fmx_cli_args] PASS: flags/options/quoted/-- terminator + adversarial rejections");
     return 0;

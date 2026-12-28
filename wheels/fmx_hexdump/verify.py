@@ -28,6 +28,8 @@ void fermix_trap_code(uint32_t code) {
     abort();
 }
 
+/* __FMX_HEXDUMP_CORPUS_DEFS__ */
+
 int main(void) {
     /* 1. Canonical hexdump -C full 16-byte line */
     const uint8_t sample16[16] = {
@@ -91,10 +93,229 @@ int main(void) {
     assert(b16.err == HexErr_Ok && b16.written == 79);
     assert(memcmp(line, expected16, 79) == 0);
 
+    /* 6. Deterministic boundary/binary corpus versus Python oracles */
+/* __FMX_HEXDUMP_CORPUS_CALLS__ */
+
     printf("[fmx_hexdump] PASS: canonical hexdump -C + hex_encode/decode + 5 adversarial PoCs\n");
     return 0;
 }
 """
+
+
+_HEXDUMP_CORPUS_C_HELPERS = r"""
+static void hd_check_line(
+    const uint8_t *chunk, size_t chunk_len, uint64_t offset,
+    const uint8_t *exp, size_t exp_len
+) {
+    uint8_t out[96];
+    HexResult r = hexdump_line(offset, chunk, chunk_len, out, sizeof(out));
+    assert(r.err == HexErr_Ok && r.written == exp_len);
+    assert(memcmp(out, exp, exp_len) == 0);
+    if (exp_len > 0) {
+        assert(
+            hexdump_line(offset, chunk, chunk_len, out, exp_len - 1).err
+            == HexErr_BufferTooSmall
+        );
+    }
+    HexResult exact = hexdump_line(offset, chunk, chunk_len, out, exp_len);
+    assert(exact.err == HexErr_Ok && exact.written == exp_len);
+}
+
+static void hd_check_too_large(const uint8_t *chunk) {
+    uint8_t out[96];
+    assert(hexdump_line(0, chunk, 17, out, sizeof(out)).err == HexErr_ChunkTooLarge);
+}
+
+static void hd_check_encode(
+    const uint8_t *src, size_t src_len, const uint8_t *exp, size_t exp_len, int upper
+) {
+    uint8_t enc[64];
+    uint8_t dec[64];
+    HexResult r = hex_encode(src, src_len, enc, sizeof(enc), upper != 0);
+    assert(r.err == HexErr_Ok && r.written == exp_len);
+    assert(memcmp(enc, exp, exp_len) == 0);
+    if (exp_len > 0) {
+        assert(
+            hex_encode(src, src_len, enc, exp_len - 1, upper != 0).err
+            == HexErr_BufferTooSmall
+        );
+    }
+    HexResult exact = hex_encode(src, src_len, enc, exp_len, upper != 0);
+    assert(exact.err == HexErr_Ok && exact.written == exp_len);
+    HexResult d = hex_decode(enc, exact.written, dec, sizeof(dec));
+    assert(d.err == HexErr_Ok && d.written == src_len);
+    assert(memcmp(dec, src, src_len) == 0);
+}
+
+static void hd_check_decode_err(const uint8_t *src, size_t src_len, HexErr exp) {
+    uint8_t out[32];
+    assert(hex_decode(src, src_len, out, sizeof(out)).err == exp);
+}
+"""
+
+_HEXDUMP_CORPUS_CHUNKS = (
+    b"",
+    b"\x00",
+    b"hello",
+    b"FMX1\x00\x01\x02\x03\x7F\x80ok!\n\xFFZ",
+    bytes(range(0, 15)),
+    bytes(range(0, 16)),
+    bytes(range(0x80, 0x90)),
+    b"\x00" * 15,
+    b"abcdefghijklmno",
+    b"0123456789abcdef",
+)
+
+_HEXDUMP_CORPUS_OFFSETS = (0, 0x10, 0x2A3B4C5D)
+
+_HEXDUMP_CORPUS_TOO_LARGE = (
+    bytes(range(0, 17)),
+    b"\x00" * 17,
+    b"\xFF" * 17,
+)
+
+_HEXDUMP_CORPUS_ENCODE = (
+    b"",
+    b"\x00",
+    b"\xFF",
+    b"\x00\x0F\x10\x9A\xAB\xCD\xEF",
+    b"0123456789abcde",
+    b"0123456789abcdef",
+    bytes(range(0x80, 0x90)),
+    bytes(range(0x00, 0x20)),
+)
+
+_HEXDUMP_CORPUS_BAD_DECODE = (
+    (b"0", "HexErr_OddHexLength"),
+    (b"012", "HexErr_OddHexLength"),
+    (b"0" * 15, "HexErr_OddHexLength"),
+    (b"0" * 17, "HexErr_OddHexLength"),
+    (b"0g", "HexErr_InvalidHexChar"),
+    (b"g0", "HexErr_InvalidHexChar"),
+    (b"\x00\x00", "HexErr_InvalidHexChar"),
+    (b"00 0", "HexErr_InvalidHexChar"),
+    (b"00zz", "HexErr_InvalidHexChar"),
+    (b"000g", "HexErr_InvalidHexChar"),
+)
+
+
+def _hex_nibble_oracle(n: int, uppercase: bool) -> int:
+    v = n & 0x0F
+    if v < 10:
+        return 0x30 + v
+    return (0x41 if uppercase else 0x61) + (v - 10)
+
+
+def _hex_encode_oracle(src: bytes, uppercase: bool) -> bytes:
+    out = bytearray()
+    for b in src:
+        out.append(_hex_nibble_oracle(b >> 4, uppercase))
+        out.append(_hex_nibble_oracle(b & 0x0F, uppercase))
+    return bytes(out)
+
+
+def _hexdump_line_oracle(base_offset: int, chunk: bytes) -> bytes:
+    out = bytearray()
+    for shift in range(28, -1, -4):
+        out.append(_hex_nibble_oracle((base_offset >> shift) & 0x0F, False))
+    out.extend(b"  ")
+    for i in range(16):
+        if i < len(chunk):
+            b = chunk[i]
+            out.append(_hex_nibble_oracle(b >> 4, False))
+            out.append(_hex_nibble_oracle(b & 0x0F, False))
+        else:
+            out.extend(b"  ")
+        out.append(0x20)
+        if i == 7:
+            out.append(0x20)
+    out.extend(b" |")
+    for b in chunk:
+        out.append(b if 0x20 <= b <= 0x7E else 0x2E)
+    out.extend(b"|\n")
+    return bytes(out)
+
+
+def _render_hexdump_corpus() -> tuple[str, str]:
+    blob = bytearray()
+
+    def add(chunk: bytes) -> tuple[int, int]:
+        off = len(blob)
+        blob.extend(chunk)
+        return off, len(chunk)
+
+    line_calls: list[str] = []
+    for chunk in _HEXDUMP_CORPUS_CHUNKS:
+        c_off, c_len = add(chunk)
+        for offset in _HEXDUMP_CORPUS_OFFSETS:
+            exp = _hexdump_line_oracle(offset, chunk)
+            e_off, e_len = add(exp)
+            line_calls.append(
+                "    hd_check_line(HD_CORPUS + "
+                f"{c_off}, {c_len}, 0x{offset:x}ULL, HD_CORPUS + {e_off}, {e_len});"
+            )
+    large_calls: list[str] = []
+    for chunk in _HEXDUMP_CORPUS_TOO_LARGE:
+        l_off, l_len = add(chunk)
+        assert l_len == 17
+        large_calls.append(f"    hd_check_too_large(HD_CORPUS + {l_off});")
+    encode_calls: list[str] = []
+    for chunk in _HEXDUMP_CORPUS_ENCODE:
+        c_off, c_len = add(chunk)
+        for upper in (False, True):
+            exp = _hex_encode_oracle(chunk, upper)
+            e_off, e_len = add(exp)
+            encode_calls.append(
+                "    hd_check_encode(HD_CORPUS + "
+                f"{c_off}, {c_len}, HD_CORPUS + {e_off}, {e_len}, {int(upper)});"
+            )
+    bad_calls: list[str] = []
+    for chunk, enum_name in _HEXDUMP_CORPUS_BAD_DECODE:
+        c_off, c_len = add(chunk)
+        bad_calls.append(
+            f"    hd_check_decode_err(HD_CORPUS + {c_off}, {c_len}, {enum_name});"
+        )
+
+    if not blob:
+        blob.append(0)
+    defs = ["static const uint8_t HD_CORPUS[] = {"]
+    for idx in range(0, len(blob), 12):
+        row = ", ".join(f"0x{b:02x}" for b in blob[idx : idx + 12])
+        defs.append(f"    {row},")
+    defs.append("};")
+    defs.append(_HEXDUMP_CORPUS_C_HELPERS)
+    calls: list[str] = []
+    calls.extend(line_calls)
+    calls.extend(large_calls)
+    calls.extend(encode_calls)
+    calls.extend(bad_calls)
+    calls.append('    {')
+    calls.append('        uint8_t lbuf[5];')
+    calls.append(
+        '        HexResult ld = hex_decode((const uint8_t *)"68656c6c6f", 10, lbuf, 5);'
+    )
+    calls.append(
+        '        assert(ld.err == HexErr_Ok && ld.written == 5 && memcmp(lbuf, "hello", 5) == 0);'
+    )
+    calls.append('    }')
+    calls.append('    {')
+    calls.append('        uint8_t dbuf[5];')
+    calls.append(
+        '        assert(hex_decode((const uint8_t *)"68656C6C6F", 10, dbuf, 4).err '
+        "== HexErr_BufferTooSmall);"
+    )
+    calls.append(
+        '        HexResult d5 = hex_decode((const uint8_t *)"68656C6C6F", 10, dbuf, 5);'
+    )
+    calls.append('        assert(d5.err == HexErr_Ok && d5.written == 5);')
+    calls.append('    }')
+    c_nl = "\\n"
+    cases = len(line_calls) + len(encode_calls)
+    calls.append(
+        '    printf("[fmx_hexdump] PASS: deterministic oracle corpus '
+        f'({cases} line/encode cases + {len(large_calls) + len(bad_calls)} rejects){c_nl}");'
+    )
+    return "\n".join(defs), "\n".join(calls)
 
 
 def run(cmd: list[str], cwd: Path) -> None:
@@ -167,7 +388,13 @@ def main() -> int:
         )
 
         host_c = td / "host_fmx_hexdump.c"
-        host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        defs, calls = _render_hexdump_corpus()
+        host_c.write_text(
+            HOST_C_SOURCE.replace("/* __FMX_HEXDUMP_CORPUS_DEFS__ */", defs).replace(
+                "/* __FMX_HEXDUMP_CORPUS_CALLS__ */", calls
+            ),
+            encoding="utf-8",
+        )
         host_bin = td / "host_fmx_hexdump"
         san_flags = ["-fsanitize=address,undefined"] if os.name != "nt" else []
         run(

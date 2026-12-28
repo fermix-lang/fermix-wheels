@@ -28,6 +28,8 @@ void fermix_trap_code(uint32_t code) {
     abort();
 }
 
+/* __FMX_GREP_CORPUS_DEFS__ */
+
 int main(void) {
     const uint8_t log[] = "boot: ok\r\nxHCI: Probe\nERROR: LinkDown\nerror: timeout\n";
     const size_t ln = sizeof(log) - 1;
@@ -61,10 +63,213 @@ int main(void) {
     memset(evil_txt, 'a', sizeof(evil_txt));
     assert(!glob_match(evil_pat, sizeof(evil_pat) - 1, evil_txt, sizeof(evil_txt)));
 
+    /* 6. Deterministic binary/boundary corpus versus Python oracles */
+/* __FMX_GREP_CORPUS_CALLS__ */
+
     printf("[fmx_grep] PASS: line-span grep (-i/-v/-c) + O(N*M) glob ReDoS defense\n");
     return 0;
 }
 """
+
+
+_GREP_CORPUS_C_HELPERS = r"""
+static void grep_check_find(
+    const uint8_t *hay, size_t hlen, const uint8_t *needle, size_t nlen,
+    int ci, int exp_found, uint32_t exp_ln, uint32_t exp_off,
+    uint32_t exp_len, uint32_t exp_moff
+) {
+    GrepMatch m = grep_find_first(hay, hlen, needle, nlen, ci != 0);
+    assert((m.found ? 1 : 0) == exp_found);
+    if (exp_found) {
+        assert(m.line_num == exp_ln && m.line_offset == exp_off);
+        assert(m.line_len == exp_len && m.match_offset == exp_moff);
+    }
+}
+
+static void grep_check_counts(
+    const uint8_t *hay, size_t hlen, const uint8_t *needle, size_t nlen,
+    uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11
+) {
+    assert(grep_count_lines(hay, hlen, needle, nlen, false, false) == c00);
+    assert(grep_count_lines(hay, hlen, needle, nlen, true, false) == c10);
+    assert(grep_count_lines(hay, hlen, needle, nlen, false, true) == c01);
+    assert(grep_count_lines(hay, hlen, needle, nlen, true, true) == c11);
+}
+
+static void grep_check_glob(
+    const uint8_t *pat, size_t plen, const uint8_t *txt, size_t tlen, int exp
+) {
+    assert((glob_match(pat, plen, txt, tlen) ? 1 : 0) == exp);
+}
+"""
+
+_GREP_CORPUS_INPUTS = (
+    b"",
+    b"\x00",
+    b"abc",
+    b"abc\n",
+    b"abc\r\n",
+    b"a\nb\n",
+    b"\x00\x01ERROR\x00\nok\n",
+    bytes(range(0x00, 0x20)) + bytes(range(0x7F, 0x90)) + b"\n",
+    b"0123456789abcde",
+    b"0123456789abcde\n",
+    b"0123456789abcdef",
+    b"0123456789abcdef\n",
+    b"0123456789abcdefg",
+)
+
+_GREP_CORPUS_NEEDLES = (
+    b"",
+    b"a",
+    b"\x00",
+    b"0123456789abcdefg",
+    b"\n",
+)
+
+_GREP_CORPUS_GLOBS = (
+    (b"", b""),
+    (b"*", b""),
+    (b"*", b"abc"),
+    (b"?", b"\x00"),
+    (b"a?c", b"a\x00c"),
+    (b"*.fmx", b"0123456789abcdefg"),
+    (b"a*a*a*b", b"a" * 17),
+    (b"*\x00*", b"\x01\x00\x02"),
+    (b"0123456789abcde", b"0123456789abcde"),
+    (b"0123456789abcde?", b"0123456789abcdef"),
+    (b"0123456789abcdef", b"0123456789abcdefg"),
+)
+
+
+def _slice_contains_oracle(hay: bytes, start: int, end: int, needle: bytes, ci: bool) -> int:
+    if not needle:
+        return start
+    if end < start or end - start < len(needle):
+        return -1
+    hay_cmp = hay.lower() if ci else hay
+    needle_cmp = needle.lower() if ci else needle
+    return hay_cmp.find(needle_cmp, start, end)
+
+
+def _grep_find_oracle(hay: bytes, needle: bytes, ci: bool) -> tuple[bool, int, int, int, int]:
+    total = len(hay)
+    if total == 0:
+        return (False, 0, 0, 0, 0)
+    line_start = 0
+    line_num = 1
+    i = 0
+    while i <= total:
+        at_end = i == total
+        is_nl = not at_end and hay[i] == 0x0A
+        if at_end or is_nl:
+            if at_end and line_start == total:
+                break
+            line_end = i
+            if line_end > line_start and hay[line_end - 1] == 0x0D:
+                line_end -= 1
+            mpos = _slice_contains_oracle(hay, line_start, line_end, needle, ci)
+            if mpos >= 0:
+                return (True, line_num, line_start, line_end - line_start, mpos)
+            line_start = i + 1
+            line_num += 1
+        i += 1
+    return (False, 0, 0, 0, 0)
+
+
+def _grep_count_oracle(hay: bytes, needle: bytes, ci: bool, invert: bool) -> int:
+    total = len(hay)
+    if total == 0:
+        return 0
+    count = 0
+    line_start = 0
+    i = 0
+    while i <= total:
+        at_end = i == total
+        is_nl = not at_end and hay[i] == 0x0A
+        if at_end or is_nl:
+            if at_end and line_start == total:
+                break
+            line_end = i
+            if line_end > line_start and hay[line_end - 1] == 0x0D:
+                line_end -= 1
+            matched = _slice_contains_oracle(hay, line_start, line_end, needle, ci) >= 0
+            if matched != invert:
+                count += 1
+            line_start = i + 1
+        i += 1
+    return count
+
+
+def _glob_oracle(pattern: bytes, text: bytes) -> bool:
+    parts = []
+    for b in pattern:
+        if b == 0x2A:
+            parts.append(b".*")
+        elif b == 0x3F:
+            parts.append(b".")
+        else:
+            parts.append(re.escape(bytes((b,))))
+    return re.fullmatch(b"".join(parts), text, re.DOTALL) is not None
+
+
+def _render_grep_corpus() -> tuple[str, str]:
+    blob = bytearray()
+
+    def add(chunk: bytes) -> tuple[int, int]:
+        off = len(blob)
+        blob.extend(chunk)
+        return off, len(chunk)
+
+    in_refs = [add(x) for x in _GREP_CORPUS_INPUTS]
+    nd_refs = [add(x) for x in _GREP_CORPUS_NEEDLES]
+    glob_refs = [(add(p), add(t), _glob_oracle(p, t)) for p, t in _GREP_CORPUS_GLOBS]
+    if not blob:
+        blob.append(0)
+
+    defs = ["static const uint8_t GREP_CORPUS[] = {"]
+    for idx in range(0, len(blob), 12):
+        row = ", ".join(f"0x{b:02x}" for b in blob[idx : idx + 12])
+        defs.append(f"    {row},")
+    defs.append("};")
+    defs.append(_GREP_CORPUS_C_HELPERS)
+
+    calls: list[str] = []
+    cases = 0
+    for in_idx, (in_off, in_len) in enumerate(in_refs):
+        for nd_idx, (nd_off, nd_len) in enumerate(nd_refs):
+            hay = _GREP_CORPUS_INPUTS[in_idx]
+            needle = _GREP_CORPUS_NEEDLES[nd_idx]
+            for ci in (False, True):
+                found, ln, off, llen, moff = _grep_find_oracle(hay, needle, ci)
+                calls.append(
+                    "    grep_check_find(GREP_CORPUS + "
+                    f"{in_off}, {in_len}, GREP_CORPUS + {nd_off}, {nd_len}, "
+                    f"{int(ci)}, {int(found)}, {ln}, {off}, {llen}, {moff});"
+                )
+            c00 = _grep_count_oracle(hay, needle, False, False)
+            c10 = _grep_count_oracle(hay, needle, True, False)
+            c01 = _grep_count_oracle(hay, needle, False, True)
+            c11 = _grep_count_oracle(hay, needle, True, True)
+            calls.append(
+                "    grep_check_counts(GREP_CORPUS + "
+                f"{in_off}, {in_len}, GREP_CORPUS + {nd_off}, {nd_len}, "
+                f"{c00}, {c10}, {c01}, {c11});"
+            )
+            cases += 1
+    for pat_ref, txt_ref, exp in glob_refs:
+        p_off, p_len = pat_ref
+        t_off, t_len = txt_ref
+        calls.append(
+            "    grep_check_glob(GREP_CORPUS + "
+            f"{p_off}, {p_len}, GREP_CORPUS + {t_off}, {t_len}, {int(exp)});"
+        )
+    c_nl = "\\n"
+    calls.append(
+        '    printf("[fmx_grep] PASS: deterministic oracle corpus '
+        f'(%d grep pairs + {len(glob_refs)} glob cases){c_nl}", {cases});'
+    )
+    return "\n".join(defs), "\n".join(calls)
 
 
 def run(cmd: list[str], cwd: Path) -> None:
@@ -137,7 +342,13 @@ def main() -> int:
         )
 
         host_c = td / "host_fmx_grep.c"
-        host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
+        defs, calls = _render_grep_corpus()
+        host_c.write_text(
+            HOST_C_SOURCE.replace("/* __FMX_GREP_CORPUS_DEFS__ */", defs).replace(
+                "/* __FMX_GREP_CORPUS_CALLS__ */", calls
+            ),
+            encoding="utf-8",
+        )
         host_bin = td / "host_fmx_grep"
         san_flags = ["-fsanitize=address,undefined"] if os.name != "nt" else []
         run(
