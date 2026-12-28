@@ -300,13 +300,18 @@ export "C" fn hkdf_expand(prk: [u8], info: [u8], inout okm: [u8]) -> HkdfError {
     if okm.len > 8160 {
         return HkdfError.OutputTooLong;
     }
+    // Snapshot PRK before writing OKM so overlapping prk/okm buffers stay safe.
+    var prk_copy: [u8; 32] = @zeroed();
+    for i in 0..32 {
+        prk_copy[i] = prk[i];
+    }
     var t: [u8; 32] = @zeroed();
     var t_len: usize = 0;
     var done: usize = 0;
     var counter: u32 = 1;
     while done < okm.len {
         var h: HmacState = @zeroed();
-        hmac_init(inout h, prk);
+        hmac_init(inout h, prk_copy);
         if t_len > 0 {
             hmac_update(inout h, t);
         }
