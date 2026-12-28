@@ -178,6 +178,10 @@ export "C" fn pb_tag_decode(buf: [u8], offset: u32) -> PbTag {
         out.err = PbErr.InvalidFieldNumber;
         return out;
     }
+    if field_u64 >= 19000 && field_u64 <= 19999 {
+        out.err = PbErr.InvalidFieldNumber;
+        return out;
+    }
 
     out.field_num = field_u64 as u32;
     out.wire_type = wt;
