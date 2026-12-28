@@ -262,29 +262,35 @@ def check_pr_metadata(
     labels = _parse_pr_labels(pr_labels)
     errors: list[str] = []
     title = pr_title.strip()
-    if title and not CONVENTIONAL_TITLE_RE.match(title):
+    if not title:
+        errors.append("PR title must not be empty.")
+    elif not CONVENTIONAL_TITLE_RE.match(title):
         errors.append(
             f"PR title `{title}` must follow English Conventional Commits "
             "(e.g. `feat(wheel): add fmx_crc32`)."
         )
-    if pr_body and "human:fast-track" not in labels:
-        zh_details = re.search(
-            r"(?ms)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>.*?</details>",
-            pr_body,
-        )
-        if zh_details is None:
-            errors.append(
-                "PR body must include a `<details><summary>简体中文</summary>...</details>` "
-                "section before `## Summary`."
+    body = pr_body.strip()
+    if "human:fast-track" not in labels:
+        if not body:
+            errors.append("PR body must not be empty.")
+        else:
+            zh_details = re.search(
+                r"(?ms)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>.*?</details>",
+                body,
             )
-        if "## Summary" not in pr_body:
-            errors.append("PR body must include an English `## Summary` section.")
-        elif zh_details is not None and zh_details.start() > pr_body.index("## Summary"):
-            errors.append(
-                "PR body must place `<details><summary>简体中文</summary>` before `## Summary`."
-            )
-        if "## Verification" not in pr_body or "- [" not in pr_body:
-            errors.append("PR body must include a `## Verification` checklist with checkboxes.")
+            if zh_details is None:
+                errors.append(
+                    "PR body must include a `<details><summary>简体中文</summary>...</details>` "
+                    "section before `## Summary`."
+                )
+            if "## Summary" not in body:
+                errors.append("PR body must include an English `## Summary` section.")
+            elif zh_details is not None and zh_details.start() > body.index("## Summary"):
+                errors.append(
+                    "PR body must place `<details><summary>简体中文</summary>` before `## Summary`."
+                )
+            if "## Verification" not in body or "- [" not in body:
+                errors.append("PR body must include a `## Verification` checklist with checkboxes.")
     return errors
 
 
