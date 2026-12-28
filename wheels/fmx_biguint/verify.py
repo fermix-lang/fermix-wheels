@@ -664,7 +664,16 @@ static void test_corrupted_c_abi_inputs(void) {
         assert(big_sub_sat(bad, one, &out) == BigUintErr_CapacityExceeded);
         check_zero(&out);
         out = from_u64(7);
+        assert(big_sub_sat(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_sub_checked(bad, one, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
         assert(big_sub_checked(one, bad, &out) == BigUintErr_CapacityExceeded);
+        check_zero(&out);
+        out = from_u64(7);
+        assert(big_mul(bad, one, &out) == BigUintErr_CapacityExceeded);
         check_zero(&out);
         out = from_u64(7);
         assert(big_mul(one, bad, &out) == BigUintErr_CapacityExceeded);
@@ -693,8 +702,14 @@ static void test_corrupted_c_abi_inputs(void) {
         check_zero(&q);
         check_zero(&r);
         q = from_u64(9);
+        assert(big_div(bad, one, &q) == BigUintErr_CapacityExceeded);
+        check_zero(&q);
+        q = from_u64(9);
         assert(big_div(one, bad, &q) == BigUintErr_CapacityExceeded);
         check_zero(&q);
+        r = from_u64(9);
+        assert(big_mod(bad, one, &r) == BigUintErr_CapacityExceeded);
+        check_zero(&r);
         r = from_u64(9);
         assert(big_mod(one, bad, &r) == BigUintErr_CapacityExceeded);
         check_zero(&r);
@@ -704,12 +719,18 @@ static void test_corrupted_c_abi_inputs(void) {
         assert(big_to_decimal(bad, buf, sizeof(buf), &n) == BigUintErr_CapacityExceeded);
         assert(n == 0);
 
-        assert(big_cmp(bad, one) == 0);
-        assert(big_cmp(one, bad) == 0);
-        assert(big_beq(bad, bad) == 0);
-        assert(big_ble(bad, one) == 0);
-        assert(big_is_zero(bad) == 0);
-        assert(big_bit_len(bad) == 0);
+        // i64 comparison/predicate exports use the unified -2 error sentinel
+        // (never a valid cmp result in {-1,0,1}, bool in {0,1}, or bit_len >= 0).
+        assert(big_cmp(bad, one) == -2);
+        assert(big_cmp(one, bad) == -2);
+        assert(big_cmp(bad, bad) == -2);
+        assert(big_beq(bad, one) == -2);
+        assert(big_beq(one, bad) == -2);
+        assert(big_beq(bad, bad) == -2);
+        assert(big_ble(bad, one) == -2);
+        assert(big_ble(one, bad) == -2);
+        assert(big_is_zero(bad) == -2);
+        assert(big_bit_len(bad) == -2);
     }
 
     // Non-canonical zero divisors (e.g. [0, 0] with len=2) are normalized and
