@@ -103,6 +103,17 @@ static void *must_sym(void *handle, const char *name) {
     return sym;
 }
 
+static void put_u32_le(uint8_t *buf, size_t off, uint32_t v) {
+    buf[off] = (uint8_t)(v & 0xFFU);
+    buf[off + 1] = (uint8_t)((v >> 8) & 0xFFU);
+    buf[off + 2] = (uint8_t)((v >> 16) & 0xFFU);
+    buf[off + 3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void fix_pkg_header_crc(uint8_t *buf) {
+    put_u32_le(buf, 36, asset_ieee_crc32(buf, 40, 0, 36));
+}
+
 static uint32_t crc32_via_dep(void *crc_handle, const uint8_t *buf, size_t len) {
     fn_u64_t fn_size = nullptr;
     fn_u64_t fn_align = nullptr;
@@ -286,6 +297,111 @@ int main(int argc, char **argv) {
         assert(asset_pkg_validate(bad_buf, bad_len, &entry_count) < 0);
         free(bad_buf);
     }
+
+    // 8. Deterministic corrupted FMXPKG1 header corpus (bad magic / short / version /
+    // reserved / toc_offset / header CRC / extreme counts / truncated payload)
+    static const uint8_t bad_magic_bytes[8] = {'X', 'F', 'M', 'X', 'X', 'X', '2', 1};
+    for (int i = 0; i < 8; i++) {
+        memcpy(tampered, pkg, pkg_len);
+        tampered[i] = bad_magic_bytes[i];
+        assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -2);
+    }
+    static const size_t short_pkg_lens[] = {0, 1, 7, 8, 16, 39};
+    for (size_t i = 0; i < sizeof(short_pkg_lens) / sizeof(short_pkg_lens[0]); i++) {
+        assert(asset_pkg_validate(pkg, short_pkg_lens[i], &entry_count) == -1);
+    }
+    assert(asset_pkg_validate(pkg, pkg_len - 1, &entry_count) == -4);
+    static const uint32_t bad_versions[] = {0, 2, 0xFFFFFFFFU};
+    for (size_t i = 0; i < sizeof(bad_versions) / sizeof(bad_versions[0]); i++) {
+        memcpy(tampered, pkg, pkg_len);
+        put_u32_le(tampered, 8, bad_versions[i]);
+        assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -3);
+    }
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 20, 1);
+    assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -10);
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 24, 48);
+    assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -7);
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 36, (uint32_t)(asset_ieee_crc32(pkg, pkg_len, 0, 36) ^ 1U));
+    assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -5);
+
+    static const uint32_t bad_entry_counts[] = {0xFFFFFFFFU, 65537U, 65536U, 0};
+    for (size_t i = 0; i < sizeof(bad_entry_counts) / sizeof(bad_entry_counts[0]); i++) {
+        memcpy(tampered, pkg, pkg_len);
+        put_u32_le(tampered, 16, bad_entry_counts[i]);
+        fix_pkg_header_crc(tampered);
+        assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -7);
+    }
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 32, 0xFFFFFFFFU);  // strtab_size beyond image
+    fix_pkg_header_crc(tampered);
+    assert(asset_pkg_validate(tampered, pkg_len, &entry_count) == -7);
+
+    // Truncated payload with intact header CRC still fails bounds checks (-7)
+    static const size_t payload_cuts[] = {8, 16, 24, 32, 64};
+    for (size_t i = 0; i < sizeof(payload_cuts) / sizeof(payload_cuts[0]); i++) {
+        assert(asset_pkg_validate(pkg, pkg_len - payload_cuts[i], &entry_count) == -7);
+    }
+
+    // asset_pkg_lookup error propagation for corrupted headers
+    AssetSpan err_span = {0};
+    assert(asset_pkg_lookup(pkg, 39, (const uint8_t *)p_loc, strlen(p_loc), &err_span) == -1);
+    memcpy(tampered, pkg, pkg_len);
+    tampered[0] = 'X';
+    assert(asset_pkg_lookup(tampered, pkg_len, (const uint8_t *)p_loc, strlen(p_loc), &err_span)
+           == -2);
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 8, 2);
+    assert(
+        asset_pkg_lookup(tampered, pkg_len, (const uint8_t *)p_loc, strlen(p_loc), &err_span) == -3
+    );
+    memcpy(tampered, pkg, pkg_len);
+    put_u32_le(tampered, 8, 1);
+    put_u32_le(tampered, 12, 1);
+    assert(
+        asset_pkg_lookup(tampered, pkg_len, (const uint8_t *)p_loc, strlen(p_loc), &err_span) == -10
+    );
+
+    // 9. FMXENC1 corrupted magic / version / truncated-payload corpus
+    uint8_t *bad_tbl = (uint8_t *)malloc(enc_len);
+    assert(bad_tbl != nullptr);
+    static const size_t short_tbl_lens[] = {0, 1, 8, 15};
+    for (size_t i = 0; i < sizeof(short_tbl_lens) / sizeof(short_tbl_lens[0]); i++) {
+        assert(asset_enc_validate(enc_ptr, short_tbl_lens[i], &glyph_count) == -1);
+    }
+    assert(asset_enc_lookup(enc_ptr, 0, 0x41U, &gv) == -1);
+    static const uint8_t bad_enc_magic[8] = {'X', 'F', 'M', 'X', 'X', 'X', '2', 1};
+    for (int i = 0; i < 8; i++) {
+        memcpy(bad_tbl, enc_ptr, enc_len);
+        bad_tbl[i] = bad_enc_magic[i];
+        assert(asset_enc_validate(bad_tbl, enc_len, &glyph_count) == -2);
+        assert(asset_enc_lookup(bad_tbl, enc_len, 0x41U, &gv) == -2);
+    }
+    static const uint16_t bad_enc_versions[] = {0, 2, 0xFFFF};
+    for (size_t i = 0; i < sizeof(bad_enc_versions) / sizeof(bad_enc_versions[0]); i++) {
+        memcpy(bad_tbl, enc_ptr, enc_len);
+        bad_tbl[8] = (uint8_t)(bad_enc_versions[i] & 0xFFU);
+        bad_tbl[9] = (uint8_t)(bad_enc_versions[i] >> 8);
+        assert(asset_enc_validate(bad_tbl, enc_len, &glyph_count) == -3);
+        assert(asset_enc_lookup(bad_tbl, enc_len, 0x41U, &gv) == -3);
+    }
+    // Truncated index / payload, extreme count, OOB data_offset, unsorted codepoints
+    assert(asset_enc_validate(enc_ptr, 16, &glyph_count) == -7);
+    assert(asset_enc_validate(enc_ptr, enc_len - 8, &glyph_count) == -7);
+    assert(asset_enc_validate(enc_ptr, enc_len - 24, &glyph_count) == -7);
+    memcpy(bad_tbl, enc_ptr, enc_len);
+    put_u32_le(bad_tbl, 12, 0xFFFFFFFFU);
+    assert(asset_enc_validate(bad_tbl, enc_len, &glyph_count) == -7);
+    assert(asset_enc_lookup(bad_tbl, enc_len, 0x41U, &gv) == -7);
+    memcpy(bad_tbl, enc_ptr, enc_len);
+    put_u32_le(bad_tbl, 20, (uint32_t)enc_len);  // entry0 data_offset at EOF
+    assert(asset_enc_validate(bad_tbl, enc_len, &glyph_count) == -7);
+    memcpy(bad_tbl, enc_ptr, enc_len);
+    put_u32_le(bad_tbl, 28, 0x3FU);  // entry1 codepoint == entry0 -> unsorted
+    assert(asset_enc_validate(bad_tbl, enc_len, &glyph_count) == -8);
+    free(bad_tbl);
 
     dlclose(crc_handle);
     free(tampered);

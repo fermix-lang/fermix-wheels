@@ -107,6 +107,137 @@ int main(void) {
     assert(path_basename(NULL, 3, &sp) == -6);
     assert(path_ext(NULL, 3, &sp) == -6);
 
+    // 5. Deterministic traversal / NUL / absolute / slash-flood corpus
+    assert(path_has_traversal((const uint8_t *)"", 0) == 0);
+    assert(path_normalize((const uint8_t *)"", 0, out, sizeof(out)) == 1 && out[0] == '.');
+    assert(path_normalize((const uint8_t *)".", 1, out, sizeof(out)) == 1 && out[0] == '.');
+    assert(path_normalize((const uint8_t *)"a/b/../../..", 12, out, sizeof(out)) == -3);
+    assert(path_normalize((const uint8_t *)"..", 2, out, sizeof(out)) == -3);
+    assert(path_normalize((const uint8_t *)"./../a", 6, out, sizeof(out)) == -3);
+    assert(path_normalize((const uint8_t *)"a//../b", 7, out, sizeof(out)) == 1 && out[0] == 'b');
+    assert(path_normalize((const uint8_t *)"a///", 4, out, sizeof(out)) == 1 && out[0] == 'a');
+    assert(path_normalize((const uint8_t *)"./././a", 7, out, sizeof(out)) == 1 && out[0] == 'a');
+
+    // Slash-flood: 200 surplus slashes per gap collapse without affecting depth or output
+    char flood[1024];
+    size_t fp = 0;
+    flood[fp++] = 'a';
+    for (int i = 0; i < 200; i++) {
+        flood[fp++] = '/';
+    }
+    flood[fp++] = 'b';
+    for (int i = 0; i < 200; i++) {
+        flood[fp++] = '/';
+    }
+    flood[fp++] = '.';
+    for (int i = 0; i < 200; i++) {
+        flood[fp++] = '/';
+    }
+    assert(fp < sizeof(flood));
+    assert(path_has_traversal((const uint8_t *)flood, fp) == 0);
+    n = path_normalize((const uint8_t *)flood, fp, out, sizeof(out));
+    assert(n == 3 && memcmp(out, "a/b", 3) == 0);
+
+    // Segment-depth limit: 64 segments OK, 65 rejected with -5
+    char deep[300];
+    size_t dp = 0;
+    for (int i = 0; i < 64; i++) {
+        if (i > 0) {
+            deep[dp++] = '/';
+        }
+        deep[dp++] = 'a';
+    }
+    size_t deep64_len = dp;
+    assert(path_has_traversal((const uint8_t *)deep, deep64_len) == 0);
+    n = path_normalize((const uint8_t *)deep, deep64_len, out, sizeof(out));
+    assert(n == 127);
+    deep[dp++] = '/';
+    deep[dp++] = 'b';
+    assert(path_normalize((const uint8_t *)deep, dp, out, sizeof(out)) == -5);
+
+    // NUL byte position matrix (leading, middle, trailing)
+    static const uint8_t nul_front[4] = {0, 'a', '/', 'b'};
+    static const uint8_t nul_mid[4] = {'a', '/', 0, 'b'};
+    static const uint8_t nul_end[4] = {'a', '/', 'b', 0};
+    for (size_t i = 0; i < 3; i++) {
+        const uint8_t *p = i == 0 ? nul_front : (i == 1 ? nul_mid : nul_end);
+        assert(path_has_traversal(p, 4) == 1);
+        assert(path_normalize(p, 4, out, sizeof(out)) == -1);
+        assert(path_dirname(p, 4, &sp) == -1);
+        assert(path_basename(p, 4, &sp) == -1);
+        assert(path_ext(p, 4, &sp) == -1);
+    }
+
+    // Slash-only rows starting with '/' stay rejected as absolute (-2)
+    static const char *slash_rows[] = {"/", "//", "///", "/a", "/a/", "///a///"};
+    for (size_t i = 0; i < sizeof(slash_rows) / sizeof(slash_rows[0]); i++) {
+        size_t sl = strlen(slash_rows[i]);
+        assert(path_has_traversal((const uint8_t *)slash_rows[i], sl) == 1);
+        assert(path_normalize((const uint8_t *)slash_rows[i], sl, out, sizeof(out)) == -2);
+    }
+
+    // 6. Exact-fit output, sentinel preservation & idempotent normalization
+    memset(out, 0xA5, sizeof(out));
+    n = path_normalize((const uint8_t *)"pkg//src/./sub/../main.fmx", 26, out, 16);
+    assert(n == 16 && memcmp(out, "pkg/src/main.fmx", 16) == 0 && out[16] == 0xA5);
+    memcpy(out, "\xCC\xCC\xCC\xCC", 4);
+    assert(path_normalize((const uint8_t *)"pkg//src/./sub/../main.fmx", 26, out, 15) == -4);
+    assert(out[0] == 0xCC);  // rejected before writing
+
+    // dirname/basename/ext on trailing slashes & dotted directories
+    const uint8_t *tr = (const uint8_t *)"dir.v2/sub/";
+    size_t tr_len = strlen((const char *)tr);
+    assert(path_dirname(tr, tr_len, &sp) == 0);
+    assert(sp.start == 0 && sp.len == 6 && memcmp(tr, "dir.v2", 6) == 0);
+    assert(path_basename(tr, tr_len, &sp) == 0);
+    assert(sp.start == 7 && sp.len == 3 && memcmp(tr + sp.start, "sub", 3) == 0);
+    assert(path_ext(tr, tr_len, &sp) == 0 && sp.len == 0);
+    const uint8_t *dotdir = (const uint8_t *)"dir.v2/file.txt";
+    assert(path_ext(dotdir, strlen((const char *)dotdir), &sp) == 0);
+    assert(sp.len == 3 && memcmp(dotdir + sp.start, "txt", 3) == 0);
+    const uint8_t *twoext = (const uint8_t *)"a.b.c";
+    assert(path_ext(twoext, 5, &sp) == 0);
+    assert(sp.len == 1 && memcmp(twoext + sp.start, "c", 1) == 0);
+    const uint8_t *traildot = (const uint8_t *)"a.";
+    assert(path_ext(traildot, 2, &sp) == 0 && sp.len == 0);
+    assert(path_basename((const uint8_t *)"a/b///", 6, &sp) == 0);
+    assert(sp.start == 2 && sp.len == 1 && ((const uint8_t *)"a/b///")[sp.start] == 'b');
+
+    // Deterministic PRNG segment corpus: every accepted normalize is traversal-free & idempotent
+    static const char *tokens[] = {"a", "bb", ".", "..", "", "/", "///", "z9"};
+    uint64_t lcg = 0xD1B54A32D192ED03ULL;
+    for (int round = 0; round < 128; round++) {
+        char raw[512];
+        size_t rp = 0;
+        lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+        int ntok = (int)((lcg >> 33) % 12ULL) + 1;
+        raw[rp++] = 'p';
+        for (int t = 0; t < ntok; t++) {
+            lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+            const char *tok = tokens[(lcg >> 32) % (sizeof(tokens) / sizeof(tokens[0]))];
+            raw[rp++] = '/';
+            size_t tl = strlen(tok);
+            memcpy(raw + rp, tok, tl);
+            rp += tl;
+        }
+        assert(rp < sizeof(raw));
+        if (path_has_traversal((const uint8_t *)raw, rp) != 0) {
+            uint8_t sink[256];
+            assert(path_normalize((const uint8_t *)raw, rp, sink, sizeof(sink)) == -3);
+            continue;
+        }
+        uint8_t dst1[256];
+        uint8_t dst2[256];
+        int64_t r1 = path_normalize((const uint8_t *)raw, rp, dst1, sizeof(dst1));
+        if (r1 < 0) {
+            assert(r1 == -3 || r1 == -4 || r1 == -5);
+            continue;
+        }
+        assert(path_has_traversal(dst1, (size_t)r1) == 0);
+        int64_t r2 = path_normalize(dst1, (size_t)r1, dst2, sizeof(dst2));
+        assert(r2 == r1 && memcmp(dst1, dst2, (size_t)r1) == 0);
+    }
+
     printf("[fmx_path] PASS: normalize + dirname/basename/ext + traversal/NUL/absolute");
     return 0;
 }
