@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 import shlex
 import subprocess
 import tempfile
@@ -11,6 +12,127 @@ from pathlib import Path
 
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_str_fmt.fmx"
+
+
+def _c_u32_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint32_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u16_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint16_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u8_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint8_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u64_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}ULL" for v in data) if data else "0ULL"
+    return f"static const uint64_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_i64_array(name: str, data: list[int]) -> str:
+    toks = []
+    for v in data:
+        if v == -(1 << 63):
+            toks.append("(-9223372036854775807LL - 1LL)")
+        else:
+            toks.append(f"{v}LL")
+    body = ", ".join(toks) if toks else "0LL"
+    return f"static const int64_t {name}[{max(len(toks), 1)}] = {{{body}}};\n"
+
+
+def _escape_c_string(pool: list[str]) -> str:
+    return "".join(ch if ch not in ('"', "\\") else "\\" + ch for ch in pool)
+
+
+def _str_fmt_vectors_header() -> str:
+    rng = random.Random(0x182)
+
+    u64_vals = [
+        0, 1, 9, 10, 42, 99, 100, 255, 256, 999, 1000,
+        12345678901234567890, (1 << 63) - 1, 1 << 63, (1 << 64) - 1,
+    ]
+    u64_vals += [rng.getrandbits(64) for _ in range(24)]
+
+    i64_vals = [
+        -(1 << 63), -(1 << 63) + 1, -(1 << 63) + 2, -(10**18),
+        -999999999, -100, -42, -10, -9, -1, 0, 1, 9, 10, 42, 100,
+        999999999, 10**18, (1 << 63) - 2, (1 << 63) - 1,
+    ]
+    i64_vals += [rng.randrange(-(1 << 63), 1 << 63) for _ in range(24)]
+
+    hex_vals = [
+        0, 1, 0xF, 0x10, 0xAB, 0xDEADBEEF, 0xFFFFFFFFFFFFFFFF,
+        1 << 63, 0x0123456789ABCDEF,
+    ]
+    hex_vals += [rng.getrandbits(64) for _ in range(8)]
+
+    u64_pool: list[str] = []
+    u64_off: list[int] = []
+    u64_len: list[int] = []
+    for v in u64_vals:
+        s = str(v)
+        u64_off.append(len(u64_pool))
+        u64_len.append(len(s))
+        u64_pool.extend(s)
+
+    i64_pool: list[str] = []
+    i64_off: list[int] = []
+    i64_len: list[int] = []
+    for v in i64_vals:
+        s = str(v)
+        i64_off.append(len(i64_pool))
+        i64_len.append(len(s))
+        i64_pool.extend(s)
+
+    hex_vals_out: list[int] = []
+    hex_upper: list[int] = []
+    hex_width: list[int] = []
+    hex_pool: list[str] = []
+    hex_off: list[int] = []
+    hex_len: list[int] = []
+    for v in hex_vals:
+        for upper in (0, 1):
+            for min_width in (0, 1, 2, 8, 16, 20):
+                s = format(v, "X" if upper else "x")
+                if min_width > len(s):
+                    s = "0" * (min_width - len(s)) + s
+                hex_vals_out.append(v)
+                hex_upper.append(upper)
+                hex_width.append(min_width)
+                hex_off.append(len(hex_pool))
+                hex_len.append(len(s))
+                hex_pool.extend(s)
+
+    def c_str_array(name: str, pool: list[str]) -> str:
+        escaped = _escape_c_string(pool)
+        return f'static const char {name}[{len(pool) + 1}] = "{escaped}";\n'
+
+    lines = [
+        "#pragma once\n",
+        f"#define FMT_U64_COUNT {len(u64_vals)}\n",
+        f"#define FMT_I64_COUNT {len(i64_vals)}\n",
+        f"#define FMT_HEX_COUNT {len(hex_vals_out)}\n",
+        _c_u64_array("fmt_u64_vals", u64_vals),
+        c_str_array("fmt_u64_expected", u64_pool),
+        _c_u32_array("fmt_u64_off", u64_off),
+        _c_u16_array("fmt_u64_len", u64_len),
+        _c_i64_array("fmt_i64_vals", i64_vals),
+        c_str_array("fmt_i64_expected", i64_pool),
+        _c_u32_array("fmt_i64_off", i64_off),
+        _c_u16_array("fmt_i64_len", i64_len),
+        _c_u64_array("fmt_hex_vals", hex_vals_out),
+        _c_u8_array("fmt_hex_upper", hex_upper),
+        _c_u8_array("fmt_hex_width", hex_width),
+        c_str_array("fmt_hex_expected", hex_pool),
+        _c_u32_array("fmt_hex_off", hex_off),
+        _c_u16_array("fmt_hex_len", hex_len),
+    ]
+    return "".join(lines)
 
 HOST_C_SOURCE = r"""
 #include <assert.h>
@@ -20,6 +142,7 @@ HOST_C_SOURCE = r"""
 #include <string.h>
 
 #include "fmx_str_fmt_lib.h"
+#include "str_fmt_vectors.h"
 
 int main(void) {
     // 1. String predicates & search
@@ -111,6 +234,91 @@ int main(void) {
     assert(parse_u64_hex(
         (const uint8_t *)"0x0000000000000000FFFFFFFFFFFFFFFFFF", 36, &uval) == -4);
 
+    // 4b. Differential exact-fit / truncation / INT64_MIN invariants
+    uint8_t exact_buf[40];
+    uint8_t guard_buf[40];
+    for (int ci = 0; ci < FMT_U64_COUNT; ci++) {
+        uint64_t v = fmt_u64_vals[ci];
+        uint32_t off = fmt_u64_off[ci];
+        uint32_t len = fmt_u64_len[ci];
+        const char *exp = fmt_u64_expected + off;
+        assert(len + 4 <= sizeof(exact_buf));
+        memset(exact_buf, 0xA5, sizeof(exact_buf));
+        assert(fmt_u64_dec(v, exact_buf, (int64_t)len) == (int64_t)len);
+        assert(memcmp(exact_buf, exp, len) == 0);
+        for (uint32_t k = len; k < sizeof(exact_buf); k++) {
+            assert(exact_buf[k] == 0xA5);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_u64_dec(v, guard_buf, (int64_t)len - 1) == -1);
+        for (size_t k = 0; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_u64_dec(v, guard_buf, (int64_t)len + 3) == (int64_t)len);
+        assert(memcmp(guard_buf, exp, len) == 0);
+        for (size_t k = len; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        uint64_t pval = 0;
+        assert(parse_u64_dec((const uint8_t *)exp, len, &pval) == 0 && pval == v);
+    }
+    for (int ci = 0; ci < FMT_I64_COUNT; ci++) {
+        int64_t v = fmt_i64_vals[ci];
+        uint32_t off = fmt_i64_off[ci];
+        uint32_t len = fmt_i64_len[ci];
+        const char *exp = fmt_i64_expected + off;
+        assert(len + 4 <= sizeof(exact_buf));
+        memset(exact_buf, 0xA5, sizeof(exact_buf));
+        assert(fmt_i64_dec(v, exact_buf, (int64_t)len) == (int64_t)len);
+        assert(memcmp(exact_buf, exp, len) == 0);
+        for (uint32_t k = len; k < sizeof(exact_buf); k++) {
+            assert(exact_buf[k] == 0xA5);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_i64_dec(v, guard_buf, (int64_t)len - 1) == -1);
+        for (size_t k = 0; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_i64_dec(v, guard_buf, (int64_t)len + 3) == (int64_t)len);
+        assert(memcmp(guard_buf, exp, len) == 0);
+        for (size_t k = len; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        int64_t pval = 0;
+        assert(parse_i64_dec((const uint8_t *)exp, len, &pval) == 0 && pval == v);
+    }
+    for (int ci = 0; ci < FMT_HEX_COUNT; ci++) {
+        uint64_t v = fmt_hex_vals[ci];
+        uint32_t off = fmt_hex_off[ci];
+        uint32_t len = fmt_hex_len[ci];
+        const char *exp = fmt_hex_expected + off;
+        assert(len + 4 <= sizeof(exact_buf));
+        memset(exact_buf, 0xA5, sizeof(exact_buf));
+        assert(fmt_u64_hex(v, fmt_hex_upper[ci], fmt_hex_width[ci],
+                           exact_buf, (int64_t)len) == (int64_t)len);
+        assert(memcmp(exact_buf, exp, len) == 0);
+        for (uint32_t k = len; k < sizeof(exact_buf); k++) {
+            assert(exact_buf[k] == 0xA5);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_u64_hex(v, fmt_hex_upper[ci], fmt_hex_width[ci],
+                           guard_buf, (int64_t)len - 1) == -1);
+        for (size_t k = 0; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        memset(guard_buf, 0x5A, sizeof(guard_buf));
+        assert(fmt_u64_hex(v, fmt_hex_upper[ci], fmt_hex_width[ci],
+                           guard_buf, (int64_t)len + 3) == (int64_t)len);
+        assert(memcmp(guard_buf, exp, len) == 0);
+        for (size_t k = len; k < sizeof(guard_buf); k++) {
+            assert(guard_buf[k] == 0x5A);
+        }
+        uint64_t pval = 0;
+        assert(parse_u64_hex((const uint8_t *)exp, len, &pval) == 0 && pval == v);
+    }
+
     // 5. NULL pointers and corrupted slices fail closed under ASan/UBSan
     StrSpan nsp = {0};
     uint8_t outbuf[8];
@@ -174,6 +382,8 @@ def main() -> int:
 
         run([str(args.fermix1), "check", str(FMX_SRC), str(diag)], cwd=work)
         run([str(args.fermix1), "emit", "--lib", str(FMX_SRC), str(emit_prefix)], cwd=work)
+
+        (work / "str_fmt_vectors.h").write_text(_str_fmt_vectors_header(), encoding="utf-8")
 
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")

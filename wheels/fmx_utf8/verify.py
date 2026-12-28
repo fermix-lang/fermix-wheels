@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 import shlex
 import subprocess
 import tempfile
@@ -12,6 +13,116 @@ from pathlib import Path
 WHEEL_DIR = Path(__file__).resolve().parent
 FMX_SRC = WHEEL_DIR / "fmx_utf8.fmx"
 
+
+def _c_u8_array(name: str, data: list[int] | bytes) -> str:
+    body = ", ".join(f"0x{b:02X}" for b in data) if data else "0"
+    return f"static const uint8_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u32_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint32_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_u16_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"{v}U" for v in data) if data else "0U"
+    return f"static const uint16_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _c_i64_array(name: str, data: list[int]) -> str:
+    body = ", ".join(f"INT64_C({v})" for v in data) if data else "0"
+    return f"static const int64_t {name}[{max(len(data), 1)}] = {{{body}}};\n"
+
+
+def _utf8_corpus_header() -> str:
+    rng = random.Random(0x182)
+    valid_cases: list[tuple[bytes, list[int]]] = []
+
+    boundaries = [0x00, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x10FFFF]
+    for cp in boundaries:
+        valid_cases.append((chr(cp).encode("utf-8"), [cp]))
+    for start in range(0, 128, 16):
+        cps = list(range(start, start + 16))
+        valid_cases.append(("".join(chr(c) for c in cps).encode("utf-8"), cps))
+
+    def rand_scalar() -> int:
+        while True:
+            cp = rng.randrange(0, 0x110000)
+            if not 0xD800 <= cp <= 0xDFFF:
+                return cp
+
+    for _ in range(12):
+        cps = [rand_scalar() for _ in range(rng.randrange(2, 17))]
+        valid_cases.append(("".join(chr(c) for c in cps).encode("utf-8"), cps))
+
+    bad_cases: list[tuple[bytes, int]] = []
+    for lead in (0xC0, 0xC1):
+        for second in (0x80, 0x9F, 0xBF):
+            bad_cases.append((bytes([lead, second]), -2))
+    for second in (0x80, 0x8F, 0x90, 0x9F):
+        bad_cases.append((bytes([0xE0, second, 0x80]), -5))
+    for second in range(0x80, 0x90):
+        bad_cases.append((bytes([0xF0, second, 0x80, 0x80]), -5))
+    for second in (0xA0, 0xA7, 0xAD, 0xB0, 0xBF):
+        bad_cases.append((bytes([0xED, second, 0x80]), -6))
+    bad_cases.append((bytes([0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80]), -6))
+    for second in (0x90, 0x9F, 0xA0, 0xBF):
+        bad_cases.append((bytes([0xF4, second, 0x80, 0x80]), -7))
+    bad_cases.append((bytes([0xF4, 0xBF, 0xBF, 0xBF]), -7))
+    for lead in range(0xF5, 0x100):
+        bad_cases.append((bytes([lead]), -3))
+    for seq in (b"\xC2\x80", b"\xE2\x82\xAC", b"\xF0\x9F\x9A\x80"):
+        for cut in range(1, len(seq)):
+            bad_cases.append((seq[:cut], -8))
+    for lead in (0xC2, 0xDF, 0xE0, 0xEF, 0xF0, 0xF4):
+        bad_cases.append((bytes([lead]), -8))
+    bad_cases.append((bytes([0x80]), -1))
+    bad_cases.append((bytes([0xBF]), -1))
+    bad_cases.append((bytes([0xC2, 0x20]), -4))
+    bad_cases.append((bytes([0xE2, 0x82, 0x20]), -4))
+    bad_cases.append((bytes([0xF0, 0x9F, 0x9A, 0x20]), -4))
+
+    vbytes: list[int] = []
+    vboff: list[int] = []
+    vblen: list[int] = []
+    vcps: list[int] = []
+    vcoff: list[int] = []
+    vclen: list[int] = []
+    for raw, cps in valid_cases:
+        vboff.append(len(vbytes))
+        vblen.append(len(raw))
+        vbytes.extend(raw)
+        vcoff.append(len(vcps))
+        vclen.append(len(cps))
+        vcps.extend(cps)
+
+    bbytes: list[int] = []
+    bboff: list[int] = []
+    bblen: list[int] = []
+    bexpect: list[int] = []
+    for raw, code in bad_cases:
+        bboff.append(len(bbytes))
+        bblen.append(len(raw))
+        bbytes.extend(raw)
+        bexpect.append(code)
+
+    header = [
+        "#pragma once\n",
+        f"#define UTF8_VALID_CASE_COUNT {len(valid_cases)}\n",
+        f"#define UTF8_BAD_CASE_COUNT {len(bad_cases)}\n",
+        _c_u8_array("utf8_valid_bytes", vbytes),
+        _c_u32_array("utf8_valid_boff", vboff),
+        _c_u16_array("utf8_valid_blen", vblen),
+        _c_i64_array("utf8_valid_cps", vcps),
+        _c_u32_array("utf8_valid_coff", vcoff),
+        _c_u16_array("utf8_valid_clen", vclen),
+        _c_u8_array("utf8_bad_bytes", bbytes),
+        _c_u32_array("utf8_bad_boff", bboff),
+        _c_u16_array("utf8_bad_blen", bblen),
+        _c_i64_array("utf8_bad_expect", bexpect),
+    ]
+    return "".join(header)
+
 HOST_C_SOURCE = r"""
 #include <assert.h>
 #include <dlfcn.h>
@@ -19,6 +130,8 @@ HOST_C_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "utf8_corpus.h"
 
 typedef uint64_t (*fn_u64_t)(void);
 typedef void (*fn_state_t)(void *);
@@ -248,7 +361,30 @@ int main(int argc, char **argv) {
     assert(fn_feed(dec, 256) == -9);
     cases += 5;
 
-    // 8. NULL pointers and corrupted struct state fail closed under ASan/UBSan
+    // 8. Deterministic RFC 3629 differential & malformed corpus
+    for (int ci = 0; ci < UTF8_VALID_CASE_COUNT; ci++) {
+        const uint8_t *bytes = utf8_valid_bytes + utf8_valid_boff[ci];
+        size_t blen = (size_t)utf8_valid_blen[ci];
+        assert(decode_all(dec, fn_reset, fn_feed, fn_finish, fn_last_cp,
+                          bytes, blen, cps, 32, &cnt) == 0);
+        assert(cnt == (size_t)utf8_valid_clen[ci]);
+        assert(fn_cp_count(dec) == (int64_t)utf8_valid_clen[ci]);
+        assert(fn_bytes(dec) == (int64_t)blen);
+        for (size_t k = 0; k < cnt; k++) {
+            assert(cps[k] == utf8_valid_cps[utf8_valid_coff[ci] + (uint32_t)k]);
+        }
+        cases++;
+    }
+    for (int ci = 0; ci < UTF8_BAD_CASE_COUNT; ci++) {
+        const uint8_t *bytes = utf8_bad_bytes + utf8_bad_boff[ci];
+        size_t blen = (size_t)utf8_bad_blen[ci];
+        int64_t rc = decode_all(dec, fn_reset, fn_feed, fn_finish, fn_last_cp,
+                                bytes, blen, nullptr, 0, &cnt);
+        assert(rc == utf8_bad_expect[ci]);
+        cases++;
+    }
+
+    // 9. NULL pointers and corrupted struct state fail closed under ASan/UBSan
     fn_init(NULL);
     fn_reset(NULL);
     assert(fn_feed(NULL, 'A') == -10);
@@ -350,6 +486,8 @@ def main() -> int:
             cwd=work,
         )
 
+        (work / "utf8_corpus.h").write_text(_utf8_corpus_header(), encoding="utf-8")
+
         host_c = work / "host_c.c"
         host_c.write_text(HOST_C_SOURCE, encoding="utf-8")
         host_bin = work / "host_c"
@@ -363,6 +501,7 @@ def main() -> int:
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
+                f"-I{work}",
                 str(host_c),
                 "-ldl",
                 "-o",
