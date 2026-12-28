@@ -331,6 +331,56 @@ int main(int argc, char **argv) {
     assert(raw->out_buf[1023] == '8');
     cases++;
 
+    // 9. NULL pointers and corrupted struct state fail closed under ASan/UBSan
+    assert(fn_out_len(NULL) == -10);
+    assert(fn_enc_byte(NULL, 65) == -10);
+    assert(fn_enc_fin(NULL) == -10);
+    assert(fn_dec_byte(NULL, 65) == -10);
+    assert(fn_dec_fin(NULL) == -10);
+    assert(fn_out_byte(NULL, 0) == -1);
+    fn_init_enc(NULL, 0, 1);
+    fn_init_dec(NULL, 0, 1);
+    fn_out_clear(NULL);
+
+    fn_init_enc(st, 0, 1);
+    raw->bits = 99;
+    assert(fn_enc_byte(st, 'f') == -10);
+    assert(fn_enc_fin(st) == -10);
+    assert(fn_out_len(st) == -10);
+    assert(fn_out_byte(st, 0) == -1);
+
+    fn_init_enc(st, 0, 1);
+    raw->out_len = -1;
+    assert(fn_enc_fin(st) == -10);
+    assert(fn_out_len(st) == -10);
+    assert(fn_out_byte(st, 0) == -1);
+
+    fn_init_enc(st, 0, 1);
+    raw->acc = -5;
+    assert(fn_enc_byte(st, 'f') == -10);
+
+    fn_init_enc(st, 0, 1);
+    raw->finished = 2;
+    assert(fn_enc_byte(st, 'f') == -10);
+
+    fn_init_enc(st, 0, 1);
+    raw->err_code = 7;
+    assert(fn_enc_byte(st, 'f') == -10);
+
+    fn_init_dec(st, 0, 1);
+    raw->quad_pos = 8;
+    assert(fn_dec_byte(st, 'A') == -10);
+    assert(fn_dec_fin(st) == -10);
+
+    fn_init_dec(st, 0, 1);
+    raw->pad_seen = 5;
+    assert(fn_dec_byte(st, 'A') == -10);
+
+    fn_init_enc(st, 0, 1);
+    raw->out_len = 1024;
+    assert(fn_enc_byte(st, 'f') == -1);
+    assert(fn_out_byte(st, 1024) == -1);
+
     free(st);
     dlclose(handle);
     printf(

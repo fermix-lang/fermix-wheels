@@ -15,6 +15,7 @@ const HMAP_OK: i64 = 0;
 const HMAP_UPDATED: i64 = 1;
 const HMAP_ERR_NOT_FOUND: i64 = -1;
 const HMAP_ERR_FULL: i64 = -2;
+const HMAP_ERR_INVALID: i64 = -3;
 
 const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
 const FNV_PRIME: u64 = 1099511628211;
@@ -28,6 +29,42 @@ pub frozen struct HashMap64 {
 }
 
 @no_recursion
+fn slice_addr_u8(xs: [u8]) -> usize using(Mem) {
+    let p: *u8 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
+
+@no_recursion
+fn hmap_state_valid(m: HashMap64) -> bool {
+    if m.count > (HMAP_CAP as u32) {
+        return false;
+    }
+    for i in 0..HMAP_CAP {
+        if m.states[i] > SLOT_TOMBSTONE {
+            return false;
+        }
+    }
+    return true;
+}
+
+@no_recursion
 fn mix_key(k: u64) -> usize {
     var x: u64 = k ^ (k >> 30);
     x *= 0xBF58476D1CE4E5B9;
@@ -38,7 +75,10 @@ fn mix_key(k: u64) -> usize {
 }
 
 @no_recursion
-export "C" fn hmap_hash_bytes(data: [u8]) -> u64 {
+export "C" fn hmap_hash_bytes(data: [u8]) -> u64 using(Mem) {
+    if data.len > 0 && slice_addr_u8(data) == 0 {
+        return 0;
+    }
     var h: u64 = FNV_OFFSET_BASIS;
     for i in 0..data.len {
         h ^= data[i] as u64;
@@ -48,7 +88,10 @@ export "C" fn hmap_hash_bytes(data: [u8]) -> u64 {
 }
 
 @no_recursion
-export "C" fn hmap_init(inout m: HashMap64) {
+export "C" fn hmap_init(inout m: HashMap64) using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return;
+    }
     for i in 0..HMAP_CAP {
         m.keys[i] = 0;
         m.vals[i] = 0;
@@ -59,18 +102,35 @@ export "C" fn hmap_init(inout m: HashMap64) {
 }
 
 @no_recursion
-export "C" fn hmap_clear(inout m: HashMap64) {
+export "C" fn hmap_clear(inout m: HashMap64) using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return;
+    }
     hmap_init(inout m);
 }
 
 @no_recursion
-export "C" fn hmap_len(inout m: HashMap64) -> u32 => m.count;
+export "C" fn hmap_len(inout m: HashMap64) -> u32 using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return 0;
+    }
+    if !hmap_state_valid(m) {
+        return 0;
+    }
+    return m.count;
+}
 
 @no_recursion
 export "C" fn hmap_cap() -> u32 => HMAP_CAP as u32;
 
 @no_recursion
-export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 {
+export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return HMAP_ERR_INVALID;
+    }
+    if !hmap_state_valid(m) {
+        return HMAP_ERR_INVALID;
+    }
     let start: usize = mix_key(key);
     var first_tomb: usize = HMAP_CAP;
     for step in 0..HMAP_CAP {
@@ -116,7 +176,16 @@ export "C" fn hmap_put(inout m: HashMap64, key: u64, val: i64) -> i64 {
 }
 
 @no_recursion
-export "C" fn hmap_get(inout m: HashMap64, key: u64, inout out_val: i64) -> i64 {
+export "C" fn hmap_get(inout m: HashMap64, key: u64, inout out_val: i64) -> i64 using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return HMAP_ERR_INVALID;
+    }
+    if inout_addr.[i64](inout out_val) == 0 {
+        return HMAP_ERR_INVALID;
+    }
+    if !hmap_state_valid(m) {
+        return HMAP_ERR_INVALID;
+    }
     let start: usize = mix_key(key);
     for step in 0..HMAP_CAP {
         let idx: usize = (start + step) & HMAP_MASK;
@@ -133,7 +202,13 @@ export "C" fn hmap_get(inout m: HashMap64, key: u64, inout out_val: i64) -> i64 
 }
 
 @no_recursion
-export "C" fn hmap_contains(inout m: HashMap64, key: u64) -> i64 {
+export "C" fn hmap_contains(inout m: HashMap64, key: u64) -> i64 using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return HMAP_ERR_INVALID;
+    }
+    if !hmap_state_valid(m) {
+        return HMAP_ERR_INVALID;
+    }
     var dummy: i64 = 0;
     if hmap_get(inout m, key, inout dummy) == HMAP_OK {
         return 1;
@@ -142,7 +217,13 @@ export "C" fn hmap_contains(inout m: HashMap64, key: u64) -> i64 {
 }
 
 @no_recursion
-export "C" fn hmap_remove(inout m: HashMap64, key: u64) -> i64 {
+export "C" fn hmap_remove(inout m: HashMap64, key: u64) -> i64 using(Mem) {
+    if inout_addr.[HashMap64](inout m) == 0 {
+        return HMAP_ERR_INVALID;
+    }
+    if !hmap_state_valid(m) {
+        return HMAP_ERR_INVALID;
+    }
     let start: usize = mix_key(key);
     for step in 0..HMAP_CAP {
         let idx: usize = (start + step) & HMAP_MASK;

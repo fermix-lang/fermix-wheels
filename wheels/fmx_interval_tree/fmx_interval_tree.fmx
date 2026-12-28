@@ -10,6 +10,8 @@ const IT_CAP: usize = 128;
 const BLACK: u8 = 1;
 const RED: u8 = 0;
 
+const IT_ERR_INVALID: i64 = -3;
+
 pub frozen struct IntervalTree {
     root: i32,
     count: u32,
@@ -31,7 +33,20 @@ pub frozen struct IntervalResult {
 }
 
 @no_recursion
-export "C" fn it_init(inout t: IntervalTree) {
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
+
+@no_recursion
+export "C" fn it_init(inout t: IntervalTree) using(Mem) {
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return;
+    }
     t.root = -1;
     t.count = 0;
     for i in 0..IT_CAP {
@@ -513,9 +528,15 @@ fn find_overlap_node(t: IntervalTree, qs: u64, qe: u64) -> i32 {
 }
 
 @no_recursion
-export "C" fn it_add(inout t: IntervalTree, s: u64, e: u64) -> i64 {
+export "C" fn it_add(inout t: IntervalTree, s: u64, e: u64) -> i64 using(Mem) {
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return IT_ERR_INVALID;
+    }
     if s >= e {
         return -1;
+    }
+    if it_validate(inout t) != 0 {
+        return IT_ERR_INVALID;
     }
     var ns: u64 = s;
     var ne: u64 = e;
@@ -549,9 +570,15 @@ export "C" fn it_add(inout t: IntervalTree, s: u64, e: u64) -> i64 {
 }
 
 @no_recursion
-export "C" fn it_remove(inout t: IntervalTree, s: u64, e: u64) -> i64 {
+export "C" fn it_remove(inout t: IntervalTree, s: u64, e: u64) -> i64 using(Mem) {
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return IT_ERR_INVALID;
+    }
     if s >= e {
         return -1;
+    }
+    if it_validate(inout t) != 0 {
+        return IT_ERR_INVALID;
     }
     var affected: i64 = 0;
     while true {
@@ -593,8 +620,11 @@ export "C" fn it_remove(inout t: IntervalTree, s: u64, e: u64) -> i64 {
 }
 
 @no_recursion
-export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResult {
+export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResult using(Mem) {
     var res: IntervalResult = @zeroed();
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return res;
+    }
     if qs >= qe {
         return res;
     }
@@ -635,7 +665,10 @@ export "C" fn it_query(inout t: IntervalTree, qs: u64, qe: u64) -> IntervalResul
 }
 
 @no_recursion
-export "C" fn it_height(inout t: IntervalTree) -> u32 {
+export "C" fn it_height(inout t: IntervalTree) -> u32 using(Mem) {
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return 0;
+    }
     if t.root < 0 || t.root >= (IT_CAP as i32) {
         return 0;
     }
@@ -671,7 +704,10 @@ export "C" fn it_height(inout t: IntervalTree) -> u32 {
 }
 
 @no_recursion
-export "C" fn it_validate(inout t: IntervalTree) -> u32 {
+export "C" fn it_validate(inout t: IntervalTree) -> u32 using(Mem) {
+    if inout_addr.[IntervalTree](inout t) == 0 {
+        return 1;
+    }
     // 1. Root/usage consistency and basic node checks (fail-closed on
     // corrupted C-ABI state: root/count/link indices must stay in range)
     if t.root < -1 || t.root >= (IT_CAP as i32) {

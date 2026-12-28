@@ -25,6 +25,17 @@ typedef void (*fn_state_t)(void *);
 typedef int64_t (*fn_feed_t)(void *, int64_t);
 typedef int64_t (*fn_query_t)(void *);
 
+typedef struct RawUtf8Decoder {
+    int64_t expected_cont;
+    int64_t codepoint;
+    int64_t min_cp;
+    int64_t last_cp;
+    int64_t cp_count;
+    int64_t bytes_seen;
+    int64_t err_code;
+    int64_t err_pos;
+} RawUtf8Decoder;
+
 static void *must_sym(void *handle, const char *name) {
     void *sym = dlsym(handle, name);
     if (sym == nullptr) {
@@ -236,6 +247,52 @@ int main(int argc, char **argv) {
     fn_reset(dec);
     assert(fn_feed(dec, 256) == -9);
     cases += 5;
+
+    // 8. NULL pointers and corrupted struct state fail closed under ASan/UBSan
+    fn_init(NULL);
+    fn_reset(NULL);
+    assert(fn_feed(NULL, 'A') == -10);
+    assert(fn_finish(NULL) == -10);
+    assert(fn_last_cp(NULL) == -10);
+    assert(fn_cp_count(NULL) == -10);
+    assert(fn_bytes(NULL) == -10);
+    assert(fn_err_pos(NULL) == -10);
+
+    assert(sizeof(RawUtf8Decoder) == sz);
+    RawUtf8Decoder *raw = (RawUtf8Decoder *)dec;
+
+    fn_reset(dec);
+    raw->expected_cont = 9;
+    assert(fn_feed(dec, 'A') == -10);
+    assert(fn_finish(dec) == -10);
+    assert(fn_last_cp(dec) == -10);
+    assert(fn_cp_count(dec) == -10);
+    assert(fn_bytes(dec) == -10);
+    assert(fn_err_pos(dec) == -10);
+
+    fn_reset(dec);
+    raw->min_cp = 999;
+    assert(fn_feed(dec, 'A') == -10);
+
+    fn_reset(dec);
+    raw->codepoint = -1;
+    assert(fn_feed(dec, 'A') == -10);
+
+    fn_reset(dec);
+    raw->bytes_seen = INT64_MAX;
+    assert(fn_feed(dec, 'A') == -10);
+
+    fn_reset(dec);
+    raw->err_code = 5;
+    assert(fn_feed(dec, 'A') == -10);
+
+    fn_reset(dec);
+    raw->err_pos = -5;
+    assert(fn_err_pos(dec) == -10);
+
+    fn_reset(dec);
+    raw->last_cp = 0x110000;
+    assert(fn_last_cp(dec) == -10);
 
     free(dec);
     dlclose(handle);

@@ -5,8 +5,26 @@ module fmx_sort;
 // is_sorted predicate, and overflow-safe binary search / lower_bound / upper_bound.
 // Zero raw(FFI), zero extern "C", zero heap allocation.
 
+const SORT_ERR_INVALID: i64 = -2;
+
 @no_recursion
-export "C" fn is_sorted_i64(arr: [i64]) -> i64 {
+fn slice_addr_i64(xs: [i64]) -> usize using(Mem) {
+    let p: *i64 = xs;
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    if xs.len > 0 && addr == 0 {
+        return 0;
+    }
+    return addr;
+}
+
+@no_recursion
+export "C" fn is_sorted_i64(arr: [i64]) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     if arr.len <= 1 {
         return 1;
     }
@@ -21,7 +39,10 @@ export "C" fn is_sorted_i64(arr: [i64]) -> i64 {
 }
 
 @no_recursion
-export "C" fn sort_i64_insertion(inout arr: [i64]) -> i64 {
+export "C" fn sort_i64_insertion(inout arr: [i64]) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     if arr.len <= 1 {
         return 0;
     }
@@ -62,7 +83,10 @@ fn sift_down(inout arr: [i64], start: usize, end: usize) {
 }
 
 @no_recursion
-export "C" fn sort_i64_heap(inout arr: [i64]) -> i64 {
+export "C" fn sort_i64_heap(inout arr: [i64]) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     let n: usize = arr.len;
     if n <= 1 {
         return 0;
@@ -86,7 +110,10 @@ export "C" fn sort_i64_heap(inout arr: [i64]) -> i64 {
 }
 
 @no_recursion
-export "C" fn lower_bound_i64(arr: [i64], target: i64) -> i64 {
+export "C" fn lower_bound_i64(arr: [i64], target: i64) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     var lo: usize = 0;
     var hi: usize = arr.len;
     while lo < hi {
@@ -101,7 +128,10 @@ export "C" fn lower_bound_i64(arr: [i64], target: i64) -> i64 {
 }
 
 @no_recursion
-export "C" fn upper_bound_i64(arr: [i64], target: i64) -> i64 {
+export "C" fn upper_bound_i64(arr: [i64], target: i64) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     var lo: usize = 0;
     var hi: usize = arr.len;
     while lo < hi {
@@ -116,7 +146,10 @@ export "C" fn upper_bound_i64(arr: [i64], target: i64) -> i64 {
 }
 
 @no_recursion
-export "C" fn bsearch_i64(arr: [i64], target: i64) -> i64 {
+export "C" fn bsearch_i64(arr: [i64], target: i64) -> i64 using(Mem) {
+    if arr.len > 0 && slice_addr_i64(arr) == 0 {
+        return SORT_ERR_INVALID;
+    }
     let idx: i64 = lower_bound_i64(arr, target);
     if (idx as usize) < arr.len && arr[idx as usize] == target {
         return idx;

@@ -17,6 +17,7 @@ const ERR_TRUNCATED: i64 = -6;
 const ERR_MISSING_PAD: i64 = -7;
 const ERR_BYTE_RANGE: i64 = -8;
 const ERR_FINISHED: i64 = -9;
+const ERR_INVALID: i64 = -10;
 
 pub resilient struct Base64State {
     url_safe: i64,
@@ -29,6 +30,42 @@ pub resilient struct Base64State {
     err_code: i64,
     out_buf: [u8; 1024],
     out_len: i64,
+}
+
+@no_recursion
+fn inout_addr[T](inout x: T) -> usize using(Mem) {
+    let p: *var T = raw(Mem) { @ptr_mut(inout x) };
+    var addr: usize = 0;
+    raw(Mem) {
+        addr = @ptr_to_int(p);
+    }
+    return addr;
+}
+
+@no_recursion
+fn state_valid(st: Base64State) -> bool {
+    if st.err_code < -9 || st.err_code > 0 {
+        return false;
+    }
+    if st.bits != 0 && st.bits != 2 && st.bits != 4 && st.bits != 6 {
+        return false;
+    }
+    if st.quad_pos < 0 || st.quad_pos > 3 {
+        return false;
+    }
+    if st.pad_seen < 0 || st.pad_seen > 2 {
+        return false;
+    }
+    if st.finished < 0 || st.finished > 1 {
+        return false;
+    }
+    if st.out_len < 0 || st.out_len > OUT_CAP {
+        return false;
+    }
+    if st.acc < 0 || st.acc > 65535 {
+        return false;
+    }
+    return true;
 }
 
 fn encode_sextet(v: i64, url_safe: i64) -> i64 {
@@ -97,7 +134,10 @@ export "C" fn b64_state_size() -> u64 => sizeof(Base64State);
 
 export "C" fn b64_state_align() -> u64 => 8;
 
-export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) {
+export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding: i64) using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return;
+    }
     st = Base64State.{
         url_safe: url_safe,
         padding_flag: emit_padding,
@@ -112,7 +152,10 @@ export "C" fn b64_init_encode(inout st: Base64State, url_safe: i64, emit_padding
     };
 }
 
-export "C" fn b64_init_decode(inout st: Base64State, url_safe: i64, require_padding: i64) {
+export "C" fn b64_init_decode(inout st: Base64State, url_safe: i64, require_padding: i64) using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return;
+    }
     st = Base64State.{
         url_safe: url_safe,
         padding_flag: require_padding,
@@ -127,7 +170,13 @@ export "C" fn b64_init_decode(inout st: Base64State, url_safe: i64, require_padd
     };
 }
 
-export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 {
+export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(st) {
+        return ERR_INVALID;
+    }
     if st.err_code != 0 {
         return st.err_code;
     }
@@ -161,7 +210,13 @@ export "C" fn b64_encode_byte(inout st: Base64State, byte_val: i64) -> i64 {
     return OK;
 }
 
-export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
+export "C" fn b64_encode_finish(inout st: Base64State) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(st) {
+        return ERR_INVALID;
+    }
     if st.err_code != 0 {
         return st.err_code;
     }
@@ -224,7 +279,13 @@ export "C" fn b64_encode_finish(inout st: Base64State) -> i64 {
     return OK;
 }
 
-export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 {
+export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(st) {
+        return ERR_INVALID;
+    }
     if st.err_code != 0 {
         return st.err_code;
     }
@@ -295,7 +356,13 @@ export "C" fn b64_decode_byte(inout st: Base64State, ch: i64) -> i64 {
     return OK;
 }
 
-export "C" fn b64_decode_finish(inout st: Base64State) -> i64 {
+export "C" fn b64_decode_finish(inout st: Base64State) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(st) {
+        return ERR_INVALID;
+    }
     if st.err_code != 0 {
         return st.err_code;
     }
@@ -327,15 +394,32 @@ export "C" fn b64_decode_finish(inout st: Base64State) -> i64 {
     return OK;
 }
 
-export "C" fn b64_out_len(inout st: Base64State) -> i64 => st.out_len;
+export "C" fn b64_out_len(inout st: Base64State) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return ERR_INVALID;
+    }
+    if !state_valid(st) {
+        return ERR_INVALID;
+    }
+    return st.out_len;
+}
 
-export "C" fn b64_out_byte(inout st: Base64State, idx: i64) -> i64 {
+export "C" fn b64_out_byte(inout st: Base64State, idx: i64) -> i64 using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return -1;
+    }
+    if !state_valid(st) {
+        return -1;
+    }
     if idx < 0 || idx >= st.out_len || idx >= OUT_CAP {
         return -1;
     }
     return st.out_buf[idx] as i64;
 }
 
-export "C" fn b64_out_clear(inout st: Base64State) {
+export "C" fn b64_out_clear(inout st: Base64State) using(Mem) {
+    if inout_addr.[Base64State](inout st) == 0 {
+        return;
+    }
     st.out_len = 0;
 }
