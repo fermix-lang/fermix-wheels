@@ -407,6 +407,147 @@ int main(int argc, char **argv) {
     assert(fn_seg_flags(p, 0) == 0 && fn_seg_align(p, 0) == 0);
     cases++;
 
+    // 25. Deterministic corrupted-header & u64 wraparound / OOB-offset fuzz corpus
+    memset(img, 0, sizeof(img));
+    write_ehdr(img, 2, 62, 0x400100ULL, 64, 1);
+    write_phdr(img, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, 0x1000);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, img, 512) == 0);
+
+    // 25a. Each ELF magic byte independently corrupted -> ERR_BAD_MAGIC (-3)
+    static const uint8_t magic_alt[4] = {0x7E, 'E' ^ 1, 'L' ^ 1, 'F' ^ 1};
+    for (size_t i = 0; i < 4; i++) {
+        memcpy(bad, img, 512);
+        bad[i] = magic_alt[i];
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -3);
+    }
+    cases += 4;
+
+    // 25b. Truncation ladder below the 64B ELF64 header -> ERR_TOO_SHORT (-2)
+    static const size_t short_lens[] = {0, 1, 4, 8, 16, 32, 56, 63};
+    for (size_t i = 0; i < sizeof(short_lens) / sizeof(short_lens[0]); i++) {
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, img, short_lens[i]) == -2);
+        assert(fn_is_valid(p) == 0);
+    }
+    cases += 8;
+
+    // 25c. e_phnum extremes -> ERR_BAD_PHNUM (-11); oversized table -> ERR_PHDR_BOUNDS (-12)
+    static const uint16_t bad_phnum[] = {0, 65, 256, 65535};
+    for (size_t i = 0; i < sizeof(bad_phnum) / sizeof(bad_phnum[0]); i++) {
+        memcpy(bad, img, 512);
+        put_u16(bad, 56, bad_phnum[i]);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -11);
+    }
+    memcpy(bad, img, 512);
+    put_u16(bad, 56, 64);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -12);
+    static const uint64_t bad_phoff[] = {
+        0, 32, 63, 512, UINT64_MAX, UINT64_MAX - 15ULL,
+    };
+    for (size_t i = 0; i < sizeof(bad_phoff) / sizeof(bad_phoff[0]); i++) {
+        memcpy(bad, img, 512);
+        put_u64(bad, 32, bad_phoff[i]);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -12);
+    }
+    cases += 5 + 4 + 6;
+
+    // 25d. PT_LOAD p_offset/p_filesz OOB & u64 wraparound -> ERR_SEG_FILE_BOUNDS (-14)
+    static const struct { uint64_t off, fsz, msz; } oob_file[] = {
+        {UINT64_MAX, 1, 1},
+        {UINT64_MAX - 63ULL, 128, 128},
+        {UINT64_MAX - 7ULL, 16, 16},
+        {512, 1, 1},
+        {505, 8, 8},
+        {448, 65, 65},
+    };
+    for (size_t i = 0; i < sizeof(oob_file) / sizeof(oob_file[0]); i++) {
+        memcpy(bad, img, 512);
+        write_phdr(bad, 64, 1, 5, oob_file[i].off, 0x400100ULL,
+                   oob_file[i].fsz, oob_file[i].msz, 0);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -14);
+    }
+    cases += 6;
+
+    // 25e. p_vaddr + p_memsz u64 wraparound -> ERR_SEG_VADDR_OVERFLOW (-15)
+    static const struct { uint64_t vaddr, memsz; } vaddr_wrap[] = {
+        {1, UINT64_MAX},
+        {UINT64_MAX, 1},
+        {0x1000, UINT64_MAX - 0x1000ULL + 1ULL},
+        {0x8000000000000000ULL, 0x8000000000000000ULL},
+    };
+    for (size_t i = 0; i < sizeof(vaddr_wrap) / sizeof(vaddr_wrap[0]); i++) {
+        memcpy(bad, img, 512);
+        write_phdr(bad, 64, 1, 5, 0x100, vaddr_wrap[i].vaddr, 0,
+                   vaddr_wrap[i].memsz, 0);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -15);
+    }
+    cases += 4;
+
+    // 25f. Extreme p_align (non-pow2 -> -16, huge pow2 mismatch -> -17)
+    static const uint64_t bad_align[] = {3, 5, 0x3000, UINT64_MAX};
+    for (size_t i = 0; i < sizeof(bad_align) / sizeof(bad_align[0]); i++) {
+        memcpy(bad, img, 512);
+        write_phdr(bad, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, bad_align[i]);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -16);
+    }
+    memcpy(bad, img, 512);
+    write_phdr(bad, 64, 1, 5, 0x100, 0x400100ULL, 64, 64, 0x8000000000000000ULL);
+    assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -17);
+    cases += 5;
+
+    // 25g. W^X flag matrix (any PF_W | PF_X combination) -> ERR_WX_VIOLATION (-20)
+    static const uint32_t wx_flags[] = {3, 7, 0xFFFFFFFFU};
+    for (size_t i = 0; i < sizeof(wx_flags) / sizeof(wx_flags[0]); i++) {
+        memcpy(bad, img, 512);
+        write_phdr(bad, 64, 1, wx_flags[i], 0x100, 0x400100ULL, 64, 64, 0x1000);
+        assert(feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512) == -20);
+    }
+    cases += 3;
+
+    // 25h. Deterministic byte-mutation corpus over a valid seed image: every parse
+    // either fails closed (zeroed metadata) or yields a self-consistent valid image
+    // whose entry lies in an executable PT_LOAD with W^X respected.
+    int accepted = 0;
+    uint64_t lcg = 0x183F00D5EEDULL;
+    for (int iter = 0; iter < 512; iter++) {
+        memcpy(bad, img, 512);
+        lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+        int flips = (int)((lcg >> 33) % 4ULL) + 1;
+        for (int f = 0; f < flips; f++) {
+            lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+            size_t pos = (size_t)((lcg >> 16) % 512ULL);
+            lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+            bad[pos] ^= (uint8_t)(1U << ((lcg >> 40) & 7ULL));
+        }
+        int64_t rc = feed_and_parse(p, fn_reset, fn_push, fn_parse, bad, 512);
+        if (rc == 0) {
+            accepted++;
+            assert(fn_is_valid(p) == 1);
+            int64_t lc = fn_load_count(p);
+            assert(lc >= 1 && lc <= 16);
+            uint64_t entry = fn_entry(p);
+            int in_exec = 0;
+            for (int64_t s = 0; s < lc; s++) {
+                uint64_t v = fn_seg_vaddr(p, s);
+                uint64_t ms = fn_seg_memsz(p, s);
+                uint64_t fl = fn_seg_flags(p, s);
+                assert((fl & 3ULL) != 3ULL);
+                if ((fl & 1ULL) != 0 && ms > 0 && entry >= v && (entry - v) < ms) {
+                    in_exec = 1;
+                }
+            }
+            assert(in_exec == 1);
+        } else {
+            assert(rc < 0);
+            assert(fn_is_valid(p) == 0);
+            assert(fn_entry(p) == 0 && fn_machine(p) == 0 && fn_type(p) == 0);
+            assert(fn_load_count(p) == 0);
+            assert(fn_seg_vaddr(p, 0) == 0 && fn_seg_flags(p, 0) == 0);
+        }
+    }
+    assert(accepted >= 1);
+    cases += 512;
+    (void)accepted;
+
     free(p);
     dlclose(handle);
     printf(

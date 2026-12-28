@@ -96,6 +96,139 @@ int main(void) {
     assert(time_parse_rfc3339(NULL, 0, &parsed) == -3);
     assert(time_parse_rfc3339((const uint8_t *)"2024-02-29T12:34:56Z", 20, NULL) == -4);
 
+    // 6. Deterministic leap-century, overflow epoch & malformed RFC 3339 corpus
+    assert(time_is_leap_year(1900) == 0);
+    assert(time_is_leap_year(2000) == 1);
+    assert(time_is_leap_year(2100) == 0);
+    assert(time_is_leap_year(2200) == 0);
+    assert(time_is_leap_year(2300) == 0);
+    assert(time_is_leap_year(2400) == 1);
+    assert(time_is_leap_year(-400) == 1);
+    assert(time_is_leap_year(-1) == 0);
+    assert(time_days_in_month(2000, 2) == 29);
+    assert(time_days_in_month(1900, 2) == 28);
+    assert(time_days_in_month(2400, 2) == 29);
+    assert(time_days_in_month(2026, 0) == -1);
+    assert(time_days_in_month(2026, 14) == -1);
+    assert(time_days_in_month(2026, 0xFFFFFFFFU) == -1);
+    static const int64_t month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    for (uint32_t m = 1; m <= 12; m++) {
+        int64_t leap_exp = month_days[m - 1] + (m == 2 ? 1 : 0);
+        assert(time_days_in_month(2024, m) == leap_exp);
+        assert(time_days_in_month(2023, m) == month_days[m - 1]);
+    }
+
+    // Extreme epochs fail closed with TIME_ERR_RANGE (-2) and no signed overflow
+    assert(time_from_unix(INT64_MIN, &dt) == -2);
+    assert(time_from_unix(INT64_MAX, &dt) == -2);
+    assert(time_from_unix(253402300800LL, &dt) == -2);
+    assert(time_from_unix(-1LL, &dt) == -2);
+    assert(time_format_rfc3339(-1LL, ok_buf, 20) == -2);
+    assert(time_format_rfc3339(253402300800LL, ok_buf, 20) == -2);
+    assert(time_format_rfc3339(INT64_MIN, ok_buf, 20) == -2);
+    assert(time_format_rfc3339(INT64_MAX, ok_buf, 20) == -2);
+
+    static const DateTimeUtc invalid_ts[] = {
+        {1969, 12, 31, 23, 59, 59, 3},
+        {10000, 1, 1, 0, 0, 0, 4},
+        {2026, 0, 1, 0, 0, 0, 4},
+        {2026, 13, 1, 0, 0, 0, 4},
+        {2026, 1, 0, 0, 0, 0, 4},
+        {2026, 1, 32, 0, 0, 0, 4},
+        {2026, 2, 29, 0, 0, 0, 4},
+        {2026, 4, 31, 0, 0, 0, 4},
+        {2026, 1, 1, 24, 0, 0, 4},
+        {2026, 1, 1, 0, 60, 0, 4},
+        {2026, 1, 1, 0, 0, 60, 4},
+        {2026, 1, 1, 0, 0, 0, 7},
+    };
+    for (size_t i = 0; i < sizeof(invalid_ts) / sizeof(invalid_ts[0]); i++) {
+        int64_t out = -123;
+        assert(time_to_unix(invalid_ts[i], &out) == -2);
+        assert(out == -123);
+    }
+    DateTimeUtc huge_dt = {0};
+    huge_dt.year = INT64_MIN;
+    assert(time_to_unix(huge_dt, &sink) == -2);
+    huge_dt.year = INT64_MAX;
+    assert(time_to_unix(huge_dt, &sink) == -2);
+
+    // Malformed RFC 3339 syntax corpus -> TIME_ERR_SYNTAX (-3)
+    static const char *bad_syntax[] = {
+        "2024-02-29T12:34:56",
+        "2024-02-29T12:34:56Z ",
+        "2024/02/29T12:34:56Z",
+        "2024-02-29 12:34:56Z",
+        "2024-02-29T12-34:56Z",
+        "2024-02-29T12:34-56Z",
+        "2024-02-29T12:34:56+",
+        "202a-02-29T12:34:56Z",
+        "2024-0b-29T12:34:56Z",
+        "2024-02-2cT12:34:56Z",
+        "2024-02-29T1d:34:56Z",
+        "2024-02-29T12:3e:56Z",
+        "2024-02-29T12:34:5fZ",
+    };
+    for (size_t i = 0; i < sizeof(bad_syntax) / sizeof(bad_syntax[0]); i++) {
+        size_t slen = strlen(bad_syntax[i]);
+        assert(time_parse_rfc3339((const uint8_t *)bad_syntax[i], slen, &parsed) == -3);
+    }
+    // Syntactically valid timestamps with out-of-range calendar fields -> -2
+    static const char *bad_calendar[] = {
+        "0000-01-01T00:00:00Z",
+        "1969-12-31T23:59:59Z",
+        "2024-00-01T00:00:00Z",
+        "2024-13-01T00:00:00Z",
+        "2024-01-00T00:00:00Z",
+        "2024-01-32T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2024-02-30T00:00:00Z",
+        "2024-04-31T00:00:00Z",
+        "2024-01-01T24:00:00Z",
+        "2024-01-01T00:60:00Z",
+        "2024-01-01T00:00:60Z",
+    };
+    for (size_t i = 0; i < sizeof(bad_calendar) / sizeof(bad_calendar[0]); i++) {
+        parsed = -1;
+        assert(time_parse_rfc3339((const uint8_t *)bad_calendar[i], 20, &parsed) == -2);
+        assert(parsed == -1);
+    }
+
+    // Deterministic PRNG epoch corpus: convert, format, parse & round-trip
+    uint64_t lcg = 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; i < 256; i++) {
+        lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+        int64_t epoch = (int64_t)(lcg % 253402300800ULL);
+        DateTimeUtc g = {0};
+        assert(time_from_unix(epoch, &g) == 0);
+        assert(g.year >= 1970 && g.year <= 9999);
+        assert(g.month >= 1 && g.month <= 12);
+        assert(g.day >= 1 && g.day <= (uint32_t)time_days_in_month(g.year, g.month));
+        assert(g.hour <= 23 && g.minute <= 59 && g.second <= 59 && g.weekday <= 6);
+        assert(g.weekday == (uint32_t)(((uint64_t)epoch / 86400ULL + 4ULL) % 7ULL));
+        int64_t back = -1;
+        assert(time_to_unix(g, &back) == 0 && back == epoch);
+        uint8_t fbuf[24];
+        memset(fbuf, 0x5A, sizeof(fbuf));
+        assert(time_format_rfc3339(epoch, fbuf, sizeof(fbuf)) == 20);
+        char expect[21];
+        snprintf(
+            expect,
+            sizeof(expect),
+            "%04d-%02u-%02uT%02u:%02u:%02uZ",
+            (int)g.year,
+            g.month,
+            g.day,
+            g.hour,
+            g.minute,
+            g.second
+        );
+        assert(memcmp(fbuf, expect, 20) == 0);
+        assert(fbuf[20] == 0x5A);
+        int64_t rt = -1;
+        assert(time_parse_rfc3339(fbuf, 20, &rt) == 0 && rt == epoch);
+    }
+
     printf("[fmx_time] PASS: Howard Hinnant 1970-9999 Y2038-safe UTC + RFC 3339 gates");
     return 0;
 }
