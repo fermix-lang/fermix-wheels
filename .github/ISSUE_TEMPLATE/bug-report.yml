@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a defect in a wheel, verifier, FMXPKG tooling, or governance check
+title: "bug: "
+labels: []
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Summary & Reproduction
+      description: Describe the bug and the minimal command or input that reproduces it.
+      placeholder: |
+        Command: `python3 scripts/verify_wheels.py ...`
+        Minimal input / wheel: ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual
+      description: What should have happened, and what actually happened (include error output).
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Affected Scope
+      description: Affected wheel/script, OS, Python version, and C compiler.
+      placeholder: |
+        - Wheel/path: `wheels/...`
+        - OS / compiler / Python: Linux x86_64, gcc/clang, Python 3.11+
+    validations:
+      required: true
