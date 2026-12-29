@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Organization Governance & RFCs
+    url: https://github.com/fermix-lang/.github
+    about: Shared governance policies, trademark rules, and org-wide defaults.
+  - name: Compiler Issues (fermix-lang/fermix)
+    url: https://github.com/fermix-lang/fermix/issues
+    about: Report compiler bugs exposed by wheels with a minimal .fmx reproduction.

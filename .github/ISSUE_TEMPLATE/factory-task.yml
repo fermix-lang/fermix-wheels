@@ -1,0 +1,33 @@
+name: Factory Task
+description: Scoped engineering task for human contributors or AI coding agents
+title: "task: "
+labels: []
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One-sentence objective and why this change matters.
+      placeholder: Add or improve a wheel, script, or governance check...
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete verification commands or expected outputs.
+      placeholder: |
+        - [ ] `python3 scripts/verify_governance.py` passes
+        - [ ] `python3 -m unittest discover -s tests -v` passes
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Forbidden Boundaries
+      description: Paths, contracts, or invariants that must not be modified or violated.
+      placeholder: |
+        - Do not add `raw(FFI)` / `using(FFI)` to `forbid_raw_ffi = true` wheels.
+        - Do not modify `TOOLCHAIN.toml` unless explicitly requested.
+    validations:
+      required: true
