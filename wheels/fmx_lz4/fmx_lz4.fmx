@@ -18,6 +18,7 @@ const MAX_DISTANCE: usize = 65535;
 const HASH_MULT: u64 = 2654435761;
 const HASH_MASK: usize = 4095;
 const MAX_BUF: i64 = 66000;
+const MAX_INPUT_SIZE: i64 = 2113929216;
 
 pub enum CodecErr {
     OutputTooSmall(i64),
@@ -433,7 +434,12 @@ fn lz4_decompress_core(inout c: Lz4Codec, src_len_i64: i64, dst_cap_i64: i64) ->
     return op as i64;
 }
 
-export "C" fn lz4_compress_bound(src_len: i64) -> i64 => if src_len <= 0 { 0 } else { src_len + (src_len / 255) + 16 };
+export "C" fn lz4_compress_bound(src_len: i64) -> i64 {
+    if src_len <= 0 || src_len > MAX_INPUT_SIZE {
+        return 0;
+    }
+    return src_len + (src_len / 255) + 16;
+}
 
 fn err_to_outcome(e: CodecErr) -> Lz4Outcome => Lz4Outcome.{
     is_ok: 0,
