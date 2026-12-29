@@ -1,5 +1,5 @@
-name: Factory Task
-description: Scoped engineering task for human contributors or AI coding agents
+name: Scoped Task
+description: Scoped engineering task for fermix-wheels
 title: "task: "
 labels: []
 body:
