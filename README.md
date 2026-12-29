@@ -79,7 +79,7 @@ Both `scripts/pack_registry.py` and `scripts/validate_fmxpkg.py` use only the Py
 ## Contributing & Governance
 
 - **AI agents & contributors**: read [AGENTS.md](AGENTS.md) before making changes (hard boundaries, pure-Fermix rules, and local verification gates).
-- **Dual-lane PR governance**: human PRs only require a non-empty title and body (formatting hints are advisory); agent/bot PRs enforce strict Conventional Commits, `<details><summary>简体中文</summary>` before `## Summary`, and `## Verification` checklists.
+- **Strict PR governance**: all PRs (human and agent) enforce Conventional Commits, `<details><summary>简体中文</summary>` before `## Summary`, and `## Verification` checklists via `scripts/verify_governance.py`.
 - **Organization governance**: [`fermix-lang/.github`](https://github.com/fermix-lang/.github)
 
 ## License & Trademark

@@ -79,7 +79,7 @@ python3 scripts/pack_registry.py --verify-dist --pubkey-hex <64-hex>
 ## 协作与治理
 
 - **AI Agent 与贡献者**：修改前请先阅读 [AGENTS.md](AGENTS.md)（工程红线、纯 Fermix 边界与本地验证命令）。
-- **人机双轨 PR 治理**：人类 PR 仅要求标题与正文非空（格式建议仅作非阻塞提示）；Agent/Bot PR 强制校验 Conventional Commits、前置 `<details><summary>简体中文</summary>`、英文 `## Summary` 与 `## Verification` 检查清单。
+- **统一严格 PR 治理**：所有 PR（无论人类或 Agent）统一通过 `scripts/verify_governance.py` 强制校验 Conventional Commits、前置 `<details><summary>简体中文</summary>`、英文 `## Summary` 与 `## Verification` 检查清单。
 - **组织级治理**：[`fermix-lang/.github`](https://github.com/fermix-lang/.github)
 
 ## 开源协议与商标政策
