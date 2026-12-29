@@ -53,15 +53,26 @@ fn inout_addr[T](inout x: T) -> usize using(Mem) {
 
 @no_recursion
 fn hmap_state_valid(m: HashMap64) -> bool {
-    if m.count > (HMAP_CAP as u32) {
+    if m.count > (HMAP_CAP as u32) || m.tombstones > (HMAP_CAP as u32) {
         return false;
     }
+    if m.count + m.tombstones > (HMAP_CAP as u32) {
+        return false;
+    }
+    var occ: u32 = 0;
+    var tombs: u32 = 0;
     for i in 0..HMAP_CAP {
-        if m.states[i] > SLOT_TOMBSTONE {
+        let st: u8 = m.states[i];
+        if st > SLOT_TOMBSTONE {
             return false;
         }
+        if st == SLOT_OCCUPIED {
+            occ += 1;
+        } else if st == SLOT_TOMBSTONE {
+            tombs += 1;
+        }
     }
-    return true;
+    return occ == m.count && tombs == m.tombstones;
 }
 
 @no_recursion
