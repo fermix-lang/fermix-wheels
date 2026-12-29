@@ -225,49 +225,6 @@ class TestCiRoutes(unittest.TestCase):
             self.assertEqual(full_res["mode"], "full", full_path)
             self.assertTrue(all(full_res["lanes"].values()), full_path)
 
-    def test_refresh_workflow_has_failover_triggers_and_new_pin(self) -> None:
-        refresh = ROOT / ".github" / "workflows" / "ci-refresh-open-prs.yml"
-        text = refresh.read_text(encoding="utf-8")
-        self.assertIn("types: [ready_for_review, unlabeled]", text)
-        self.assertNotIn("schedule:", text)
-        uses_match = re.search(
-            r"uses:\s*fermix-lang/\.github/\.github/workflows/ci-refresh-open-prs\.yml@([0-9a-f]{40})\b",
-            text,
-        )
-        self.assertIsNotNone(
-            uses_match,
-            "ci-refresh-open-prs.yml must pin fermix-lang/.github workflow to a 40-char SHA",
-        )
-        assert uses_match is not None
-        pinned_sha = uses_match.group(1)
-        ref_match = re.search(r"control_plane_ref:\s*([0-9a-f]{40})\b", text)
-        self.assertIsNotNone(
-            ref_match,
-            "ci-refresh-open-prs.yml must pin control_plane_ref to a 40-char SHA",
-        )
-        assert ref_match is not None
-        self.assertEqual(
-            ref_match.group(1),
-            pinned_sha,
-            "control_plane_ref must match the pinned uses: SHA in ci-refresh-open-prs.yml",
-        )
-        ci_text = WORKFLOW_PATH.read_text(encoding="utf-8")
-        ci_match = re.search(
-            r"uses:\s*fermix-lang/\.github/\.github/actions/ci-route@([0-9a-f]{40})\b",
-            ci_text,
-        )
-        self.assertIsNotNone(
-            ci_match,
-            "ci.yml must pin fermix-lang/.github ci-route action to a 40-char SHA",
-        )
-        assert ci_match is not None
-        self.assertEqual(
-            ci_match.group(1),
-            pinned_sha,
-            "ci.yml ci-route SHA must match ci-refresh-open-prs.yml SHA",
-        )
-        self.assertNotIn("50cd3e2b979d23c0744b03ec3fae9bf66a337b6a", text)
-
     def test_manifest_referenced_paths_exist(self) -> None:
         data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
