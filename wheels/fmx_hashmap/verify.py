@@ -223,27 +223,58 @@ int main(void) {
     assert(hmap_len(&m) == 0);
     assert(hmap_get(&m, 100, &out) == -1);
 
-    // 4. Corrupted C-ABI struct: count/tombstones must never underflow or wrap
+    // 4. Corrupted C-ABI struct: count/tombstones inconsistencies must fail closed (-3)
     HashMap64 bad = {0};
     hmap_init(&bad);
     assert(hmap_put(&bad, 42, 4242) == 0);
+    // 4a. m.count mismatching actual SLOT_OCCUPIED count
     bad.count = 0;
-    assert(hmap_remove(&bad, 42) == 0);
+    assert(hmap_put(&bad, 77, 777) == -3);
+    assert(hmap_get(&bad, 42, &out) == -3);
+    assert(hmap_remove(&bad, 42) == -3);
+    assert(hmap_contains(&bad, 42) == -3);
+    assert(hmap_len(&bad) == 0);
     assert(bad.count == 0);
-    assert(bad.tombstones == 1);
-
-    bad.tombstones = 0;
-    assert(hmap_put(&bad, 77, 777) == 0);
     assert(bad.tombstones == 0);
-    assert(hmap_get(&bad, 77, &out) == 0 && out == 777);
 
+    // 4b. SLOT_TOMBSTONE present with m.tombstones == 0 (must not underflow 0 -> 0xFFFFFFFF)
+    bad = (HashMap64){0};
+    hmap_init(&bad);
+    assert(hmap_put(&bad, 42, 4242) == 0);
+    assert(hmap_remove(&bad, 42) == 0);
+    assert(bad.tombstones == 1);
+    bad.tombstones = 0;
+    assert(hmap_put(&bad, 77, 777) == -3);
+    assert(hmap_get(&bad, 77, &out) == -3);
+    assert(hmap_remove(&bad, 77) == -3);
+    assert(hmap_contains(&bad, 77) == -3);
+    assert(hmap_len(&bad) == 0);
+    assert(bad.tombstones == 0);
+
+    // 4c. m.tombstones > HMAP_CAP (65 and UINT32_MAX) and count + tombstones > HMAP_CAP
     bad = (HashMap64){0};
     hmap_init(&bad);
     assert(hmap_put(&bad, 9, 90) == 0);
+    bad.tombstones = 65;
+    assert(hmap_put(&bad, 10, 100) == -3);
+    assert(hmap_get(&bad, 9, &out) == -3);
+    assert(hmap_remove(&bad, 9) == -3);
+    assert(hmap_contains(&bad, 9) == -3);
+    assert(hmap_len(&bad) == 0);
+    assert(bad.tombstones == 65);
+    assert(bad.count == 1);
+
     bad.tombstones = UINT32_MAX;
-    assert(hmap_remove(&bad, 9) == 0);
+    assert(hmap_put(&bad, 10, 100) == -3);
+    assert(hmap_remove(&bad, 9) == -3);
     assert(bad.tombstones == UINT32_MAX);
-    assert(bad.count == 0);
+    assert(bad.count == 1);
+
+    bad.count = 40;
+    bad.tombstones = 40;
+    assert(hmap_put(&bad, 10, 100) == -3);
+    assert(hmap_get(&bad, 9, &out) == -3);
+    assert(hmap_len(&bad) == 0);
 
     // 5. NULL pointers and corrupted state bytes fail closed under ASan/UBSan
     HashMap64 bad2;
