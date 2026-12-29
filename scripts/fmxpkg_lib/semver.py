@@ -163,7 +163,8 @@ def _comparator_matches(version: SemVer, comp: _Comparator, context: str) -> boo
             elif low_minor > 0:
                 high = SemVer(0, low_minor + 1, 0)
             else:
-                high = SemVer(0, 0, low_patch + 1)
+                # patch is None (e.g. ^0.0 or bare 0.0): match [0.0.0, 0.1.0).
+                high = SemVer(0, 1, 0)
         else:
             high = SemVer(major, low_minor + 1, 0)
         in_range = compare_semver(version, low) >= 0 and compare_semver(version, high) < 0
