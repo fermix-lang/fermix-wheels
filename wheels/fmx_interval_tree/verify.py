@@ -417,7 +417,7 @@ int main(void) {
     bad.parent[used_idx] = -2;
     assert(it_validate(&bad) == 1);
 
-    /* Read-only queries also stay in bounds on corrupted roots/links */
+    /* Read-only queries reject corrupted roots/links/cycles fail-closed */
     bad = t;
     bad.root = 128;
     IntervalResult bq = it_query(&bad, 0, 100);
@@ -427,8 +427,34 @@ int main(void) {
     bad.left[used_idx] = 128;
     bad.right[used_idx] = 128;
     bq = it_query(&bad, 0, 100);
-    assert(bq.found == 1 && bq.start == 10 && bq.end == 20 && bq.count == 1);
-    assert(it_height(&bad) == 1);
+    assert(bq.found == 0 && bq.count == 0);
+    assert(it_height(&bad) == 0);
+
+    /* Corrupted 2-node cyclic IntervalTree terminates cleanly and returns empty/0 */
+    IntervalTree cyc;
+    it_init(&cyc);
+    cyc.root = 0;
+    cyc.count = 2;
+    cyc.used[0] = 1;
+    cyc.used[1] = 1;
+    cyc.start[0] = 0;
+    cyc.end[0] = 10;
+    cyc.max_end[0] = 10;
+    cyc.left[0] = 1;
+    cyc.right[0] = -1;
+    cyc.parent[0] = -1;
+    cyc.color[0] = 1;
+    cyc.start[1] = 0;
+    cyc.end[1] = 10;
+    cyc.max_end[1] = 10;
+    cyc.left[1] = 0;
+    cyc.right[1] = -1;
+    cyc.parent[1] = 0;
+    cyc.color[1] = 1;
+    assert(it_validate(&cyc) != 0);
+    bq = it_query(&cyc, 0, 10);
+    assert(bq.found == 0 && bq.count == 0);
+    assert(it_height(&cyc) == 0);
 
     /* Mutating entry points reject corrupted state fail-closed */
     bad = t;
