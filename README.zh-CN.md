@@ -131,6 +131,11 @@ python3 scripts/verify_wheels.py
 python3 scripts/verify_wheels.py --fermix-dir ../fermix
 ```
 
+## 版本与发布
+
+- **仓库发布标签（Release Tags）** 采用 CalVer 加自由兼容后缀规范：**`vYYYY.MM.DD-<compat>`**（首个发布标签：**`v2026.12.29-abi1`**，匹配 `tags: ["v*.*.*"]` 过滤规则）。各包清单（`fmxpkg.toml`）仍保持严格 SemVer（`package.version`）。
+- **发布工作流（`.github/workflows/release.yml`）** 触发条件为每日定时任务（`45 20 * * *` UTC）、`tags: ["v*.*.*"]` 以及 `workflow_dispatch`（与 `#239` 对齐；不再在每次 `push` 到 `main` 时触发）。
+
 ## 协作与治理
 
 - 工程红线与 Agent 协作手册：[AGENTS.md](AGENTS.md)

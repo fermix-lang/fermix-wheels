@@ -135,6 +135,11 @@ python3 scripts/verify_wheels.py
 python3 scripts/verify_wheels.py --fermix-dir ../fermix
 ```
 
+## Releases & Versioning
+
+- **Repository release tags** use CalVer with a free compatibility suffix: **`vYYYY.MM.DD-<compat>`** (first release tag: **`v2026.12.29-abi1`**, matching the `tags: ["v*.*.*"]` filter). Individual package manifests (`fmxpkg.toml`) continue to use strict SemVer (`package.version`).
+- **Release workflow (`.github/workflows/release.yml`)** triggers on a daily schedule (`45 20 * * *` UTC), `tags: ["v*.*.*"]`, and `workflow_dispatch` (aligned with `#239`; does not run on every `push` to `main`).
+
 ## Contributing & Governance
 
 - Operational rules for contributors and AI agents: [AGENTS.md](AGENTS.md)
