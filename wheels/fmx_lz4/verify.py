@@ -351,6 +351,14 @@ int main(void) {
     Lz4Codec *c = (Lz4Codec *)calloc(1, sizeof(Lz4Codec));
     assert(c != nullptr);
 
+    // 0. lz4_compress_bound boundary & i64 overflow guards
+    assert(lz4_compress_bound(0) == 0);
+    assert(lz4_compress_bound(-1) == 0);
+    assert(lz4_compress_bound(INT64_C(2113929216)) ==
+           INT64_C(2113929216) + (INT64_C(2113929216) / 255) + 16);
+    assert(lz4_compress_bound(INT64_C(2113929217)) == 0);
+    assert(lz4_compress_bound(INT64_MAX) == 0);
+
     // 1. Empty, short (< 12 bytes), and exact wildcopy boundary lengths (8, 16, 32, etc.)
     verify_roundtrip(c, (const uint8_t *)"", 0, 0.0);
     const size_t boundary_lens[] = {
