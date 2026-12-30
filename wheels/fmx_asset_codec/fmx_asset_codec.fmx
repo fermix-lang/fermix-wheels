@@ -129,6 +129,10 @@ fn crc32_step(crc_in: u32, byte_val: u8) -> u32 {
 }
 
 export "C" fn asset_ieee_crc32(buf: [u8], off: u64, size: u64) -> u32 {
+    let total: u64 = buf.len as u64;
+    if off > total || size > total - off {
+        return 0;
+    }
     let start: usize = off as usize;
     let count: usize = size as usize;
     var crc: u32 = 0xFFFFFFFF;

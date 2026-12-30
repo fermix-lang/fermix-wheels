@@ -170,6 +170,12 @@ int main(int argc, char **argv) {
     // 1. IEEE 802.3 CRC-32 standard vector cross-checked with resolved fmx_crc32 wheel
     const uint8_t *vec = (const uint8_t *)"123456789";
     assert(asset_ieee_crc32(vec, 9, 0, 9) == 0xCBF43926U);
+    assert(asset_ieee_crc32(vec, 9, 0, 0) == 0U);
+    assert(asset_ieee_crc32(vec, 9, 9, 0) == 0U);
+    assert(asset_ieee_crc32(vec, 9, 10, 1) == 0U);                   // off > buf.len
+    assert(asset_ieee_crc32(vec, 9, 5, 5) == 0U);                    // size > buf.len - off
+    assert(asset_ieee_crc32(vec, 9, UINT64_MAX - 1U, 4U) == 0U);     // off + size u64 wraparound
+    assert(asset_ieee_crc32(vec, 9, ((uint64_t)1U << 32), 4U) == 0U); // high-32b offset
     void *crc_handle = dlopen(argv[2], RTLD_NOW);
     assert(crc_handle != nullptr);
     assert(crc32_via_dep(crc_handle, vec, 9) == 0xCBF43926U);
