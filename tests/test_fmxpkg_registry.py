@@ -98,6 +98,23 @@ class SemVerConstraintTests(unittest.TestCase):
             with self.subTest(constraint=bad), self.assertRaises(ValueError):
                 pr.parse_version_constraint(bad)
 
+    def test_caret_and_bare_zero_zero_upper_bound(self) -> None:
+        cases = [
+            ("0.0.0", "^0.0", True),
+            ("0.0.1", "^0.0", True),
+            ("0.0.9", "^0.0", True),
+            ("0.1.0", "^0.0", False),
+            ("0.0.0", "0.0", True),
+            ("0.0.1", "0.0", True),
+            ("0.0.9", "0.0", True),
+            ("0.1.0", "0.0", False),
+            ("0.0.0", "^0.0.0", True),
+            ("0.0.1", "^0.0.0", False),
+        ]
+        for version, constraint, expected in cases:
+            with self.subTest(version=version, constraint=constraint):
+                self.assertIs(pr.version_satisfies(version, constraint), expected)
+
 
 class DependencyGraphTests(unittest.TestCase):
     def test_dependency_closure_and_topological_order(self) -> None:
