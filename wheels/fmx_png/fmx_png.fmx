@@ -706,6 +706,9 @@ export "C" fn png_decode(
             } else {
                 return PNG_ERR_UNSUPPORTED;
             }
+            if w > 8192 || h > 8192 {
+                return PNG_ERR_OUTPUT;
+            }
             let row_bytes64: u64 = (w as u64) * (ch as u64);
             let raw64: u64 = (row_bytes64 + 1) * (h as u64);
             let pix64: u64 = row_bytes64 * (h as u64);

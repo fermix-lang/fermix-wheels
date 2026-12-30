@@ -740,6 +740,8 @@ def build_struct_cases() -> list[AdvCaseTuple]:
         -10,
     )
     add("ihdr_raw_8193", SIG + chunk(b"IHDR", ihdr_payload(8192, 1, 8, 0)) + iend, -10)
+    add("ihdr_w_8193", SIG + chunk(b"IHDR", ihdr_payload(8193, 1, 8, 0)) + iend, -10)
+    add("ihdr_h_8193", SIG + chunk(b"IHDR", ihdr_payload(1, 8193, 8, 0)) + iend, -10)
     unsupported = (
         ihdr_payload(1, 1, 4, 0),
         ihdr_payload(1, 1, 16, 0),
