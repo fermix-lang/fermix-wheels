@@ -109,6 +109,30 @@ class PackRegistryModuleSplitTests(unittest.TestCase):
             self.assertIs(semver.version_satisfies(version, constraint), expected)
             self.assertIs(facade.version_satisfies(version, constraint), expected)
 
+    def test_validation_regexes_reject_trailing_newline(self) -> None:
+        regex_cases = [
+            ("KEY_ID_HEX_RE", signature.KEY_ID_HEX_RE, "0" * 16),
+            ("PUBKEY_HEX_RE", signature.PUBKEY_HEX_RE, "a" * 64),
+            ("SEED_HEX_RE", signature.SEED_HEX_RE, "b" * 64),
+            ("SHA256_HEX_RE", container.SHA256_HEX_RE, "c" * 64),
+            ("HEX32_RE", container.HEX32_RE, "deadbeef"),
+            ("PACKAGE_NAME_RE", manifest.PACKAGE_NAME_RE, "fmx_crc32"),
+            ("TARGET_TOKEN_RE", manifest.TARGET_TOKEN_RE, "fermix-os"),
+            ("OS_GROUP_RE", manifest.OS_GROUP_RE, "fonts"),
+            ("SEMVER_RE", semver.SEMVER_RE, "1.2.3-alpha.1+build.4"),
+            ("_PARTIAL_VERSION_RE", semver._PARTIAL_VERSION_RE, "1.2"),
+        ]
+        for label, pattern, valid in regex_cases:
+            with self.subTest(regex=label):
+                self.assertIsNotNone(pattern.match(valid), f"{label} should match {valid!r}")
+                self.assertIsNone(
+                    pattern.match(valid + "\n"), f"{label} must reject trailing newline"
+                )
+        for valid_sha in ("a" * 40, "f" * 64):
+            with self.subTest(sha_len=len(valid_sha)):
+                self.assertTrue(verify._is_commit_sha(valid_sha))
+                self.assertFalse(verify._is_commit_sha(valid_sha + "\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

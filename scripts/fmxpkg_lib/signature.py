@@ -54,9 +54,9 @@ ALG_ID_SM2_SM3_RAW = 0x0103
 ALG_ID_EXT_ED25519_LOCAL = 0x8001
 
 KERNEL_PRIVILEGED_CAPS: frozenset[str] = frozenset({"RING0_EXEC", "BRIDGE_CTL"})
-KEY_ID_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
-PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-SEED_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+KEY_ID_HEX_RE = re.compile(r"^[0-9a-f]{16}\Z")
+PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+SEED_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 # ---------------------------------------------------------------------------
 # Pure-stdlib RFC 8032 Ed25519 (Edwards25519) reference implementation.
