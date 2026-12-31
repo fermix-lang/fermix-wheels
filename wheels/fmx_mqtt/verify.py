@@ -274,7 +274,12 @@ int main(void) {
         assert(mqtt_parse_publish(buf, sizeof(p_rem1)).err == MqttError_InvalidTopicLen);
         free(buf);
 
-        const uint8_t p_no_pid[] = { 0x32, 0x02, 0x00, 0x00 };
+        const uint8_t p_empty_topic[] = { 0x30, 0x02, 0x00, 0x00 };
+        buf = heap_copy(p_empty_topic, sizeof(p_empty_topic));
+        assert(mqtt_parse_publish(buf, sizeof(p_empty_topic)).err == MqttError_InvalidTopicLen);
+        free(buf);
+
+        const uint8_t p_no_pid[] = { 0x32, 0x03, 0x00, 0x01, 'a' };
         buf = heap_copy(p_no_pid, sizeof(p_no_pid));
         assert(mqtt_parse_publish(buf, sizeof(p_no_pid)).err == MqttError_TruncatedPayload);
         free(buf);

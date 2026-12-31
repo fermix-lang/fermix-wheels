@@ -289,6 +289,10 @@ export "C" fn mqtt_parse_publish(buf: [u8]) -> MqttPublishView {
     let hi: u16 = (buf[pos] as u16) << 8;
     let lo: u16 = buf[pos + 1] as u16;
     let topic_len: u16 = hi | lo;
+    if topic_len == 0 {
+        view.err = MqttError.InvalidTopicLen;
+        return view;
+    }
     pos = topic_len_end;
 
     var topic_end: u32 = 0;
