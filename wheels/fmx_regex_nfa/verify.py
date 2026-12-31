@@ -234,8 +234,53 @@ int main(void) {
     nfa.kind[0] = 200;
     assert(regex_search(&nfa, (const uint8_t *)"a", 1) == 0);
 
+    /* 9. Diamond / fan-out epsilon-dense closure deduplication */
+    assert(full_ok("(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)z", "z") == 1);
+    assert(full_ok("(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)z", "ababz") == 1);
+    assert(full_ok("(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)(a?|b?)z", "x") == 0);
+    assert(full_ok("((a?)|(b?))((c?)|(d?))((e?)|(f?))((g?)|(h?))z", "") == 0);
+    assert(full_ok("((a?)|(b?))((c?)|(d?))((e?)|(f?))((g?)|(h?))z", "z") == 1);
+    assert(full_ok("((a?)|(b?))((c?)|(d?))((e?)|(f?))((g?)|(h?))z", "acegz") == 1);
+    assert(full_ok("((a?)|(b?))((c?)|(d?))((e?)|(f?))((g?)|(h?))z", "y") == 0);
+
+    /* Constructed 256-state fan-out/diamond epsilon graph:
+     * states 0..252: K_SPLIT (3) -> (out1=253 duplicate target, out2=i+1)
+     * state 253: K_JMP (4) -> 254
+     * state 254: K_CHAR (0) 'z' -> 255
+     * state 255: K_MATCH (5)
+     */
+    memset(&nfa, 0, sizeof(nfa));
+    nfa.start = 0;
+    nfa.count = 256;
+    for (int i = 0; i < 253; ++i) {
+        nfa.kind[i] = 3; /* K_SPLIT */
+        nfa.out1[i] = 253;
+        nfa.out2[i] = i + 1;
+    }
+    nfa.kind[253] = 4; /* K_JMP */
+    nfa.out1[253] = 254;
+    nfa.out2[253] = -1;
+    nfa.kind[254] = 0; /* K_CHAR */
+    nfa.ch[254] = (uint8_t)'z';
+    nfa.out1[254] = 255;
+    nfa.out2[254] = -1;
+    nfa.kind[255] = 5; /* K_MATCH */
+    nfa.out1[255] = -1;
+    nfa.out2[255] = -1;
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"z", 1) == 1);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"x", 1) == 0);
+    assert(regex_search(&nfa, (const uint8_t *)"abczdef", 7) == 1);
+    assert(regex_search(&nfa, (const uint8_t *)"abcdef", 6) == 0);
+
+    /* Mix duplicate + out-of-bounds out1 edges into the same 256-state chain */
+    for (int i = 0; i < 253; i += 2) {
+        nfa.out1[i] = 999;
+    }
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"z", 1) == 1);
+    assert(regex_fullmatch(&nfa, (const uint8_t *)"x", 1) == 0);
+
     printf("[fmx_regex_nfa] PASS: literals/groups/classes/anchors + "
-        "malformed/capacity + ReDoS O(N*M)");
+        "malformed/capacity + ReDoS O(N*M) + closure-dedup");
     return 0;
 }
 """
