@@ -6,12 +6,12 @@ import re
 from dataclasses import dataclass
 
 SEMVER_RE = re.compile(
-    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z"
 )
 _COMPARATOR_RE = re.compile(r"(>=|<=|==|!=|=|>|<|\^|~)?\s*([^\s,]+)")
 _PARTIAL_VERSION_RE = re.compile(
     r"^(?:v)?([0-9]+|x|X|\*)(?:\.([0-9]+|x|X|\*))?(?:\.([0-9]+|x|X|\*))?"
-    r"(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
+    r"(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?\Z"
 )
 
 

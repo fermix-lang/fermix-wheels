@@ -13,9 +13,9 @@ from bootstrap_compiler import ROOT
 from .container import validate_relative_posix_path
 from .semver import SEMVER_RE, normalize_version_constraint, version_satisfies
 
-PACKAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-TARGET_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-OS_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+PACKAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
+TARGET_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+OS_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 VALID_CAPABILITIES: frozenset[str] = frozenset(
     {"Asm", "Clock", "FFI", "FS", "IO", "Mem", "Net", "Proc", "Rand", "Sync"}
 )

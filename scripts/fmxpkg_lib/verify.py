@@ -480,7 +480,7 @@ def _validate_manifest_metadata(manifest: dict[str, Any], errors: list[str]) -> 
 
 
 def _is_commit_sha(value: str) -> bool:
-    return bool(re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", value))
+    return bool(re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", value))
 
 
 @dataclass

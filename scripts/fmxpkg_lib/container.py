@@ -45,8 +45,8 @@ FMXPKG_HEADER_SIZE = FMXPKG_HEADER_STRUCT.size  # 40 bytes
 FMXPKG_TOC_STRUCT = struct.Struct("<IIIIQQQ")
 FMXPKG_TOC_SIZE = FMXPKG_TOC_STRUCT.size  # 40 bytes
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX32_RE = re.compile(r"^[0-9a-f]{8}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+HEX32_RE = re.compile(r"^[0-9a-f]{8}\Z")
 EXCLUDED_PACK_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store"})
 
 
