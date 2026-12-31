@@ -96,9 +96,13 @@ def sha256_file(path: Path) -> str:
 
 
 def validate_relative_posix_path(raw_path: str, context: str) -> str:
-    """Reject absolute, backslash, colon, NUL, empty-component, and traversal paths."""
-    if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
+    """Reject absolute, control-char, backslash, colon, empty-component, and traversal paths."""
+    if not raw_path or "\\" in raw_path or raw_path.startswith("/"):
         raise ValueError(f"{context}: invalid relative POSIX path {raw_path!r}")
+    if any(ord(ch) < 0x20 or ch in "\x7f\x85\u2028\u2029" for ch in raw_path):
+        raise ValueError(
+            f"{context}: path must not contain control or line-break characters: {raw_path!r}"
+        )
     if raw_path.endswith("/"):
         raise ValueError(f"{context}: path must not end with '/': {raw_path!r}")
     if ":" in raw_path:

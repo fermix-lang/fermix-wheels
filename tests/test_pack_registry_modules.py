@@ -109,6 +109,47 @@ class PackRegistryModuleSplitTests(unittest.TestCase):
             self.assertIs(semver.version_satisfies(version, constraint), expected)
             self.assertIs(facade.version_satisfies(version, constraint), expected)
 
+    def test_validate_relative_posix_path_rejects_control_and_line_break_chars(self) -> None:
+        forbidden = [
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\x00b",
+            "a\x0bb",
+            "a\x0cb",
+            "a\x1fb",
+            "a\x7fb",
+            "a\x85b",
+            "a\u2028b",
+            "a\u2029b",
+        ]
+        for bad_path in forbidden:
+            with self.subTest(bad_path=bad_path), self.assertRaises(ValueError):
+                container.validate_relative_posix_path(bad_path, "test")
+
+        for valid_path in ("a.fmx", "src/lib/core.fmx", "README.md", "sub/dir/file-1_2.txt"):
+            with self.subTest(valid_path=valid_path):
+                self.assertEqual(
+                    container.validate_relative_posix_path(valid_path, "test"),
+                    valid_path,
+                )
+
+    def test_build_fmxpkg_bytes_blocks_newline_content_sha256_collision(self) -> None:
+        payload = b"hello"
+        digest = container.sha256_bytes(payload)
+        single_file_collision = [(f"a.fmx\n{digest}  b.fmx", payload)]
+        two_file_layout = [("a.fmx", payload), ("b.fmx", payload)]
+
+        # Precondition: raw compute_content_sha256 would collide if unguarded.
+        self.assertEqual(
+            container.compute_content_sha256(single_file_collision),
+            container.compute_content_sha256(two_file_layout),
+        )
+        # Valid two-file layout builds cleanly; newline-smuggled layout is rejected.
+        self.assertTrue(container.build_fmxpkg_bytes(two_file_layout))
+        with self.assertRaises(ValueError):
+            container.build_fmxpkg_bytes(single_file_collision)
+
 
 if __name__ == "__main__":
     unittest.main()
