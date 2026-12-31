@@ -387,15 +387,16 @@ export "C" fn tar_count_entries(archive: [u8]) -> TarScanSummary {
 }
 
 @no_recursion
-fn write_octal_field(inout block: [u8], start: u32, width: u32, value: u64) {
+fn write_octal_field(inout block: [u8], start: u32, width: u32, value: u64) -> bool {
     if width == 0 {
-        return;
+        return false;
     }
     let total: u32 = block.len as u32;
-    if start + width > total {
-        return;
+    var end_pos: u32 = 0;
+    if !@checked_add.[u32](start, width, inout end_pos) || end_pos > total {
+        return false;
     }
-    block[start + width - 1] = 0;
+    block[end_pos - 1] = 0;
     var v: u64 = value;
     var idx: u32 = width - 1;
     while idx > 0 {
@@ -403,6 +404,7 @@ fn write_octal_field(inout block: [u8], start: u32, width: u32, value: u64) {
         block[start + idx] = (0x30 + ((v & 7) as u8));
         v >>= 3;
     }
+    return v == 0;
 }
 
 @no_recursion
@@ -436,11 +438,21 @@ export "C" fn tar_build_ustar_header(
         i += 1;
     }
 
-    write_octal_field(inout block, 100, 8, mode as u64);
-    write_octal_field(inout block, 108, 8, 0);
-    write_octal_field(inout block, 116, 8, 0);
-    write_octal_field(inout block, 124, 12, size);
-    write_octal_field(inout block, 136, 12, mtime);
+    if !write_octal_field(inout block, 100, 8, mode as u64) {
+        return TarErr.SizeOverflow;
+    }
+    if !write_octal_field(inout block, 108, 8, 0) {
+        return TarErr.SizeOverflow;
+    }
+    if !write_octal_field(inout block, 116, 8, 0) {
+        return TarErr.SizeOverflow;
+    }
+    if !write_octal_field(inout block, 124, 12, size) {
+        return TarErr.SizeOverflow;
+    }
+    if !write_octal_field(inout block, 136, 12, mtime) {
+        return TarErr.SizeOverflow;
+    }
 
     // Fill checksum field with spaces prior to checksum calculation.
     var ci: usize = 148;
@@ -465,7 +477,9 @@ export "C" fn tar_build_ustar_header(
     for i in 0..512 {
         cksum = cksum + (block[i] as u32);
     }
-    write_octal_field(inout block, 148, 7, cksum as u64);
+    if !write_octal_field(inout block, 148, 7, cksum as u64) {
+        return TarErr.SizeOverflow;
+    }
     block[155] = 0x20;
     return TarErr.Ok;
 }

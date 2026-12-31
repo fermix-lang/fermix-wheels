@@ -711,6 +711,32 @@ int main(int argc, char **argv) {{
         TarHeaderView h100b = tar_parse_header(blk, 512, 0);
         assert(h100b.err == TarErr_Ok && h100b.name_len == 100 && h100b.size == 0);
         assert(h100b.mtime == 1700000000);
+
+        /* Octal field overflow boundaries (fail closed with TarErr_SizeOverflow) */
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 07777777u, 0, 0, '0')
+            == TarErr_Ok
+        );
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 010000000u, 0, 0, '0')
+            == TarErr_SizeOverflow
+        );
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 0644, 0x1FFFFFFFFULL, 0, '0')
+            == TarErr_Ok
+        );
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 0644, 0x200000000ULL, 0, '0')
+            == TarErr_SizeOverflow
+        );
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 0644, 0, 0x1FFFFFFFFULL, '0')
+            == TarErr_Ok
+        );
+        assert(
+            tar_build_ustar_header(blk, 512, ok_name, 8, 0644, 0, 0x200000000ULL, '0')
+            == TarErr_SizeOverflow
+        );
     }}
 
     /* 26. Deterministic fixed-seed malformed/mutated fuzz + exhaustive offsets */
