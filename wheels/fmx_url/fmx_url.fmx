@@ -357,6 +357,10 @@ export "C" fn url_parse(input: [u8], inout out: UrlParts) -> i64 {
     } else {
         let hstart: usize = pos;
         while pos < n && input[pos] != 58 && input[pos] != 47 && input[pos] != 63 && input[pos] != 35 {
+            let hb: u8 = input[pos];
+            if hb == 92 || hb == 91 || hb == 93 {
+                return -3;
+            }
             pos += 1;
         }
         if pos == hstart {
