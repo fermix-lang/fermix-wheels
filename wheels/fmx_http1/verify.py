@@ -703,6 +703,40 @@ static void run_http_edge_cases(void) {
     printf("[http1] extra edge cases: 16 PASS\n");
 }
 
+static void run_http_header_span_bounds_regression(void) {
+    const char *raw =
+        "GET /index.html HTTP/1.1\r\nHost: example.com\r\n"
+        "User-Agent: fmx/1.0\r\n\r\n";
+    HttpRequest *req = alloc_req(raw, strlen(raw));
+    auto res = http_parse_request(req);
+    assert(res.is_ok);
+    assert(req->header_count == 2);
+
+    // Valid indices within 0..req.header_count-1 (< MAX_HEADERS) return expected spans.
+    assert(http_request_header_span(req, 0, 0) == req->header_spans[0]);
+    assert(http_request_header_span(req, 0, 1) == 4);
+    assert(http_request_header_span(req, 0, 2) == req->header_spans[2]);
+    assert(http_request_header_span(req, 0, 3) == 11);
+    assert(http_request_header_span(req, 1, 0) == req->header_spans[4]);
+    assert(http_request_header_span(req, 1, 1) == 10);
+    assert(http_request_header_span(req, 1, 2) == req->header_spans[6]);
+    assert(http_request_header_span(req, 1, 3) == 7);
+
+    // Corrupted header_count = 65 (> MAX_HEADERS = 64): idx = 64 must return -1 without OOB.
+    req->header_count = 65;
+    assert(http_request_header_span(req, 64, 0) == -1);
+    assert(http_request_header_span(req, 64, 3) == -1);
+    assert(http_request_header_span(req, 0, 1) == 4);
+
+    // Corrupted header_count = INT64_MAX: idx = 1<<62 must return -1 without i64 overflow UB.
+    req->header_count = INT64_MAX;
+    assert(http_request_header_span(req, ((int64_t)1) << 62, 0) == -1);
+    assert(http_request_header_span(req, 63, 0) == req->header_spans[63 * 4 + 0]);
+    free(req);
+
+    printf("[http1] header_span capacity guard regression: PASS\n");
+}
+
 /* __HTTP_DIFF_CORPUS__ */
 
 int main(void) {
@@ -996,6 +1030,7 @@ int main(void) {
     expect_err("te-obs-fold", te_adv_19, strlen(te_adv_19), HttpErr_Tag_MalformedHeader);
 
     run_http_edge_cases();
+    run_http_header_span_bounds_regression();
     run_http_truncation_sweep();
     run_http_mutation_fuzz();
     run_http_differential();
