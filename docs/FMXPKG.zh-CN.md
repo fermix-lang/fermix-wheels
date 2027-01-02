@@ -1,6 +1,6 @@
 # FMXPKG 版本化软件包与 OS 资产规范
 
-> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `061bca5` / 最后同步基线：`061bca5`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 **简体中文 | [English](FMXPKG.md)**
@@ -14,8 +14,8 @@ Python 标准库，零第三方 Python 依赖、零 Rust/Cargo 依赖，并与�
 | 根目录 | 用途 | 当前包 |
 | --- | --- | --- |
 | `wheels/` | 纯 Fermix 系统库与编译器压测轮子 | 62 个轮子，各自包含 `wheel.toml` + `fmxpkg.toml` |
-| `userspace/` | `fermix-os` L1 静态 ELF64 用户态软件源 | 首批 L1 命令包 |
-| `assets/` | 架构无关的 `fermix-os` 只读资产包 | 首批字体 / 编码 / 区域设置 / 桌面资源包 |
+| `userspace/` | `fermix-os` L1 静态 ELF64 用户态软件源 | 7 个 L1 命令包 |
+| `assets/` | 架构无关的 `fermix-os` 只读资产包 | 4 个字体 / 编码 / 区域设置 / 桌面资源包 |
 
 每个包目录必须包含 `fmxpkg.toml`，且 `package.name` 与目录名一致。`scripts/pack_registry.py`
 会自动发现 `wheels/*/fmxpkg.toml`、`userspace/*/fmxpkg.toml` 与 `assets/*/fmxpkg.toml`，并拒绝跨根目录的重复包名。
