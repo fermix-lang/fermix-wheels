@@ -739,13 +739,70 @@ int main(int argc, char **argv) {{
         );
     }}
 
-    /* 26. Deterministic fixed-seed malformed/mutated fuzz + exhaustive offsets */
+    /* 26. Adversarial & positive: linkname validation for hardlink ('1') and symlink ('2') */
+    {{
+        const uint8_t link_types[] = {{'1', '2'}};
+        const char *bad_links[] = {{
+            "/etc/passwd",
+            "../../etc/shadow",
+            "a/../../b",
+            "dir\\\\file",
+            ""
+        }};
+        const char *ok_links[] = {{
+            "lib/foo.so",
+            "dir/file..name"
+        }};
+        for (size_t li = 0; li < sizeof(link_types) / sizeof(link_types[0]); ++li) {{
+            uint8_t tf = link_types[li];
+            for (size_t bi = 0; bi < sizeof(bad_links) / sizeof(bad_links[0]); ++bi) {{
+                uint8_t lh[512];
+                memcpy(lh, kArchive, 512);
+                lh[156] = tf;
+                memset(lh + 157, 0, 100);
+                memcpy(lh + 157, bad_links[bi], strlen(bad_links[bi]));
+                recompute_ustar_checksum(lh);
+                assert(tar_parse_header(lh, 512, 0).err == TarErr_InvalidPath);
+            }}
+
+            /* Embedded NUL smuggling in linkname */
+            uint8_t lh_nul[512];
+            memcpy(lh_nul, kArchive, 512);
+            lh_nul[156] = tf;
+            memset(lh_nul + 157, 0, 100);
+            memcpy(lh_nul + 157, "safe\\0../evil", 12);
+            recompute_ustar_checksum(lh_nul);
+            assert(tar_parse_header(lh_nul, 512, 0).err == TarErr_InvalidPath);
+
+            for (size_t oi = 0; oi < sizeof(ok_links) / sizeof(ok_links[0]); ++oi) {{
+                uint8_t lh_ok[512];
+                memcpy(lh_ok, kArchive, 512);
+                lh_ok[156] = tf;
+                memset(lh_ok + 157, 0, 100);
+                memcpy(lh_ok + 157, ok_links[oi], strlen(ok_links[oi]));
+                recompute_ustar_checksum(lh_ok);
+                TarHeaderView lv = tar_parse_header(lh_ok, 512, 0);
+                assert(lv.err == TarErr_Ok && !lv.is_eof && lv.typeflag == tf);
+            }}
+        }}
+
+        /* Non-link regular file ('0') with empty linkname remains accepted */
+        uint8_t reg_empty_link[512];
+        memcpy(reg_empty_link, kArchive, 512);
+        reg_empty_link[156] = '0';
+        memset(reg_empty_link + 157, 0, 100);
+        recompute_ustar_checksum(reg_empty_link);
+        TarHeaderView rv = tar_parse_header(reg_empty_link, 512, 0);
+        assert(rv.err == TarErr_Ok && !rv.is_eof && rv.typeflag == '0');
+    }}
+
+    /* 27. Deterministic fixed-seed malformed/mutated fuzz + exhaustive offsets */
     deterministic_fuzz_tar(kArchive, n);
     deterministic_fuzz_tar(kDiffArchive, sizeof(kDiffArchive));
 
     printf(
         "[fmx_tar] PASS: USTAR vectors + builder + differential stdlib + "
-        "26 adversarial/groups + deterministic fuzz\\n"
+        "27 adversarial/groups + deterministic fuzz\\n"
     );
     return 0;
 }}

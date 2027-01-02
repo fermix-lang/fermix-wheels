@@ -324,6 +324,14 @@ export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
         out.err = TarErr.InvalidPath;
         return out;
     }
+    let typeflag: u8 = archive[offset + 156];
+    if typeflag == 49 || typeflag == 50 {
+        if !validate_tar_path_component(archive, offset + 157, 100, true) ||
+           cstr_len_bounded(archive, offset + 157, 100) == 0 {
+            out.err = TarErr.InvalidPath;
+            return out;
+        }
+    }
     out.name_offset = offset;
     out.name_len = cstr_len_bounded(archive, offset, 100);
     if out.name_len == 0 {
@@ -337,7 +345,7 @@ export "C" fn tar_parse_header(archive: [u8], offset: u32) -> TarHeaderView {
     out.gid = p_gid.val as u32;
     out.size = p_size.val;
     out.mtime = p_mtime.val;
-    out.typeflag = archive[offset + 156];
+    out.typeflag = typeflag;
     out.payload_offset = hdr_end;
     out.next_offset = next_off;
     out.is_eof = false;
