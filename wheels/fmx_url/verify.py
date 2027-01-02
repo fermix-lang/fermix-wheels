@@ -203,6 +203,30 @@ int main(void) {
         assert(url_parse((const uint8_t *)bad_lit[i], strlen(bad_lit[i]), &p) == -3);
     }
 
+    // 4c. Non-bracketed reg-name hardening: reject '\', '[', ']'
+    const char *bad_regname[] = {
+        "http://evil.com\\@trusted.com/",
+        "http://a\\b/",
+        "http://a[b]/",
+        "http://a]b/",
+        "http://a\\[b]:80/",
+    };
+    for (size_t i = 0; i < sizeof(bad_regname) / sizeof(bad_regname[0]); i++) {
+        assert(url_parse((const uint8_t *)bad_regname[i], strlen(bad_regname[i]), &p) == -3);
+    }
+    const char *u_v6_ok = "http://[::1]:8080/x";
+    assert(url_parse((const uint8_t *)u_v6_ok, strlen(u_v6_ok), &p) == 0);
+    assert_span(u_v6_ok, p.host_off, p.host_len, "::1");
+    assert(p.has_port == 1 && p.port == 8080);
+    assert_span(u_v6_ok, p.path_off, p.path_len, "/x");
+    const char *u_userinfo = "https://user@example.com:8443/v1/x?q=1#frag";
+    assert(url_parse((const uint8_t *)u_userinfo, strlen(u_userinfo), &p) == 0);
+    assert_span(u_userinfo, p.host_off, p.host_len, "user@example.com");
+    assert(p.has_port == 1 && p.port == 8443);
+    assert_span(u_userinfo, p.path_off, p.path_len, "/v1/x");
+    assert_span(u_userinfo, p.query_off, p.query_len, "q=1");
+    assert_span(u_userinfo, p.frag_off, p.frag_len, "frag");
+
     // 5. Percent-encode & decode round-trip + malformed percent rejections
     const char *raw = "hello world/a+b=c&~._-!";
     uint8_t enc[128];
@@ -469,6 +493,8 @@ def _url_model(data: bytes) -> dict[str, object] | int:
     else:
         hstart = pos
         while pos < n and data[pos] not in (58, 47, 63, 35):
+            if data[pos] in (92, 91, 93):
+                return -3
             pos += 1
         if pos == hstart:
             return -3
@@ -595,6 +621,13 @@ def _url_diff_cases() -> list[bytes]:
         b"https://h: 80/",
         b"https://h:+80/",
         b"https://h:0x10/",
+        b"http://evil.com\\@trusted.com/",
+        b"http://a\\b/",
+        b"http://a[b]/",
+        b"http://a]b/",
+        b"http://a\\[b]:80/",
+        b"http://[::1]:8080/x",
+        b"https://user@example.com:8443/v1/x?q=1#frag",
     ):
         add(item)
 
