@@ -1,6 +1,6 @@
 # FMXPKG Versioned Package & OS Asset Specification
 
-> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `061bca5` / 最后同步基线：`061bca5`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 **English | [简体中文](FMXPKG.zh-CN.md)**
@@ -15,8 +15,8 @@ zero external Python packages, zero Rust/Cargo, and fully compatible with the pu
 | Root | Purpose | Packages |
 | --- | --- | --- |
 | `wheels/` | Pure-Fermix systems libraries / dogfooding wheels | 62 wheels, each with `wheel.toml` + `fmxpkg.toml` |
-| `userspace/` | `fermix-os` L1 static ELF64 userspace software source | First batch of L1 commands |
-| `assets/` | Architecture-independent read-only `fermix-os` asset bundles | First batch of font / encoding / locale / desktop bundles |
+| `userspace/` | `fermix-os` L1 static ELF64 userspace software source | 7 L1 command packages |
+| `assets/` | Architecture-independent read-only `fermix-os` asset bundles | 4 font / encoding / locale / desktop bundles |
 
 Every package directory contains `fmxpkg.toml` whose `package.name` equals the directory name.
 `scripts/pack_registry.py` discovers `wheels/*/fmxpkg.toml`, `userspace/*/fmxpkg.toml`, and

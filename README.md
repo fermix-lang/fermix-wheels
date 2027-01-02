@@ -2,7 +2,7 @@
 
 # Fermix Wheels (`fermix-lang/fermix-wheels`)
 
-> **Note / 说明** *(last synced at commit `a9b0d55` / 最后同步基线：`a9b0d55`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `061bca5` / 最后同步基线：`061bca5`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 [![CI](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-wheels/actions/workflows/ci.yml)
@@ -16,7 +16,7 @@ Real-world systems infrastructure wheels written in **100% pure Fermix**, isolat
 Fermix follows **Wheel-Driven Dogfooding**: every wheel is verified end-to-end under **ISO C23 (ASan + UBSan + TSan)** and zero-Cargo `#![no_std]` `rustc` bindgen checks (when `rustc >= 1.82` is available).
 
 1. **Zero cross-repo glue**: Integrates with `fermix-lang/fermix` solely via the 40-char (SHA-1) or 64-char (SHA-256) commit SHA pinned in [`TOOLCHAIN.toml`](TOOLCHAIN.toml) to bootstrap the zero-Rust Stage-1 `fermix` compiler.
-2. **Real consumer discipline**: No compiler internals and no `raw(FFI)` / `extern "C"` bypasses in safe wheel business code.
+2. **Real consumer discipline**: No compiler internals and no `raw(FFI)` / `using(FFI)` / `extern "C"` bypasses in safe wheel business code.
 3. **Clean feedback loop**: Compiler defects exposed here are reduced to minimal `.fmx` repros, fixed in `fermix-lang/fermix`, and adopted by bumping `TOOLCHAIN.toml`.
 
 ## Quick Verify
@@ -60,8 +60,8 @@ This repo is a versioned `FMXPKG/1` source consumed by `fermix` and `fermix-os` 
 | Root | Contents |
 | --- | --- |
 | `wheels/` | 62 pure-Fermix systems libraries / dogfooding wheels |
-| `userspace/` | `fermix-os` L1 static ELF64 userspace packages (`fmx_os_wc`, `fmx_os_grep`, `fmx_os_hexdump`, `fmx_os_sha256sum`, `fmx_os_tar`, `fmx_os_base64`, `fmx_os_crc32`) |
-| `assets/` | Arch-independent read-only OS asset bundles (`fmx_os_fonts`, `fmx_os_encoding`, `fmx_os_locale`, `fmx_os_desktop`) |
+| `userspace/` | 7 `fermix-os` L1 static ELF64 userspace packages (`fmx_os_wc`, `fmx_os_grep`, `fmx_os_hexdump`, `fmx_os_sha256sum`, `fmx_os_tar`, `fmx_os_base64`, `fmx_os_crc32`) |
+| `assets/` | 4 arch-independent read-only OS asset bundles (`fmx_os_fonts`, `fmx_os_encoding`, `fmx_os_locale`, `fmx_os_desktop`) |
 
 ```bash
 # Build & verify deterministic signed 40B/40B FMXPKG1 + FMXSIG1 containers
